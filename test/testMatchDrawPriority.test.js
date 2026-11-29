@@ -174,5 +174,103 @@ test('🏏 Task Verification: Test Match Draw Odds & Settlement Engine', async (
     assert.equal(cached.teamBBack, 3.40);
     assert.equal(cached.isTestMatch, true);
   });
+
+  await t.test('4. Test match stays LIVE when Roanuz is in_play even if Oddspapi falsely marks Finished', async () => {
+    const { verifyTestMatchCompletionWithRoanuz } = require('../services/resultSettlementService');
+    const { evaluateMatchCompletion } = require('../services/statusService');
+    const roanuzClient = require('../services/roanuzClient');
+    const origGetMatch = roanuzClient.getMatch.bind(roanuzClient);
+
+    roanuzClient.getMatch = async () => ({
+      data: {
+        status: 'started',
+        play_status: 'in_play',
+        winner: null,
+        teams: { a: { name: 'New Zealand' }, b: { name: 'India' } },
+      }
+    });
+
+    try {
+      const check = await verifyTestMatchCompletionWithRoanuz(
+        {
+          matchId: 'id2703194973528276',
+          roanuzMatchKey: 'a-rz--cricket--rZ2070749752328343616',
+          teamA: 'New Zealand',
+          teamB: 'India',
+          league: 'Test Series New Zealand vs India',
+        },
+        { status: { live: false, statusId: 2, statusName: 'Finished' } }
+      );
+      assert.equal(check.known, true);
+      assert.equal(check.confirmedCompleted, false);
+    } finally {
+      roanuzClient.getMatch = origGetMatch;
+    }
+
+    // StatusService also refuses premature Test completion during 2nd/3rd innings
+    const evalRes = evaluateMatchCompletion({
+      matchId: 'id2703194973528276',
+      status: 'live',
+      league: 'Test Series New Zealand vs India',
+      isTestMatch: true,
+      startTime: new Date(Date.now() - 54 * 3600000),
+      score: {
+        teamA_runs: '356 & 81/2',
+        teamB_runs: '246',
+        innings: 2,
+        overs: '24.2',
+        statusText: 'live'
+      }
+    }, new Date());
+    assert.equal(evalRes.isCompleted, false);
+  });
+
+  await t.test('5. Live 3rd-innings Test match generates 3-level Betfair-style Match Odds ladder and Bookmaker odds', async () => {
+    const oddsApiLive = require('../services/oddsApiLiveService');
+    const mockId = 'a-rz--cricket--test-nz-ind-mock';
+    const synced = await oddsApiLive.syncSyntheticOddsForMatch({
+      matchId: mockId,
+      teamA: 'New Zealand',
+      teamB: 'India',
+      league: 'Test Series New Zealand vs India',
+      format: 'TEST',
+      isTestMatch: true,
+      status: 'live',
+      startTime: new Date(Date.now() - 55 * 3600000),
+      score: {
+        teamA_runs: '356 & 105/3',
+        teamB_runs: '246 & 0/0',
+        teamA_wickets: 3,
+        teamB_wickets: 0,
+        battingTeam: 'teamA',
+        overs: '33.5',
+        innings: 2,
+        target: 0,
+        statusText: 'Live',
+      },
+    }, null, { force: true });
+
+    try {
+      assert.ok(synced, 'Synthetic Test odds generated');
+      assert.ok(synced.teamABack > 1.5 && synced.teamABack < 5, `NZ odds realistic: ${synced.teamABack}`);
+      assert.ok(synced.teamBBack > 5, `IND odds realistic: ${synced.teamBBack}`);
+      assert.ok(synced.backOddsDraw > 1.2 && synced.backOddsDraw < 2.2, `Draw odds realistic: ${synced.backOddsDraw}`);
+      assert.equal(synced.matchOddsDepth.teamABack.length, 3);
+      assert.equal(synced.matchOddsDepth.teamALay.length, 3);
+      assert.equal(synced.matchOddsDepth.teamBBack.length, 3);
+      assert.equal(synced.matchOddsDepth.teamBLay.length, 3);
+      assert.equal(synced.matchOddsDepth.drawBack.length, 3);
+      assert.equal(synced.matchOddsDepth.drawLay.length, 3);
+      assert.equal(synced.bookmakerMarketStatus, 'OPEN');
+      assert.ok(synced.bookmakerBackA > 1 && synced.bookmakerBackB > 1 && synced.bookmakerBackDraw > 1);
+    } finally {
+      oddsApiLive.eventMetadata.delete(mockId);
+      oddsApiLive.eventToMatchIds.delete(mockId);
+      oddsApiLive.eventToMatchId.delete(mockId);
+      oddsApiLive.oddsCache.delete(mockId);
+      oddsApiLive.writeQueue.delete(mockId);
+      oddsApiLive.syntheticSyncTimes.delete(mockId);
+    }
+  });
 });
 

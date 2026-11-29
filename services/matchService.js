@@ -481,6 +481,7 @@ const fetchUpcomingMatches = async (io) => {
 
     // 7. Prune inactive matches outside the yesterday..today schedule window (preserve completed matches for 24h TTL)
     const staleLiveTime = new Date(Date.now() - 12 * 60 * 60 * 1000);
+    const staleTestLiveTime = new Date(Date.now() - 130 * 60 * 60 * 1000);
     const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
 
     const deleteResult = await Match.deleteMany({
@@ -490,7 +491,8 @@ const fetchUpcomingMatches = async (io) => {
         { status: "upcoming", startTime: { $gt: windowEndDate } },
         { status: "completed", completedAt: { $lt: oneDayAgo } },
         { status: "completed", completedAt: null, lastUpdated: { $lt: oneDayAgo } },
-        { status: "live", startTime: { $lt: staleLiveTime } },
+        { status: "live", isTestMatch: { $ne: true }, format: { $ne: "TEST" }, startTime: { $lt: staleLiveTime } },
+        { status: "live", $or: [{ isTestMatch: true }, { format: "TEST" }], startTime: { $lt: staleTestLiveTime } },
       ],
     });
 

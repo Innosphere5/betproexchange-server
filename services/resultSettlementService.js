@@ -3,7 +3,84 @@ const Bet = require('../models/Bet');
 const { getData } = require('./apiManager');
 const { settleMatch } = require('./settlementService');
 const { broadcastActiveCatalog } = require('./matchCatalogService');
+const { isTestMatchFormat } = require('./fixtureFilter');
 const supabaseService = require('./supabaseService');
+
+/**
+ * Verifies against Roanuz whether a Test match has truly concluded (all innings completed / official result).
+ * Oddspapi frequently flags Test matches as statusId=2 ("Finished") at Stumps or end of 1st innings.
+ */
+async function verifyTestMatchCompletionWithRoanuz(dbMatch, apiMatch) {
+    try {
+        const roanuzClient = require('./roanuzClient');
+        const teamA = dbMatch?.teamA || apiMatch?.participants?.participant1Name || '';
+        const teamB = dbMatch?.teamB || apiMatch?.participants?.participant2Name || '';
+        const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        const nA = norm(teamA);
+        const nB = norm(teamB);
+
+        let matchKey = dbMatch?.roanuzMatchKey || null;
+        if (!matchKey && nA && nB) {
+            const fixturesData = await roanuzClient.getFixtures().catch(() => null);
+            const days = fixturesData?.data?.month?.days || [];
+            const targetMs = dbMatch?.startTime
+                ? new Date(dbMatch.startTime).getTime()
+                : (apiMatch?.startTime ? Number(apiMatch.startTime) * 1000 : 0);
+
+            for (const d of days) {
+                for (const m of (d.matches || [])) {
+                    const mA = norm(m.teams?.a?.name);
+                    const mB = norm(m.teams?.b?.name);
+                    const teamsMatch = (mA === nA && mB === nB) || (mA === nB && mB === nA);
+                    if (!teamsMatch) continue;
+                    if (targetMs > 0 && m.start_at) {
+                        const diffH = Math.abs(Number(m.start_at) * 1000 - targetMs) / 3600000;
+                        if (diffH > 130) continue;
+                    }
+                    matchKey = m.key;
+                    break;
+                }
+                if (matchKey) break;
+            }
+        }
+
+        if (!matchKey) {
+            return { known: false, confirmedCompleted: false };
+        }
+
+        const detail = await roanuzClient.getMatch(matchKey).catch(() => null);
+        const data = detail?.data;
+        if (!data) {
+            return { known: false, confirmedCompleted: false };
+        }
+
+        const rzStatus = String(data.status || '').toLowerCase();
+        const rzPlayStatus = String(data.play_status || '').toLowerCase();
+        const hasWinnerOrResult = Boolean(
+            data.winner ||
+            data.play?.result?.winner ||
+            ['draw', 'tie', 'no_result'].includes(String(data.play?.result?.result_type || '').toLowerCase())
+        );
+
+        const isCompletedInRoanuz = (rzStatus === 'completed' || rzPlayStatus === 'completed') && hasWinnerOrResult;
+        if (!isCompletedInRoanuz) {
+            return { known: true, confirmedCompleted: false, roanuzKey: matchKey, rzStatus, rzPlayStatus };
+        }
+
+        let winningTeam = 'VOID';
+        const rawWinnerKey = data.winner || data.play?.result?.winner;
+        const rType = String(data.play?.result?.result_type || '').toLowerCase();
+        if (rawWinnerKey === 'a') winningTeam = data.teams?.a?.name || teamA;
+        else if (rawWinnerKey === 'b') winningTeam = data.teams?.b?.name || teamB;
+        else if (rType === 'draw') winningTeam = 'The Draw';
+        else if (rType === 'tie') winningTeam = 'TIE';
+
+        return { known: true, confirmedCompleted: true, roanuzKey: matchKey, winningTeam };
+    } catch (err) {
+        console.warn('[ResultSettlement] Roanuz Test verification warning:', err.message);
+        return { known: false, confirmedCompleted: false };
+    }
+}
 
 /**
  * processMatchResults
@@ -199,31 +276,48 @@ const processMatchResults = async (io) => {
                 let dbMatch = await Match.findOne({ matchId: { $in: [matchId, altId] } });
                 const sampleBet = activeBets.find(b => b.matchId === matchId || b.matchId === altId);
 
-                // Test match guard: A Test match has up to 4 innings and 5 days.
-                // Day 1 Stumps (e.g. 243/5 with 0 runs for Team 2) is a day break, NEVER match completion!
-                const isTest = Boolean(
-                    dbMatch?.isTestMatch ||
-                    (dbMatch?.league && /\b(test|test match|sheffield|ranji|first-class|first class|4-day|5-day)\b/i.test(dbMatch.league)) ||
-                    (apiMatch.tournament?.tournamentName && /\b(test|test match|sheffield|ranji|first-class|first class|4-day|5-day)\b/i.test(apiMatch.tournament.tournamentName))
-                );
+                // Test match guard: Test matches span 5 days and up to 4 innings.
+                // Oddspapi often flags statusId=2 ("Finished") at Stumps or right after 1st innings!
+                const isTest = isTestMatchFormat({
+                    league: dbMatch?.league || apiMatch.tournament?.tournamentName,
+                    teamA: dbMatch?.teamA || apiMatch.participants?.participant1Name,
+                    teamB: dbMatch?.teamB || apiMatch.participants?.participant2Name,
+                    format: dbMatch?.format,
+                    isTestMatch: dbMatch?.isTestMatch,
+                });
 
+                let roanuzWinnerOverride = null;
                 if (isTest) {
-                    if (p2Score === 0 || (p1Score > 0 && p2Score < 50)) {
-                        console.log(`[ResultSettlement] ⏸️ Test match ${matchId} is at Day Break / Stumps (Day 1 score: ${p1Score} - ${p2Score}). NOT finished.`);
+                    const testCheck = await verifyTestMatchCompletionWithRoanuz(dbMatch, apiMatch);
+                    if (testCheck.known && !testCheck.confirmedCompleted) {
+                        console.log(`[ResultSettlement] ⏸️ Test match ${matchId} still active in Roanuz (${testCheck.rzStatus}/${testCheck.rzPlayStatus}) — ignoring Oddspapi Finished.`);
                         continue;
+                    }
+                    if (!testCheck.known) {
+                        const startMs = dbMatch?.startTime
+                            ? new Date(dbMatch.startTime).getTime()
+                            : (apiMatch.startTime ? Number(apiMatch.startTime) * 1000 : 0);
+                        const hoursElapsed = startMs > 0 ? (Date.now() - startMs) / 3600000 : 0;
+                        if (hoursElapsed < 100) {
+                            console.log(`[ResultSettlement] ⏸️ Test match ${matchId} only ${hoursElapsed.toFixed(1)}h elapsed without Roanuz completion (${p1Score} - ${p2Score}). Skipping premature settlement.`);
+                            continue;
+                        }
+                    } else if (testCheck.confirmedCompleted && testCheck.winningTeam) {
+                        roanuzWinnerOverride = testCheck.winningTeam;
                     }
                 }
 
                 const p1Name = dbMatch?.teamA || apiMatch.participants?.participant1Name || 'Team 1';
                 const p2Name = dbMatch?.teamB || apiMatch.participants?.participant2Name || 'Team 2';
 
-                let winningTeam = 'VOID';
-                if (p1Score > p2Score) winningTeam = p1Name;
-                else if (p2Score > p1Score) winningTeam = p2Name;
-                else if (p1Score > 0 && p1Score === p2Score) winningTeam = 'TIE';
-                else if (sampleBet && sampleBet.matchName) {
-                    // If scores are somehow tie or 0/0, use tie or result from external provider
-                    winningTeam = p1Score > p2Score ? p1Name : (p2Score > p1Score ? p2Name : 'TIE');
+                let winningTeam = roanuzWinnerOverride || 'VOID';
+                if (!roanuzWinnerOverride) {
+                    if (p1Score > p2Score) winningTeam = p1Name;
+                    else if (p2Score > p1Score) winningTeam = p2Name;
+                    else if (p1Score > 0 && p1Score === p2Score) winningTeam = 'TIE';
+                    else if (sampleBet && sampleBet.matchName) {
+                        winningTeam = p1Score > p2Score ? p1Name : (p2Score > p1Score ? p2Name : 'TIE');
+                    }
                 }
 
                 console.log(`[ResultSettlement] Identified winner for ${matchId}: "${winningTeam}" (Scores: ${p1Name} ${p1Score} - ${p2Name} ${p2Score})`);
@@ -292,4 +386,4 @@ const processMatchResults = async (io) => {
     }
 };
 
-module.exports = { processMatchResults };
+module.exports = { processMatchResults, verifyTestMatchCompletionWithRoanuz };

@@ -235,6 +235,7 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
 
   const maxOvers = safeNum(
     play.overs_per_innings,
+    matchData.format === 'test' ? 90 :
     matchData.format === 't20' ? 20 :
     matchData.format === 'oneday' ? 50 :
     matchData.format === 't10' ? 10 : 20
@@ -531,9 +532,18 @@ class RoanuzScoreService {
       const normA = normalizeTeamName(nameA);
       const normB = normalizeTeamName(nameB);
       const roanuzStartMs = roanuzMatch.start_at ? Number(roanuzMatch.start_at) * 1000 : null;
+      const isTest = String(roanuzMatch.format || '').toLowerCase() === 'test' ||
+        /\btest\b/i.test(String(roanuzMatch.tournament?.name || roanuzMatch.name || ''));
+      const isActivelyLiveInRoanuz = (
+        ['started', 'live'].includes(String(roanuzMatch.status || '').toLowerCase()) ||
+        ['in_play', 'innings_break', 'stumps', 'drinks_break', 'tea', 'lunch'].includes(String(roanuzMatch.play_status || '').toLowerCase())
+      ) && !roanuzMatch.winner;
+      const maxWindowHours = isTest ? 130 : 30;
 
+      // Prefer active matches, but also include falsely-completed matches when Roanuz confirms the match is still live
+      const statusScope = isActivelyLiveInRoanuz ? ['live', 'upcoming', 'completed'] : ['live', 'upcoming'];
       const candidates = await Match.find({
-        status: { $in: ['live', 'upcoming'] }
+        status: { $in: statusScope }
       }).lean();
 
       for (const cand of candidates) {
@@ -545,14 +555,27 @@ class RoanuzScoreService {
         const matchReversed = candA === normB && candB === normA;
         if (!matchDirect && !matchReversed) continue;
 
-        // Guard against linking a future match in a multi-game bilateral series (>30h away)
+        // Guard against linking a future match in a multi-game bilateral series
         if (roanuzStartMs && cand.startTime) {
           const diffHours = Math.abs(new Date(cand.startTime).getTime() - roanuzStartMs) / 3600000;
-          if (diffHours > 30) continue;
+          if (diffHours > maxWindowHours) continue;
         }
 
-        await Match.updateOne({ matchId: cand.matchId }, { $set: { roanuzMatchKey: key } }).catch(() => {});
+        const updatePatch = { roanuzMatchKey: key };
+        if (isTest) updatePatch.isTestMatch = true;
+        if (cand.status === 'completed' && isActivelyLiveInRoanuz) {
+          updatePatch.status = 'live';
+          updatePatch.winner = null;
+          updatePatch.completedAt = null;
+          if (cand.marketStatus === 'CLOSED') updatePatch.marketStatus = 'OPEN';
+          console.warn(`[Roanuz] ♻️ Reopening falsely-completed match ${cand.teamA} v ${cand.teamB} (${cand.matchId}) — live in Roanuz (${roanuzMatch.status}/${roanuzMatch.play_status})`);
+        }
+
+        await Match.updateOne({ matchId: cand.matchId }, { $set: updatePatch }).catch(() => {});
         cand.roanuzMatchKey = key;
+        if (updatePatch.status) cand.status = updatePatch.status;
+        if (updatePatch.winner !== undefined) cand.winner = updatePatch.winner;
+        if (isTest) cand.isTestMatch = true;
         seenIds.add(cand.matchId);
         matched.push(cand);
         console.log(`[Roanuz] 🔗 Linked ${cand.teamA} v ${cand.teamB} (DB matchId: ${cand.matchId}) → Roanuz ${key}`);
@@ -741,6 +764,7 @@ class RoanuzScoreService {
           const dbPayload = {
             status: parsed.status,
             format: parsed.format,
+            isTestMatch: parsed.format === 'TEST' || Boolean(matchInDb?.isTestMatch),
             roanuzMatchKey: matchData.key,
             score: {
               format: parsed.format,
@@ -775,6 +799,11 @@ class RoanuzScoreService {
           };
           if (parsed.status === 'completed') {
             dbPayload.completedAt = matchInDb?.completedAt || new Date();
+          } else {
+            dbPayload.completedAt = null;
+            if (matchInDb?.marketStatus === 'CLOSED') {
+              dbPayload.marketStatus = 'OPEN';
+            }
           }
           if (parsed.tossWinner) dbPayload.tossWinner = parsed.tossWinner;
           if (parsed.tossDecision) dbPayload.tossDecision = parsed.tossDecision;
@@ -828,10 +857,17 @@ class RoanuzScoreService {
               this.io.emit('live_score_update', { ...socketPayload, matchId: String(matchData.key) });
             }
 
-            // Trigger fancy markets pricing and suspension engine
+            // Trigger fancy markets pricing, synthetic Test/live odds if missing, and suspension engine
             try {
               const fancyMarketsService = require('./fancyMarketsService');
               fancyMarketsService.handleLiveMatchOdds(matchDbId, this.io);
+              if (
+                parsed.status === 'live' &&
+                (!matchInDb?.backOddsA || !matchInDb?.backOddsB || matchInDb?.bookmaker === 'synthetic-implied' || (parsed.format === 'TEST' && !matchInDb?.backOddsDraw))
+              ) {
+                const oddsApiLiveService = require('./oddsApiLiveService');
+                oddsApiLiveService.syncSyntheticOddsForMatch(matchDbId, this.io).catch(() => {});
+              }
             } catch (fErr) {}
           }
           }

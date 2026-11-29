@@ -45,13 +45,19 @@ function evaluateMatchCompletion(match, now) {
     const battingTeam = score.battingTeam;
     const innings = Number(score.innings || 1);
 
-    const formatInfo = getMatchFormatInfo(match.league);
+    const { isTestMatchFormat } = require('./fixtureFilter');
+    const formatInfo = (isTestMatchFormat(match) || match.format === 'TEST' || String(teamA_runs).includes('&') || String(teamB_runs).includes('&'))
+        ? { format: 'Test', maxDurationHours: 120.0, maxOvers: 450 }
+        : getMatchFormatInfo(match.league);
     const startTimeMs = match.startTime ? new Date(match.startTime).getTime() : 0;
     const hoursElapsed = startTimeMs > 0 ? (now.getTime() - startTimeMs) / (1000 * 60 * 60) : 0;
 
-    // Test match guard: Day 1 Stumps or day breaks are NOT match completion
-    if (formatInfo.format === 'Test') {
-        if (p2Score === 0 && p1Score > 0 && hoursElapsed < 96) {
+    // Test match guard: 5-day Test matches can span up to 4 innings and 120h.
+    // Never auto-complete on Stumps, 1st innings lead, or Oddspapi day-break flags.
+    if (formatInfo.format === 'Test' || match.isTestMatch || match.format === 'TEST') {
+        const hasFourInningsOrTarget = Number(score.innings || 1) >= 4 || target > 0;
+        const explicitFinished = (statusText === 'finished' || statusText === 'completed' || oversStr === 'final') && (hasFourInningsOrTarget || hoursElapsed >= 100);
+        if (!explicitFinished && hoursElapsed < 115) {
             return { isCompleted: false };
         }
     }

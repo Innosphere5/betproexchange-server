@@ -252,11 +252,20 @@ const updateLiveScores = async (io) => {
                 }
             }
 
+            const { isTestMatchFormat } = require('./fixtureFilter');
+            const isTestMatch = isTestMatchFormat({
+                league: matchInDb?.league || liveData.tournament?.tournamentName,
+                teamA: matchInDb?.teamA,
+                teamB: matchInDb?.teamB,
+                format: matchInDb?.format,
+                isTestMatch: matchInDb?.isTestMatch,
+            });
+
             const isLiveStatus = Boolean(liveData.status?.live === true || 
                                           liveData.status?.statusName === 'Live' || 
                                           liveData.status?.statusId === 1);
 
-            const isApiFinished = !isLiveStatus && (
+            const isApiFinished = !isLiveStatus && !isTestMatch && (
                                   liveData.status?.statusName === 'Finished' || 
                                   liveData.status?.statusId === 2
             );
@@ -268,7 +277,9 @@ const updateLiveScores = async (io) => {
 
             const isBallsExhausted = parsedScore.target > 0 && parsedScore.remBalls === 0 && parsedScore.remRuns > 0;
 
-            const isFinished = isApiFinished || (parsedScore.target > 0 && isTargetReached) || (!isLiveStatus && isBallsExhausted);
+            const isFinished = isTestMatch
+                ? false
+                : (isApiFinished || (parsedScore.target > 0 && isTargetReached) || (!isLiveStatus && isBallsExhausted));
 
             let winner = null; // Always derive winner fresh — never carry stale DB value for live matches
 

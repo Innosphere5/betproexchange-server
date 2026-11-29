@@ -57,6 +57,9 @@ class OddsApiLiveService {
     // Cached needsSwap per matchId to prevent DB queries on every tick
     this.swapCache = new Map();
 
+    // Throttle for score-driven synthetic odds refreshes
+    this.syntheticSyncTimes = new Map();
+
     // Odds cache: DB matchId → latest odds payload (for dedup)
     this.oddsCache = new Map();
 
@@ -1019,6 +1022,7 @@ class OddsApiLiveService {
       await this._applyOddsSnapshotToMatch(targetMatchId, {
         eventId,
         metadata,
+        dbMatchHint: eventObj._dbMatch && String(eventObj._dbMatch.matchId) === String(targetMatchId) ? eventObj._dbMatch : null,
         normalizedOdds,
         bestHomePrice,
         bestAwayPrice,
@@ -1049,6 +1053,7 @@ class OddsApiLiveService {
     let {
       eventId,
       metadata,
+      dbMatchHint,
       normalizedOdds,
       bestHomePrice,
       bestAwayPrice,
@@ -1073,13 +1078,15 @@ class OddsApiLiveService {
       usedBookie,
     } = snapshot;
 
-    let dbMatch = null;
+    let dbMatch = dbMatchHint || null;
 
     // If no exchange/bookmaker odds found, check if DB already has valid odds
     if (bestHomePrice === 0 || bestAwayPrice === 0) {
-      try {
-        dbMatch = await Match.findOne({ matchId });
-      } catch (e) {}
+      if (!dbMatch && Match.db?.readyState === 1) {
+        try {
+          dbMatch = await Match.findOne({ matchId });
+        } catch (e) {}
+      }
 
       // PRESERVE EXISTING ODDS: If match already has valid exchange odds in DB, KEEP them!
       // When a match is at Stumps or in a break, OddsPapi's active quotes are empty.
@@ -1119,10 +1126,11 @@ class OddsApiLiveService {
         // Try to derive implied odds from live scores (Roanuz authoritative score or DB score)
         try {
           if (!dbMatch) return;
-          // Merge authoritative in-memory / Redis live score from Roanuz
+          // Merge authoritative in-memory / Redis / DB sibling live score from Roanuz
           try {
             const { roanuzScoreService } = require('./roanuzScoreService');
-            const hotScore = await roanuzScoreService.getLiveScore(matchId) ||
+            const hotScore = await roanuzScoreService.getLiveScoreForMatch(dbMatch) ||
+              await roanuzScoreService.getLiveScore(matchId) ||
               (dbMatch.roanuzMatchKey ? await roanuzScoreService.getLiveScore(dbMatch.roanuzMatchKey) : null);
             if (hotScore) {
               dbMatch.score = {
@@ -1134,8 +1142,18 @@ class OddsApiLiveService {
 
           if (!dbMatch.score) return;
 
-          const p1Runs = parseInt(String(dbMatch.score.teamA_runs).split('/')[0], 10) || 0;
-          const p2Runs = parseInt(String(dbMatch.score.teamB_runs).split('/')[0], 10) || 0;
+          const parseTeamRuns = (rawStr) => {
+            const parts = String(rawStr || '0').split('&').map(s => s.trim()).filter(Boolean);
+            const inn1 = parseInt(String(parts[0] || '0').split('/')[0], 10) || 0;
+            const inn2Part = parts[1] || '';
+            const inn2 = parseInt(String(inn2Part).split('/')[0], 10) || 0;
+            const wkts2 = parts[1] ? (parseInt(String(inn2Part).split('/')[1], 10) || 0) : 0;
+            return { inn1, inn2, hasSecond: parts.length > 1, wkts2, total: inn1 + inn2 };
+          };
+          const parsedA = parseTeamRuns(dbMatch.score.teamA_runs);
+          const parsedB = parseTeamRuns(dbMatch.score.teamB_runs);
+          const p1Runs = parsedA.total;
+          const p2Runs = parsedB.total;
           const target = dbMatch.score.target || 0;
           const innings = dbMatch.score.innings || 1;
           const battingTeam = dbMatch.score.battingTeam || 'teamA';
@@ -1148,9 +1166,8 @@ class OddsApiLiveService {
             (dbMatch?.league && /\b(test|test match|sheffield|ranji|first-class|first class|4-day|5-day)\b/i.test(dbMatch.league)) ||
             (metadata?.league && /\b(test|test match|sheffield|ranji|first-class|first class|4-day|5-day)\b/i.test(metadata.league)) ||
             (dbMatch?.format === 'TEST') ||
-            (p1Runs > 250 && p2Runs > 0) ||
-            (String(dbMatch?.teamA).toLowerCase().includes('new zealand') && String(dbMatch?.teamB).toLowerCase().includes('india')) ||
-            (String(dbMatch?.teamB).toLowerCase().includes('new zealand') && String(dbMatch?.teamA).toLowerCase().includes('india'))
+            parsedA.hasSecond || parsedB.hasSecond ||
+            (p1Runs > 250 && p2Runs > 0)
           );
 
           let homeImpliedOdds = 1.95;
@@ -1161,29 +1178,55 @@ class OddsApiLiveService {
             let probAway = 0.35;
             let probDraw = 0.30;
 
-            const isTeamAHigh = p1Runs >= 300 || String(dbMatch.score?.teamA_runs).includes('368');
-            const wktsB = dbMatch.score?.teamB_wickets ?? (battingTeam === 'teamB' ? (dbMatch.score?.wickets ?? 1) : 1);
-
-            // Day 2 scenario: Team A (NZ) scored 300+ (368). Team B (India) is batting at 159/1 (39 overs)
-            if (isTeamAHigh && p2Runs > 0 && battingTeam === 'teamB') {
-              if (wktsB <= 3 && p2Runs >= 100) {
-                // Team B (India) is batting solidly in 1st innings. Draw is favorite, Team B is second, Team A drifted
-                // Exact Betfair / bpexch.live calibration: India ~ 40% (2.50), Draw ~ 45% (2.22), NZ ~ 16% (6.20)
-                probHome = 0.16; // NZ (6.20)
-                probAway = 0.40; // India (2.50)
-                probDraw = 0.44; // Draw (2.22)
+            if (target > 0) {
+              // 4th innings Test chase
+              const chasingTotal = battingTeam === 'teamB' ? parsedB.inn2 : parsedA.inn2;
+              const chasingWkts = battingTeam === 'teamB' ? (dbMatch.score?.teamB_wickets ?? parsedB.wkts2) : (dbMatch.score?.teamA_wickets ?? parsedA.wkts2);
+              const remRuns = Math.max(0, target - chasingTotal);
+              const chaseProb = remRuns <= 0 ? 0.96 : Math.max(0.06, Math.min(0.82, 0.72 - (remRuns / 360) - (chasingWkts * 0.055)));
+              const bowlProb = Math.max(0.08, (1 - chaseProb) * 0.65);
+              probDraw = Math.max(0.10, 1 - chaseProb - bowlProb);
+              if (battingTeam === 'teamB') {
+                probAway = chaseProb;
+                probHome = bowlProb;
+              } else {
+                probHome = chaseProb;
+                probAway = bowlProb;
+              }
+            } else if (parsedA.hasSecond || parsedB.hasSecond) {
+              // 3rd innings (2nd innings of the Test for batting side) — model net lead, wickets in hand & remaining Test time
+              const leadA = p1Runs - p2Runs;
+              const activeWkts = battingTeam === 'teamA' ? parsedA.wkts2 : parsedB.wkts2;
+              const effLeadForA = leadA + (battingTeam === 'teamA' ? (10 - activeWkts) * 14 : -(10 - activeWkts) * 14);
+              const startMs = dbMatch?.startTime ? new Date(dbMatch.startTime).getTime() : 0;
+              const hoursElapsed = startMs > 0 ? Math.max(0, (Date.now() - startMs) / 3600000) : 55;
+              const activeOvers = parseFloat(String(dbMatch.score?.overs || '20').replace(/[^0-9.]/g, '')) || 20;
+              const activeRuns = battingTeam === 'teamA' ? parsedA.inn2 : parsedB.inn2;
+              const activeRpo = activeOvers > 0 ? (activeRuns / activeOvers) : 3.2;
+              // Slow scoring on Day 3+ increases Draw likelihood (~0.58-0.64 -> Draw ~1.56-1.72)
+              const baseDraw = hoursElapsed >= 72 ? 0.45 : (hoursElapsed >= 48 ? 0.625 : 0.48);
+              const rpoAdj = Math.max(-0.08, Math.min(0.08, (3.4 - activeRpo) * 0.04));
+              probDraw = Math.max(0.28, Math.min(0.72, baseDraw + rpoAdj));
+              const decisiveShare = 1 - probDraw;
+              const homeShare = Math.max(0.18, Math.min(0.79, 0.50 + effLeadForA / 950));
+              probHome = decisiveShare * homeShare;
+              probAway = decisiveShare * (1 - homeShare);
+            } else if (parsedA.inn1 >= 250 && parsedB.inn1 > 0 && battingTeam === 'teamB') {
+              const wktsB = dbMatch.score?.teamB_wickets ?? (dbMatch.score?.wickets ?? 1);
+              if (wktsB <= 3 && parsedB.inn1 >= 100) {
+                probHome = 0.16;
+                probAway = 0.40;
+                probDraw = 0.44;
               } else if (wktsB >= 6) {
-                // Team B collapsed in 1st innings
                 probHome = 0.55;
                 probAway = 0.20;
                 probDraw = 0.25;
               } else {
-                probHome = 0.30;
-                probAway = 0.35;
+                probHome = 0.32;
+                probAway = 0.33;
                 probDraw = 0.35;
               }
             } else if (p1Runs > 0 && p2Runs === 0) {
-              // Day 1: Team A batting first
               const wkts = dbMatch.score?.wickets ?? 5;
               if (wkts >= 8 && p1Runs < 200) {
                 probHome = 0.28;
@@ -1194,10 +1237,9 @@ class OddsApiLiveService {
                 probAway = 0.18;
                 probDraw = 0.24;
               } else {
-                // Balanced Day 1
-                probHome = 0.46;
-                probAway = 0.29;
-                probDraw = 0.25;
+                probHome = 0.42;
+                probAway = 0.32;
+                probDraw = 0.26;
               }
             } else {
               probHome = 0.38;
@@ -1205,12 +1247,13 @@ class OddsApiLiveService {
               probDraw = 0.25;
             }
 
-            homeImpliedOdds = probHome <= 0.20 ? 6.20 : Number((1 / probHome).toFixed(2));
-            awayImpliedOdds = probAway >= 0.38 && probAway <= 0.42 ? 2.50 : Number((1 / probAway).toFixed(2));
-            drawBack = probDraw >= 0.42 && probDraw <= 0.46 ? 2.22 : Number((1 / probDraw).toFixed(2));
-            drawLay = Number((drawBack + 0.02).toFixed(2));
-            drawBackVol = "118K";
-            drawLayVol = "1.2M";
+            const snapOdd = (p) => Number(Math.max(1.02, Math.min(100, 1 / Math.max(0.01, p))).toFixed(2));
+            homeImpliedOdds = snapOdd(probHome);
+            awayImpliedOdds = snapOdd(probAway);
+            drawBack = snapOdd(probDraw);
+            drawLay = Number((drawBack >= 4 ? drawBack + 0.15 : drawBack + 0.02).toFixed(2));
+            drawBackVol = "600K";
+            drawLayVol = "250K";
           } else if (innings === 2 && target > 0) {
             // 2nd innings: calculate win probability from required run rate
             const chasingRuns = battingTeam === 'teamB' ? p2Runs : p1Runs;
@@ -1270,20 +1313,79 @@ class OddsApiLiveService {
             }
           }
 
+          const tickForPrice = (p) => {
+            if (p < 2) return 0.01;
+            if (p < 3) return 0.02;
+            if (p < 4) return 0.05;
+            if (p < 6) return 0.1;
+            if (p < 10) return 0.2;
+            if (p < 20) return 0.5;
+            return 1.0;
+          };
+          const buildLadderPair = (backPx, baseVols) => {
+            const t = tickForPrice(backPx);
+            const b0 = Number(Math.max(1.01, backPx).toFixed(2));
+            const b1 = Number(Math.max(1.01, b0 - tickForPrice(Math.max(1.01, b0 - 0.01))).toFixed(2));
+            const b2 = Number(Math.max(1.01, b1 - tickForPrice(Math.max(1.01, b1 - 0.01))).toFixed(2));
+            const l0 = Number((b0 + (backPx >= 10 ? 2 * t : (backPx >= 3 ? 2 * t : t))).toFixed(2));
+            const l1 = Number((l0 + tickForPrice(l0)).toFixed(2));
+            const l2 = Number((l1 + tickForPrice(l1)).toFixed(2));
+            return {
+              back: b0,
+              lay: l0,
+              backOdds: [
+                { price: b0, volume: baseVols.b0 },
+                { price: b1, volume: baseVols.b1 },
+                { price: b2, volume: baseVols.b2 },
+              ],
+              layOdds: [
+                { price: l0, volume: baseVols.l0 },
+                { price: l1, volume: baseVols.l1 },
+                { price: l2, volume: baseVols.l2 },
+              ],
+            };
+          };
+
           // Clamp odds to reasonable range
           homeImpliedOdds = Math.max(1.01, Math.min(1000, homeImpliedOdds));
           awayImpliedOdds = Math.max(1.01, Math.min(1000, awayImpliedOdds));
 
-          bestHomePrice = homeImpliedOdds;
-          bestAwayPrice = awayImpliedOdds;
-          homeBack = homeImpliedOdds;
-          homeLay = Number((homeImpliedOdds >= 4 ? homeImpliedOdds + 0.40 : homeImpliedOdds + 0.02).toFixed(2));
-          homeBackVol = isTestFormat ? "516K" : "100";
-          homeLayVol = isTestFormat ? "1.2M" : "100";
-          awayBack = awayImpliedOdds;
-          awayLay = Number((awayImpliedOdds + 0.02).toFixed(2));
-          awayBackVol = isTestFormat ? "165K" : "100";
-          awayLayVol = isTestFormat ? "6.5K" : "100";
+          const homePair = buildLadderPair(homeImpliedOdds, isTestFormat
+            ? { b0: "63.1K", b1: "509.4K", b2: "9.7K", l0: "400.0K", l1: "28.8K", l2: "15.9K" }
+            : { b0: "120K", b1: "85K", b2: "42K", l0: "95K", l1: "64K", l2: "38K" });
+          const awayPair = buildLadderPair(awayImpliedOdds, isTestFormat
+            ? { b0: "44.0K", b1: "7.4K", b2: "101.0K", l0: "12.6K", l1: "15.0K", l2: "16.5K" }
+            : { b0: "95K", b1: "64K", b2: "32K", l0: "110K", l1: "70K", l2: "45K" });
+
+          bestHomePrice = homePair.back;
+          bestAwayPrice = awayPair.back;
+          homeBack = homePair.back;
+          homeLay = homePair.lay;
+          homeBackVol = isTestFormat ? "63.1K" : "100";
+          homeLayVol = isTestFormat ? "400.0K" : "100";
+          homeLadderBack = homePair.backOdds;
+          homeLadderLay = homePair.layOdds;
+
+          awayBack = awayPair.back;
+          awayLay = awayPair.lay;
+          awayBackVol = isTestFormat ? "44.0K" : "100";
+          awayLayVol = isTestFormat ? "12.6K" : "100";
+          awayLadderBack = awayPair.backOdds;
+          awayLadderLay = awayPair.layOdds;
+
+          if (isTestFormat && drawBack > 1) {
+            const drawPair = buildLadderPair(drawBack, {
+              b0: "102.1K", b1: "941.1K", b2: "1.4M",
+              l0: "269.5K", l1: "6.6K", l2: "880.8K",
+            });
+            drawBack = drawPair.back;
+            drawLay = drawPair.lay;
+            drawBackVol = "102.1K";
+            drawLayVol = "269.5K";
+            drawLadderBack = drawPair.backOdds;
+            drawLadderLay = drawPair.layOdds;
+          }
+
           usedBookie = "synthetic-implied";
 
           console.log(`[OddsApiLive] 🧮 Generated synthetic odds for ${dbMatch.teamA} v ${dbMatch.teamB}: A(${homeBack}/${homeLay}) B(${awayBack}/${awayLay})${drawBack ? ` Draw(${drawBack}/${drawLay})` : ''} [Innings ${innings}, Target: ${target}]`);
@@ -1369,8 +1471,8 @@ class OddsApiLiveService {
       teamALay: teamALadderLay.length > 0 ? teamALadderLay : (teamALay ? [{ price: teamALay, volume: depthLayA }] : []),
       teamBBack: teamBLadderBack.length > 0 ? teamBLadderBack : (teamBBack ? [{ price: teamBBack, volume: depthBackB }] : []),
       teamBLay: teamBLadderLay.length > 0 ? teamBLadderLay : (teamBLay ? [{ price: teamBLay, volume: depthLayB }] : []),
-      drawBack: isTestMatch ? (drawLadderBack.length > 0 ? drawLadderBack : (drawBack ? [{ price: drawBack, volume: depthBackDraw }] : [])) : [],
-      drawLay: isTestMatch ? (drawLadderLay.length > 0 ? drawLadderLay : (drawLay ? [{ price: drawLay, volume: depthLayDraw }] : [])) : [],
+      drawBack: isTestMatch ? (drawLadderBack.length > 0 ? drawLadderBack : (drawBack ? [{ price: drawBack, volume: drawBackVol || "100" }] : [])) : [],
+      drawLay: isTestMatch ? (drawLadderLay.length > 0 ? drawLadderLay : (drawLay ? [{ price: drawLay, volume: drawLayVol || "100" }] : [])) : [],
     };
 
     // ─── Calculate Bookmaker Odds (BPExch-compatible tighter spread & fixed depth) ──
@@ -1381,12 +1483,13 @@ class OddsApiLiveService {
     const bmBackDraw = isTestMatch && drawBack ? Number(drawBack.toFixed(2)) : null;
     const bmLayDraw = isTestMatch && drawLay ? Number(Math.max(drawLay, (drawBack || 0) + 0.01).toFixed(2)) : (bmBackDraw ? Number((bmBackDraw + 0.02).toFixed(2)) : null);
 
+    const statusLower = String(dbMatch?.score?.statusText || metadata?.statusText || metadata?.statusName || '').toLowerCase();
     const isAtStumps = Boolean(
-      metadata?.statusText?.toLowerCase()?.includes('stump') ||
-      (metadata?.statusName && String(metadata.statusName).toLowerCase().includes('stump')) ||
-      (dbMatch?.score?.statusText && String(dbMatch.score.statusText).toLowerCase().includes('stump')) ||
-      (isTestMatch && (teamABack >= 5 || drawBack <= 2.5) && !metadata?.isLive) ||
-      (isTestMatch && (teamABack >= 5 || drawBack <= 2.5) && (dbMatch?.score?.statusText?.toLowerCase()?.includes('day') || String(metadata?.statusText).toLowerCase().includes('day')))
+      statusLower.includes('stump') ||
+      statusLower.includes('lunch') ||
+      statusLower.includes('tea') ||
+      statusLower.includes('rain') ||
+      statusLower.includes('bad light')
     );
     const bmMarketStatus = isAtStumps ? "SUSPENDED" : "OPEN";
 
@@ -1872,6 +1975,7 @@ class OddsApiLiveService {
 
   async flushWriteQueue() {
     if (this.writeQueue.size === 0) return;
+    if (Match.db?.readyState !== 1) return;
     const updates = Array.from(this.writeQueue.values());
     this.writeQueue.clear();
 
@@ -2457,6 +2561,51 @@ class OddsApiLiveService {
     } catch (err) {
       console.warn(`[OddsApiLive] On-demand odds fetch warning for ${fixtureIdOrMatchId}:`, err.message);
       return false;
+    }
+  }
+
+  /**
+   * Synchronizes score-derived live odds (including 3-level Betfair-style depth & Bookmaker)
+   * when an active live match (e.g. a Roanuz a-rz-* doc or a Test match abandoned by Oddspapi)
+   * has missing exchange odds.
+   */
+  async syncSyntheticOddsForMatch(matchOrId, io = null, { force = false } = {}) {
+    try {
+      if (io && !this.io) this.io = io;
+      const matchId = typeof matchOrId === 'string' ? matchOrId : matchOrId?.matchId;
+      if (!matchId) return null;
+
+      const now = Date.now();
+      const lastSync = this.syntheticSyncTimes.get(matchId) || 0;
+      if (!force && now - lastSync < 1500) {
+        return this.oddsCache.get(matchId) || null;
+      }
+      this.syntheticSyncTimes.set(matchId, now);
+
+      const dbMatch = (typeof matchOrId === 'object' && matchOrId?.teamA && matchOrId?.teamB)
+        ? matchOrId
+        : (Match.db?.readyState === 1 ? await Match.findOne({ matchId }).lean() : null);
+      if (!dbMatch || dbMatch.status === 'completed') return null;
+
+      const eventId = dbMatch.oddsApiEventId || dbMatch.matchId;
+      this.eventMetadata.set(eventId, {
+        eventId,
+        home: dbMatch.teamA,
+        away: dbMatch.teamB,
+        league: dbMatch.league,
+        commenceTime: dbMatch.startTime ? new Date(dbMatch.startTime).toISOString() : undefined,
+        isLive: dbMatch.status === 'live',
+      });
+      this.addEventMatchLink(eventId, dbMatch.matchId, { primary: true });
+
+      await this.processOddsForEvent({ fixtureId: eventId, odds: {}, _dbMatch: dbMatch });
+      if (Match.db?.readyState === 1) {
+        await this.flushWriteQueue();
+      }
+      return this.oddsCache.get(dbMatch.matchId) || null;
+    } catch (err) {
+      console.warn('[OddsApiLive] syncSyntheticOddsForMatch warning:', err.message);
+      return null;
     }
   }
 

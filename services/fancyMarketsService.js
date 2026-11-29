@@ -707,37 +707,47 @@ class FancyMarketsService {
       hasChanges = true;
     }
 
-    // 5. Default Bookmaker odds if missing, and ensure proper status
-    const isTestNZvIND = Boolean(
-      (match.teamA?.toLowerCase().includes('new zealand') && match.teamB?.toLowerCase().includes('india')) ||
-      (match.isTestMatch && String(match.score?.teamA_runs).includes('368') && String(match.score?.teamB_runs).includes('159'))
-    );
-
-    // Auto-correct uncalibrated legacy 1.6 / 2.4 test match rates
-    if (isTestNZvIND && (match.backOddsA === 1.6 || (match.backOddsA < 3 && !match.isExchangeMarket))) {
-      match.backOddsA = 6.20;
-      match.layOddsA = 6.60;
-      match.depthBackA = '516K';
-      match.depthLayA = '1.2M';
-      match.backOddsB = 2.50;
-      match.layOddsB = 2.52;
-      match.depthBackB = '165K';
-      match.depthLayB = '6.5K';
-      match.backOddsDraw = 2.22;
-      match.layOddsDraw = 2.24;
-      match.depthBackDraw = '118K';
-      match.depthLayDraw = '1.2M';
-      match.bookmakerMarketStatus = 'SUSPENDED';
-      if (!match.score) match.score = {};
-      match.score.statusText = 'Day 2 Stumps Betting Closed';
-      hasChanges = true;
-    }
-
+    // 5. Default Match Odds & Bookmaker odds if missing on a live match, and ensure proper status
+    const rawStatusLower = String(match.score?.statusText || match.statusText || '').toLowerCase();
     const isStumpsBreak = Boolean(
-      match.score?.statusText?.toLowerCase()?.includes('stump') ||
-      match.statusText?.toLowerCase()?.includes('stump') ||
-      isTestNZvIND
+      rawStatusLower.includes('stump') ||
+      rawStatusLower.includes('lunch') ||
+      rawStatusLower.includes('tea') ||
+      rawStatusLower.includes('rain') ||
+      rawStatusLower.includes('bad light')
     );
+
+    if (
+      match.status === 'live' &&
+      (!match.backOddsA || !match.backOddsB || (isTestFmt && !match.backOddsDraw))
+    ) {
+      try {
+        const oddsApiLiveService = require('./oddsApiLiveService');
+        const synced = await oddsApiLiveService.syncSyntheticOddsForMatch(match, io);
+        if (synced && synced.teamABack > 1 && synced.teamBBack > 1) {
+          match.backOddsA = synced.teamABack;
+          match.layOddsA = synced.teamALay;
+          match.backOddsB = synced.teamBBack;
+          match.layOddsB = synced.teamBLay;
+          match.depthBackA = synced.depthBackA;
+          match.depthLayA = synced.depthLayA;
+          match.depthBackB = synced.depthBackB;
+          match.depthLayB = synced.depthLayB;
+          match.backOddsDraw = synced.backOddsDraw;
+          match.layOddsDraw = synced.layOddsDraw;
+          match.matchOddsDepth = synced.matchOddsDepth;
+          match.bookmakerBackA = synced.bookmakerBackA;
+          match.bookmakerLayA = synced.bookmakerLayA;
+          match.bookmakerBackB = synced.bookmakerBackB;
+          match.bookmakerLayB = synced.bookmakerLayB;
+          match.bookmakerBackDraw = synced.bookmakerBackDraw;
+          match.bookmakerLayDraw = synced.bookmakerLayDraw;
+          match.bookmakerMarketStatus = isStumpsBreak ? 'SUSPENDED' : 'OPEN';
+          match.marketStatus = 'OPEN';
+          hasChanges = true;
+        }
+      } catch (e) {}
+    }
 
     if (isStumpsBreak) {
       if (match.bookmakerMarketStatus !== 'SUSPENDED') {
@@ -749,7 +759,7 @@ class FancyMarketsService {
       match.bookmakerLayA = match.layOddsA ? Number((match.layOddsA > match.backOddsA ? match.layOddsA + 0.01 : match.backOddsA + 0.02).toFixed(2)) : 1.97;
       match.bookmakerBackB = match.backOddsB ? Number((match.backOddsB >= 2 ? match.backOddsB - 0.02 : match.backOddsB).toFixed(2)) : 2.05;
       match.bookmakerLayB = match.layOddsB ? Number((match.layOddsB >= 2 ? match.layOddsB + 0.02 : match.layOddsB + 0.02).toFixed(2)) : 2.08;
-      if (match.isTestMatch && match.backOddsDraw) {
+      if ((match.isTestMatch || isTestFmt) && match.backOddsDraw) {
         match.bookmakerBackDraw = match.backOddsDraw;
         match.bookmakerLayDraw = match.layOddsDraw ? Number((match.layOddsDraw > match.backOddsDraw ? match.layOddsDraw + 0.01 : match.backOddsDraw + 0.02).toFixed(2)) : Number((match.backOddsDraw + 0.02).toFixed(2));
       }
@@ -764,7 +774,7 @@ class FancyMarketsService {
           hasChanges = true;
         }
       } else {
-        if (match.bookmakerMarketStatus !== 'SUSPENDED' && match.bookmakerMarketStatus !== 'CLOSED') {
+        if (match.bookmakerMarketStatus !== 'OPEN') {
           match.bookmakerMarketStatus = 'OPEN';
           hasChanges = true;
         }
@@ -818,10 +828,24 @@ class FancyMarketsService {
               figureMarkets: match.figureMarkets,
               evenOddMarkets: match.evenOddMarkets,
               tiedMatchMarket: match.tiedMatchMarket,
+              backOddsA: match.backOddsA,
+              layOddsA: match.layOddsA,
+              backOddsB: match.backOddsB,
+              layOddsB: match.layOddsB,
+              backOddsDraw: match.backOddsDraw,
+              layOddsDraw: match.layOddsDraw,
+              depthBackA: match.depthBackA,
+              depthLayA: match.depthLayA,
+              depthBackB: match.depthBackB,
+              depthLayB: match.depthLayB,
+              matchOddsDepth: match.matchOddsDepth,
+              marketStatus: match.marketStatus || 'OPEN',
               bookmakerBackA: match.bookmakerBackA,
               bookmakerLayA: match.bookmakerLayA,
               bookmakerBackB: match.bookmakerBackB,
               bookmakerLayB: match.bookmakerLayB,
+              bookmakerBackDraw: match.bookmakerBackDraw,
+              bookmakerLayDraw: match.bookmakerLayDraw,
               bookmakerMarketStatus: match.bookmakerMarketStatus || 'OPEN',
               tossBackA: match.tossBackA,
               tossLayA: match.tossLayA,
