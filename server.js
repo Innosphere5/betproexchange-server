@@ -665,7 +665,7 @@ app.get('/api/matches/:matchId/suspension-stream', (req, res) => {
 // Bet Placement Endpoint
 app.post('/api/user/bet', auth, async (req, res) => {
   try {
-    const { matchId, runner, stake, odds, isLive, type, marketType } = req.body;
+    const { matchId, runner, stake, odds, isLive, type, marketType, orderMode, isOpenBetOrder } = req.body;
     if (!matchId) return res.status(400).json({ error: 'Missing matchId' });
     if (!stake || isNaN(stake) || stake <= 0) return res.status(400).json({ error: 'Invalid stake' });
 
@@ -684,23 +684,31 @@ app.post('/api/user/bet', auth, async (req, res) => {
 
     // Validate that the match exists in the database from real API feed
     const altMatchId = String(matchId).startsWith('id') ? String(matchId).replace(/^id/, '') : ('id' + String(matchId));
-    const matchInDb = await Match.findOne({ matchId: { $in: [matchId, altMatchId] } });
-    if (!matchInDb) {
+    let activeMatchDoc = await Match.findOne({ matchId: { $in: [matchId, altMatchId] } });
+    if (!activeMatchDoc) {
       return res.status(404).json({ error: 'Match not found or is no longer available' });
     }
-    if (matchInDb.status === 'completed' || matchInDb.status === 'cancelled') {
+    if (activeMatchDoc.status === 'completed' || activeMatchDoc.status === 'cancelled') {
       return res.status(400).json({ error: 'This match has already concluded' });
     }
-    if (marketType === 'bookmaker' && matchInDb.bookmakerMarketStatus === 'CLOSED') {
+    if (marketType === 'bookmaker' && activeMatchDoc.bookmakerMarketStatus === 'CLOSED') {
       return res.status(400).json({ error: 'Bookmaker market is closed for this match' });
     }
-    if (matchInDb.marketStatus === 'CLOSED') {
+    if (activeMatchDoc.marketStatus === 'CLOSED') {
       return res.status(400).json({ error: 'Market is closed for this match' });
     }
 
     // Enforce suspension check
-    if (isMarketSuspended(matchInDb, runner, marketType)) {
+    if (isMarketSuspended(activeMatchDoc, runner, marketType)) {
       return res.status(400).json({ error: 'Market is currently suspended' });
+    }
+
+    // Enforce toss market validation: strictly closed for live or completed matches
+    if (marketType === 'toss') {
+      const isStartedOrLive = activeMatchDoc.status === 'live' || activeMatchDoc.status === 'completed' || activeMatchDoc.status === 'resulted' || (activeMatchDoc.startTime && new Date() >= new Date(activeMatchDoc.startTime));
+      if (isStartedOrLive || activeMatchDoc.tossMarketStatus === 'CLOSED' || activeMatchDoc.tossWinner) {
+        return res.status(400).json({ error: 'Toss betting is closed for this match (toss already completed)' });
+      }
     }
 
     // Acceptance delay D per PRICING_ENGINE_CONTEXT.md / SUSPENSION_ENGINE_CONTEXT.md Section 5
@@ -708,42 +716,55 @@ app.post('/api/user/bet', auth, async (req, res) => {
     if (acceptanceDelayMs > 0) {
       await new Promise(resolve => setTimeout(resolve, acceptanceDelayMs));
       const freshMatch = await Match.findOne({ matchId: { $in: [matchId, altMatchId] } });
-      if (!freshMatch || isMarketSuspended(freshMatch, runner, marketType)) {
+      if (!freshMatch || freshMatch.status === 'completed' || freshMatch.status === 'cancelled' || isMarketSuspended(freshMatch, runner, marketType)) {
         return res.status(400).json({ error: 'Market was suspended during acceptance delay' });
       }
+      activeMatchDoc = freshMatch;
     }
 
-    // Enforce toss market validation: strictly closed for live or completed matches
-    if (marketType === 'toss') {
-      const isStartedOrLive = matchInDb.status === 'live' || matchInDb.status === 'completed' || matchInDb.status === 'resulted' || (matchInDb.startTime && new Date() >= new Date(matchInDb.startTime));
-      if (isStartedOrLive || matchInDb.tossMarketStatus === 'CLOSED' || matchInDb.tossWinner) {
-        return res.status(400).json({ error: 'Toss betting is closed for this match (toss already completed)' });
-      }
-    }
-
-    // Check whether the submitted odds match current shown market odds or enter open bets
+    // Evaluate directional odds & order mode against fresh market prices
+    const { calculatePlacementDelta, evaluateOddsExecution } = require('./services/exposureEngine');
     const betType = (type || 'back').toLowerCase();
-    const validOdds = getValidMarketOddsList(matchInDb, runner, betType, marketType);
-    const matchesExpected = validOdds.some(expected => Math.abs(numOdds - expected) <= 0.001);
+    const resolvedOrderMode = String(orderMode || (isOpenBetOrder ? 'OPEN' : 'MARKET')).toUpperCase() === 'OPEN' ? 'OPEN' : 'MARKET';
+    const validOdds = getValidMarketOddsList(activeMatchDoc, runner, betType, marketType);
+    const execDecision = evaluateOddsExecution({
+      betType,
+      marketType: marketType || 'match_odds',
+      requestedOdds: numOdds,
+      validOdds,
+      orderMode: resolvedOrderMode,
+    });
 
-    // If odds match current market odds -> status is 'MATCHED'
-    // If user incremented or decremented odds away from market rate -> placed as 'OPEN' (unmatched bet queue)
-    const initialStatus = matchesExpected ? 'MATCHED' : 'OPEN';
+    if (execDecision.action === 'CANCEL') {
+      if (io) {
+        io.emit('bet_cancelled', {
+          userId: req.user.userId,
+          matchId,
+          runner,
+          odds: numOdds,
+          reason: execDecision.reason,
+        });
+      }
+      return res.status(400).json({ error: execDecision.reason, cancelled: true });
+    }
+
+    const initialStatus = execDecision.action === 'OPEN' ? 'OPEN' : 'MATCHED';
     const isOpenBet = initialStatus === 'OPEN';
+    const finalOdds = Number(execDecision.executionOdds || numOdds);
 
-    const officialMatchName = (matchInDb.teamA && matchInDb.teamB) 
-      ? `${matchInDb.teamA} v ${matchInDb.teamB}` 
+    const officialMatchName = (activeMatchDoc.teamA && activeMatchDoc.teamB)
+      ? `${activeMatchDoc.teamA} v ${activeMatchDoc.teamB}`
       : (req.body.matchName || 'Cricket Match');
 
-    // Calculate potential profit and liability accurately (Betfair Fancy lines use 1:1 even money instead of decimal multiplier)
+    // Calculate potential profit accurately (Betfair Fancy lines use 1:1 even money instead of decimal multiplier)
     const potentialProfit = isLineMarket
       ? Math.round(stake)
-      : (betType === 'back' ? Math.round(stake * (numOdds - 1)) : stake);
+      : (betType === 'back' ? Math.round(stake * (finalOdds - 1)) : Math.round(stake));
 
     // Resolve accurate category based on marketType and match sportKey
     let betCategory = marketType || 'cricket';
     if (!marketType || marketType === 'match_odds') {
-      const sport = (matchInDb.sportKey || '').toLowerCase();
+      const sport = (activeMatchDoc.sportKey || '').toLowerCase();
       if (sport.includes('soccer') || sport.includes('football')) betCategory = 'soccer';
       else if (sport.includes('tennis')) betCategory = 'tennis';
       else if (sport.includes('horse') || sport.includes('race')) betCategory = 'races';
@@ -754,13 +775,36 @@ app.post('/api/user/bet', auth, async (req, res) => {
     // Validate hierarchical max bet sizes and profit limits for cricket & sports markets
     await validateBetLimit(req.user.userId, betCategory, stake, potentialProfit);
 
-    const liability = isLineMarket
-      ? Math.round(stake)
-      : ((betType === 'lay' && numOdds > 1) ? Math.round(stake * (numOdds - 1)) : stake);
+    // Net Market Exposure Calculation (Req 1: allow hedging/counter-bets on same match even at 0 wallet balance)
+    const cleanMatchId = String(matchId).replace(/^id/, '');
+    const existingActiveBets = await Bet.find({
+      userId: req.user.userId,
+      matchId: { $in: [matchId, cleanMatchId, altMatchId] },
+      status: { $in: ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched'] },
+    }).lean();
+
+    const candidateBetObj = {
+      matchId,
+      runner,
+      stake: Math.round(Number(stake)),
+      odds: finalOdds,
+      type: betType,
+      marketType: marketType || 'match_odds',
+    };
+    const exposureResult = calculatePlacementDelta({
+      existingBets: existingActiveBets,
+      candidateBet: candidateBetObj,
+      isOpenBet,
+      matchDoc: activeMatchDoc,
+    });
+
+    const userQuery = exposureResult.requiredBalance > 0
+      ? { username: req.user.userId, walletBalance: { $gte: exposureResult.requiredBalance } }
+      : { username: req.user.userId };
 
     const user = await User.findOneAndUpdate(
-      { username: req.user.userId, walletBalance: { $gte: liability } },
-      { $inc: { walletBalance: -liability } },
+      userQuery,
+      { $inc: { walletBalance: -exposureResult.walletDelta } },
       { returnDocument: 'after' }
     );
 
@@ -771,12 +815,16 @@ app.post('/api/user/bet', auth, async (req, res) => {
       matchId,
       matchName: officialMatchName,
       runner,
-      stake,
-      odds: numOdds,
+      stake: Math.round(Number(stake)),
+      odds: finalOdds,
+      effectiveOdds: initialStatus === 'MATCHED' ? finalOdds : null,
       isLive: Boolean(isLive),
-      type: type || 'back',
+      type: betType,
       marketType: marketType || 'match_odds',
-      status: initialStatus
+      status: initialStatus,
+      lockedAmount: exposureResult.walletDelta,
+      exposureGroup: exposureResult.exposureGroup,
+      orderMode: resolvedOrderMode,
     });
     await newBet.save();
 
@@ -796,17 +844,22 @@ app.post('/api/user/bet', auth, async (req, res) => {
 
     // If placed as an open bet, immediately check if live odds can match it
     if (isOpenBet) {
-      checkAndMatchOpenBets(matchId, io, matchInDb).catch(() => {});
+      checkAndMatchOpenBets(matchId, io, activeMatchDoc, { bypassThrottle: true }).catch(() => {});
     }
 
-    res.json({ 
-      success: true, 
-      balance: user.walletBalance, 
+    const releasedAmount = exposureResult.walletDelta < 0 ? Math.abs(exposureResult.walletDelta) : 0;
+    res.json({
+      success: true,
+      balance: user.walletBalance,
       bet: newBet,
       isOpenBet,
-      message: isOpenBet 
-        ? `Open bet placed @ ${numOdds}. It will be matched when market odds reach this rate, or refunded if match concludes.`
-        : 'Bet placed successfully.'
+      walletDelta: exposureResult.walletDelta,
+      releasedExposure: releasedAmount,
+      message: isOpenBet
+        ? `Open bet placed @ ${finalOdds}. It will be matched when market odds reach this rate, or refunded if match concludes.`
+        : (releasedAmount > 0
+            ? `Bet hedged @ ${finalOdds}. Released ${releasedAmount} exposure back to wallet.`
+            : `Bet placed successfully @ ${finalOdds}.`)
     });
   } catch (err) {
     console.error('[BET PLACEMENT ERROR]', err);

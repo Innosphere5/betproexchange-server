@@ -9,41 +9,43 @@ const { shouldIncludeFixture, getCricketPriority, getMatchScheduleWindow } = req
  */
 const SLIM_CATALOG_PROJECTION = '-fancyMarkets -betfairFancyMarkets -figureMarkets -evenOddMarkets -tiedMatchMarket -matchOddsDepth -oddsData -score.batsmen';
 
-/** Deduplicate matches by normalized teams + date, always keeping `live` and priced entries. */
+/** Deduplicate matches by normalized matchId and teams + date, always keeping `live` and priced entries. */
 function deduplicateMatches(matches) {
   const uniqueMap = new Map();
+  const idToKey = new Map();
+
+  const shouldReplace = (existing, candidate) => {
+    const cHasOdds = candidate.backOddsA != null || candidate.backOddsB != null;
+    const eHasOdds = existing.backOddsA != null || existing.backOddsB != null;
+    const cHasScore = Boolean(candidate.roanuzMatchKey || (candidate.score?.overs && candidate.score.overs !== '0.0' && candidate.score.overs !== '0'));
+    const eHasScore = Boolean(existing.roanuzMatchKey || (existing.score?.overs && existing.score.overs !== '0.0' && existing.score.overs !== '0'));
+
+    if (candidate.status === 'live' && existing.status !== 'live') return true;
+    if (candidate.status !== 'live' && existing.status === 'live') return false;
+    if (cHasScore && !eHasScore) return true;
+    if (!cHasScore && eHasScore) return false;
+    if (cHasOdds && !eHasOdds) return true;
+    if (!cHasOdds && eHasOdds) return false;
+    return true;
+  };
+
   for (const m of matches || []) {
-    const mObj = m.toObject ? m.toObject() : m;
-    if (!mObj.teamA || !mObj.teamB) continue;
+    const mObj = m?.toObject ? m.toObject() : m;
+    if (!mObj?.teamA || !mObj?.teamB) continue;
+    const normId = String(mObj.matchId || '').trim().replace(/^id/i, '');
     const dateKey = mObj.startTime ? new Date(mObj.startTime).toISOString().slice(0, 10) : 'nodate';
     const teamsKey = [mObj.teamA.trim().toLowerCase(), mObj.teamB.trim().toLowerCase()].sort().join('-');
-    const key = `${teamsKey}_${dateKey}`;
+    const canonicalKey = (normId && idToKey.get(normId)) || `${teamsKey}_${dateKey}`;
 
-    if (uniqueMap.has(key)) {
-      const existing = uniqueMap.get(key);
-      const mHasOdds = mObj.backOddsA != null || mObj.backOddsB != null;
-      const existingHasOdds = existing.backOddsA != null || existing.backOddsB != null;
-      const mHasScore = Boolean(mObj.roanuzMatchKey || (mObj.score?.overs && mObj.score.overs !== '0.0' && mObj.score.overs !== '0'));
-      const existingHasScore = Boolean(existing.roanuzMatchKey || (existing.score?.overs && existing.score.overs !== '0.0' && existing.score.overs !== '0'));
-
-      if (mObj.status === 'live' && existing.status !== 'live') {
-        uniqueMap.set(key, mObj);
-      } else if (mObj.status === existing.status) {
-        if (mHasScore && !existingHasScore) {
-          uniqueMap.set(key, mObj);
-        } else if (!mHasScore && existingHasScore) {
-          // keep existing with verified live score / Roanuz link
-        } else if (mHasOdds && !existingHasOdds) {
-          uniqueMap.set(key, mObj);
-        } else if (!mHasOdds && existingHasOdds) {
-          // keep existing with odds
-        } else {
-          uniqueMap.set(key, mObj);
-        }
+    if (uniqueMap.has(canonicalKey)) {
+      const existing = uniqueMap.get(canonicalKey);
+      if (shouldReplace(existing, mObj)) {
+        uniqueMap.set(canonicalKey, mObj);
       }
     } else {
-      uniqueMap.set(key, mObj);
+      uniqueMap.set(canonicalKey, mObj);
     }
+    if (normId) idToKey.set(normId, canonicalKey);
   }
   return Array.from(uniqueMap.values());
 }

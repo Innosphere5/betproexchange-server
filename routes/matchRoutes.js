@@ -98,11 +98,18 @@ router.get('/:id', async (req, res) => {
 
         const redisCache = require('../services/upstashRedisCache');
         const resultCacheService = require('../services/resultCacheService');
+        const scoreProviderManager = require('../services/scoreProviderManager');
+        const activeLiveScoreHint = await scoreProviderManager.getLiveScore(lookupId).catch(() => null);
+        const isActivelyLiveInFeed = Boolean(activeLiveScoreHint && activeLiveScoreHint.status === 'live' && !activeLiveScoreHint.winner);
 
         // ⚡ Tier 0: Instant <1ms Completed Result Cache (auto-expires after 24h)
-        const instantResult = await resultCacheService.getCachedResultById(lookupId);
+        // Skip & evict stale Tier-0 completed result whenever Roanuz live feed shows match is actively live!
+        const instantResult = !isActivelyLiveInFeed ? await resultCacheService.getCachedResultById(lookupId) : null;
         if (instantResult && instantResult.status === 'completed') {
             return res.json(instantResult);
+        }
+        if (isActivelyLiveInFeed) {
+            resultCacheService.evictMatchIds([lookupId, altMatchId], { purgeSupabase: true }).catch(() => {});
         }
 
         // ⚡ Tier 1: Check Upstash Redis match cache (<5ms instant response)
@@ -111,9 +118,10 @@ router.get('/:id', async (req, res) => {
           await redisCache.get(`bpx:match:${altMatchId}`);
         if (cached && typeof cached === 'object') {
             const cachedCompleted = cached.status === 'completed' || cached.status === 'resulted' || cached.isCompleted || Boolean(cached.winner);
-            if (cachedCompleted) {
+            if (cachedCompleted && !isActivelyLiveInFeed) {
                 return res.json(cached);
             }
+            if (!cachedCompleted) {
             try {
                 const [hotOdds, hotScore] = await Promise.all([
                     redisCache.getOdds(lookupId) || redisCache.getOdds(lookupId.toLowerCase()) || redisCache.getOdds(altMatchId),
@@ -164,6 +172,7 @@ router.get('/:id', async (req, res) => {
             } catch (mergeErr) {}
 
             return res.json(cached);
+            }
         }
 
         const lookupRegex = new RegExp('^' + String(lookupId).replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&') + '$', 'i');
@@ -241,12 +250,30 @@ router.get('/:id', async (req, res) => {
             return res.status(404).json({ message: 'Match not found' });
         }
         
-        const isMatchAlreadyCompleted = match.status === 'completed' || match.status === 'resulted' || match.isCompleted || Boolean(match.winner);
+        let isMatchAlreadyCompleted = match.status === 'completed' || match.status === 'resulted' || match.isCompleted || Boolean(match.winner);
 
         if (isMatchAlreadyCompleted) {
-            // Ensure completed match is published to 24h Redis + Supabase cache (never overwrite with live score)
-            const canonical = await resultCacheService.publishCompletedMatchResult(match, null, { broadcastCatalog: false }).catch(() => null);
-            return res.json(canonical || (match.toObject ? match.toObject() : match));
+            // Safety check: if Roanuz live cache confirms match is actively in_play, reopen instead of serving stale result
+            const scoreProviderManager = require('../services/scoreProviderManager');
+            const liveCheckScore = await scoreProviderManager.getLiveScoreForMatch(match).catch(() => null);
+            if (liveCheckScore && liveCheckScore.status === 'live' && !liveCheckScore.winner) {
+                match.status = 'live';
+                match.winner = null;
+                match.completedAt = null;
+                match.isCompleted = false;
+                if (match.marketStatus === 'CLOSED') match.marketStatus = 'OPEN';
+                if (match.bookmakerMarketStatus === 'CLOSED') match.bookmakerMarketStatus = 'OPEN';
+                isMatchAlreadyCompleted = false;
+                await Match.updateOne(
+                    { matchId: match.matchId },
+                    { $set: { status: 'live', winner: null, completedAt: null, marketStatus: 'OPEN', bookmakerMarketStatus: 'OPEN' } }
+                ).catch(() => {});
+                await resultCacheService.evictMatchIds([match.matchId, match.roanuzMatchKey], { purgeSupabase: true }).catch(() => {});
+            } else {
+                // Ensure completed match is published to 24h Redis + Supabase cache (never overwrite with live score)
+                const canonical = await resultCacheService.publishCompletedMatchResult(match, null, { broadcastCatalog: false }).catch(() => null);
+                return res.json(canonical || (match.toObject ? match.toObject() : match));
+            }
         }
 
         // Merge authoritative in-memory / Redis live score from Roanuz primary or Sportmonks failover

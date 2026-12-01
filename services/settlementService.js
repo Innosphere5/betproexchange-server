@@ -5,6 +5,7 @@ const Match = require('../models/Match');
 const { distributeProfitLoss } = require('./hierarchyService');
 const { capProfitByLimit } = require('./limitService');
 const { expireAndRefundOpenBets } = require('./openBetMatcher');
+const { getExposureGroup, getStandaloneLiability } = require('./exposureEngine');
 const supabaseService = require('./supabaseService');
 
 /**
@@ -35,6 +36,118 @@ function getEffectiveSettlementRate(placedRate, marketRate) {
 }
 
 /**
+ * Pure group settlement calculator for a single user's active bets in a shared exposure group.
+ * Nets profit/loss across all hedged/offsetting bets on the match and reconciles exact locked exposure.
+ */
+async function computeGroupSettlementOutcome({ bets, winningTeam, match, isRefund, options = {}, capProfitFn = capProfitByLimit }) {
+    const normWinning = String(winningTeam || '').trim().toLowerCase();
+    const cleanWinning = normWinning.replace(/\s+bm$/i, '').trim();
+    const firstBet = bets[0] || {};
+    const totalLocked = bets.reduce(
+        (sum, bet) => sum + (bet.lockedAmount != null ? Number(bet.lockedAmount) : getStandaloneLiability(bet)),
+        0
+    );
+
+    if (isRefund) {
+        return {
+            isRefund: true,
+            totalLocked,
+            rawMarketPL: 0,
+            commission: 0,
+            finalNetPL: 0,
+            walletCredit: totalLocked,
+            houseNet: 0,
+            betOutcomes: bets.map((bet) => ({
+                bet,
+                status: 'cancelled',
+                effectiveOdds: Number(bet.odds || 0),
+                closingOdds: null,
+                payout: bet.lockedAmount != null ? Math.max(0, Number(bet.lockedAmount)) : getStandaloneLiability(bet),
+                rawPL: 0,
+                isWin: false,
+            })),
+        };
+    }
+
+    let rawMarketPL = 0;
+    const betOutcomes = [];
+
+    for (const bet of bets) {
+        const isBack = (bet.type || 'back').toLowerCase() === 'back';
+        const normRunner = String(bet.runner || '').trim().toLowerCase();
+        const cleanRunner = normRunner.replace(/\s+bm$/i, '').trim();
+
+        let runnerWon = false;
+        if (bet.marketType === 'tied_match') {
+            runnerWon = normWinning === 'tie' ? normRunner.includes('yes') : normRunner.includes('no');
+        } else {
+            const isDrawWinner = ['the draw', 'draw', 'x'].includes(cleanWinning);
+            const isDrawRunner = ['the draw', 'draw', 'x'].includes(cleanRunner);
+            if (isDrawWinner && isDrawRunner) {
+                runnerWon = true;
+            } else if (isDrawWinner !== isDrawRunner && (isDrawWinner || isDrawRunner)) {
+                runnerWon = false;
+            } else {
+                runnerWon = (cleanRunner === cleanWinning) ||
+                            (cleanWinning && cleanRunner && (cleanRunner.includes(cleanWinning) || cleanWinning.includes(cleanRunner)));
+            }
+        }
+
+        const isWin = isBack ? runnerWon : !runnerWon;
+        const liability = getStandaloneLiability(bet);
+
+        let currentMarketRate = options?.marketRates?.[bet.runner] || options?.currentRate || bet.closingOdds || bet.currentOdds;
+        if (currentMarketRate == null && match) {
+            const isTeamA = match.teamA && cleanRunner.includes(match.teamA.toLowerCase().trim());
+            const isTeamB = match.teamB && cleanRunner.includes(match.teamB.toLowerCase().trim());
+            if (isTeamA) {
+                currentMarketRate = isBack ? (match.backOddsA || match.bookmakerBackA) : (match.layOddsA || match.bookmakerLayA);
+            } else if (isTeamB) {
+                currentMarketRate = isBack ? (match.backOddsB || match.bookmakerBackB) : (match.layOddsB || match.bookmakerLayB);
+            }
+        }
+
+        const effectiveOdds = getEffectiveSettlementRate(bet.odds, currentMarketRate);
+        const profitIfWin = isBack ? Math.round(bet.stake * (effectiveOdds - 1)) : bet.stake;
+        const betRawPL = isWin ? profitIfWin : -liability;
+        rawMarketPL += betRawPL;
+
+        betOutcomes.push({
+            bet,
+            status: isWin ? 'won' : 'lost',
+            effectiveOdds,
+            closingOdds: currentMarketRate != null ? Number(currentMarketRate) : null,
+            payout: isWin ? (liability + Math.round(profitIfWin * 0.95)) : 0,
+            rawPL: betRawPL,
+            isWin,
+        });
+    }
+
+    let commission = 0;
+    let finalNetPL = rawMarketPL;
+    if (rawMarketPL > 0) {
+        commission = Math.round(rawMarketPL * 0.05);
+        const rawNetProfit = rawMarketPL - commission;
+        const capped = await capProfitFn(firstBet.userId, firstBet.marketType || 'cricket', rawNetProfit);
+        finalNetPL = Number(capped?.netProfit ?? rawNetProfit);
+    }
+
+    const walletCredit = totalLocked + finalNetPL;
+    const houseNet = -finalNetPL;
+
+    return {
+        isRefund: false,
+        totalLocked,
+        rawMarketPL,
+        commission,
+        finalNetPL,
+        walletCredit,
+        houseNet,
+        betOutcomes,
+    };
+}
+
+/**
  * settleMatch
  * @param {string} matchId - The unique ID of the match
  * @param {string} winningTeam - The team that won, or 'REFUND'/'VOID' for no result/ties
@@ -60,10 +173,10 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
         const match = await Match.findOne({ matchId: { $in: matchIdList } });
 
         // Find all active bets for this match (only match outcome markets: match_odds, bookmaker, tied_match)
-        const activeBets = await Bet.find({ 
-            matchId: { $in: matchIdList }, 
-            status: { $in: ['pending', 'MATCHED'] }, 
-            marketType: { $in: ['match_odds', 'bookmaker', 'tied_match', null, undefined, ''] } 
+        const activeBets = await Bet.find({
+            matchId: { $in: matchIdList },
+            status: { $in: ['pending', 'MATCHED', 'matched'] },
+            marketType: { $in: ['match_odds', 'bookmaker', 'tied_match', null, undefined, ''] }
         });
 
         if (activeBets.length === 0) {
@@ -75,153 +188,97 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
         const isRefund = ['refund', 'void'].includes(normWinning) || (normWinning === 'tie' && !activeBets.some(b => b.marketType === 'tied_match'));
         const settledForArchive = [];
 
+        // Group active bets by userId + exposureGroup so zero-balance & hedged books settle accurately as a net position
+        const groupedBets = new Map();
         for (const bet of activeBets) {
-            // Idempotency check (extra safety)
-            if (!['pending', 'MATCHED'].includes(bet.status)) continue;
+            if (!['pending', 'MATCHED', 'matched'].includes(bet.status)) continue;
+            const grp = bet.exposureGroup || getExposureGroup(bet.matchId, bet.marketType, bet.runner, match);
+            const key = `${bet.userId}::${grp}`;
+            if (!groupedBets.has(key)) groupedBets.set(key, []);
+            groupedBets.get(key).push(bet);
+        }
 
-            const isBack = bet.type === 'back';
-            const normRunner = String(bet.runner || '').trim().toLowerCase();
-            const cleanRunner = normRunner.replace(/\s+bm$/i, '').trim();
-            const cleanWinning = normWinning.replace(/\s+bm$/i, '').trim();
+        for (const [, userGroupBets] of groupedBets.entries()) {
+            const firstBet = userGroupBets[0];
+            const settlement = await computeGroupSettlementOutcome({
+                bets: userGroupBets,
+                winningTeam,
+                match,
+                isRefund,
+                options,
+                capProfitFn: capProfitByLimit,
+            });
 
-            let runnerWon = false;
-            if (bet.marketType === 'tied_match') {
-                if (normWinning === 'tie') {
-                    runnerWon = normRunner.includes('yes');
-                } else {
-                    runnerWon = normRunner.includes('no');
-                }
-            } else {
-                const isDrawWinner = ['the draw', 'draw', 'x'].includes(cleanWinning);
-                const isDrawRunner = ['the draw', 'draw', 'x'].includes(cleanRunner);
-                if (isDrawWinner && isDrawRunner) {
-                    runnerWon = true;
-                } else if (isDrawWinner !== isDrawRunner && (isDrawWinner || isDrawRunner)) {
-                    runnerWon = false;
-                } else {
-                    runnerWon = (cleanRunner === cleanWinning) || 
-                                (cleanWinning && cleanRunner && (cleanRunner.includes(cleanWinning) || cleanWinning.includes(cleanRunner)));
-                }
-            }
-
-            const isWin = isBack ? runnerWon : !runnerWon;
-            const liability = (!isBack && bet.odds > 1) ? Math.round(bet.stake * (bet.odds - 1)) : bet.stake;
-
-            if (isRefund) {
-                // REFUND Condition: Return the liability to the user
-                const user = await User.findOneAndUpdate(
-                    { username: bet.userId },
-                    { $inc: { walletBalance: liability } },
-                    { new: true }
+            // Atomically credit wallet with net settlement (totalLocked + net P/L)
+            let updatedUser = null;
+            if (settlement.walletCredit !== 0) {
+                updatedUser = await User.findOneAndUpdate(
+                    { username: firstBet.userId },
+                    { $inc: { walletBalance: settlement.walletCredit } },
+                    { returnDocument: 'after' }
                 );
-
-                bet.status = 'cancelled';
-                bet.result = winningTeam;
-                bet.settledAt = new Date();
-                await bet.save();
-                settledForArchive.push(bet);
-
-                console.log(`[BET REFUND] User: ${bet.userId} refunded ${liability} for ${bet.matchName}.`);
-
-                if (io && user) {
-                    io.emit('wallet_updated', { userId: user.username, balance: user.walletBalance });
-                    io.emit('bet_settled', {
-                        betId: bet._id,
-                        status: 'cancelled',
-                        message: `Match Void: ${liability} refunded`,
-                        matchName: bet.matchName
-                    });
-                }
-                continue;
-            }
-
-            // Resolve current/final market rate for this runner
-            let currentMarketRate = options?.marketRates?.[bet.runner] || options?.currentRate || bet.closingOdds || bet.currentOdds;
-            if (currentMarketRate == null && match) {
-                const isTeamA = match.teamA && cleanRunner.includes(match.teamA.toLowerCase().trim());
-                const isTeamB = match.teamB && cleanRunner.includes(match.teamB.toLowerCase().trim());
-                if (isTeamA) {
-                    currentMarketRate = isBack ? (match.backOddsA || match.bookmakerBackA) : (match.layOddsA || match.bookmakerLayA);
-                } else if (isTeamB) {
-                    currentMarketRate = isBack ? (match.backOddsB || match.bookmakerBackB) : (match.layOddsB || match.bookmakerLayB);
-                }
-            }
-
-            // Apply rate-7 numberline algorithm
-            const effectiveOdds = getEffectiveSettlementRate(bet.odds, currentMarketRate);
-
-            if (isWin) {
-                // User Won:
-                // For BACK: profit = stake * (effectiveOdds - 1). Return stake + netProfit (after 5% commission on net profit)
-                // For LAY: profit = stake. Return liability + netProfit (after 5% commission on net profit)
-                const profit = isBack ? Math.round(bet.stake * (effectiveOdds - 1)) : bet.stake;
-                const commission = Math.round(profit * 0.05);
-                const rawNetProfit = profit - commission;
-                const { netProfit } = await capProfitByLimit(bet.userId, bet.marketType || 'cricket', rawNetProfit);
-                const netPayout = liability + netProfit;
-                
-                const user = await User.findOneAndUpdate(
-                    { username: bet.userId },
-                    { $inc: { walletBalance: netPayout } },
-                    { new: true }
-                );
-
-                bet.status = 'won';
-                bet.effectiveOdds = effectiveOdds;
-                bet.closingOdds = currentMarketRate != null ? Number(currentMarketRate) : null;
-                bet.payout = netPayout;
-                bet.result = winningTeam;
-                bet.settledAt = new Date();
-                await bet.save();
-                settledForArchive.push(bet);
-
-                // House Loss = (Net Payout for user) - (Initial Liability already deducted)
-                const houseLoss = -(netPayout - liability);
-                await distributeProfitLoss(bet.userId, houseLoss, { matchName: bet.matchName, selection: bet.runner }, io);
-
-                console.log(`[BET WIN] User: ${bet.userId} won net profit ${netProfit} @ effectiveRate ${effectiveOdds} (Placed: ${bet.odds}, Market: ${currentMarketRate}, Payout: ${netPayout})`);
-
-                if (io) {
-                    io.emit('bet_settled', {
-                        betId: bet._id,
-                        status: 'won',
-                        effectiveRate: effectiveOdds,
-                        payout: netPayout,
-                        matchName: bet.matchName
-                    });
-                    
-                    if (user) {
-                        io.emit('wallet_updated', { userId: user.username, balance: user.walletBalance });
-                    }
-                }
             } else {
-                // User Lost: Liability is already deducted
-                bet.status = 'lost';
-                bet.effectiveOdds = effectiveOdds;
-                bet.closingOdds = currentMarketRate != null ? Number(currentMarketRate) : null;
-                bet.payout = 0;
-                bet.result = winningTeam;
-                bet.settledAt = new Date();
-                await bet.save();
-                settledForArchive.push(bet);
+                updatedUser = await User.findOne({ username: firstBet.userId });
+            }
 
-                // House Profit = Initial Liability
-                await distributeProfitLoss(bet.userId, liability, { matchName: bet.matchName, selection: bet.runner }, io);
+            if (updatedUser) {
+                try {
+                    const redisCache = require('./upstashRedisCache');
+                    redisCache.setUserWallet(updatedUser.username, {
+                        balance: updatedUser.walletBalance,
+                        credit: updatedUser.credit || 0
+                    }, 15000).catch(() => {});
+                } catch (_) {}
+            }
 
-                console.log(`[BET LOSE] User: ${bet.userId} lost liability of ${liability}`);
+            for (const item of settlement.betOutcomes) {
+                const b = item.bet;
+                b.status = item.status;
+                b.effectiveOdds = item.effectiveOdds;
+                b.closingOdds = item.closingOdds;
+                b.payout = item.payout;
+                b.result = winningTeam;
+                b.settledAt = new Date();
+                await b.save();
+                settledForArchive.push(b);
+            }
 
-                if (io) {
+            if (!isRefund && settlement.houseNet !== 0) {
+                await distributeProfitLoss(
+                    firstBet.userId,
+                    settlement.houseNet,
+                    { matchName: firstBet.matchName, selection: firstBet.runner },
+                    io
+                );
+            }
+
+            console.log(
+                `[SETTLEMENT GROUP] User: ${firstBet.userId} | Bets: ${userGroupBets.length} | Locked: ${settlement.totalLocked} | NetPL: ${settlement.finalNetPL} | WalletCredit: ${settlement.walletCredit} | HouseNet: ${settlement.houseNet}`
+            );
+
+            if (io) {
+                if (updatedUser) {
+                    io.emit('wallet_updated', { userId: updatedUser.username, balance: updatedUser.walletBalance });
+                }
+                for (const item of settlement.betOutcomes) {
                     io.emit('bet_settled', {
-                        betId: bet._id,
-                        status: 'lost',
-                        payout: 0,
-                        matchName: bet.matchName
+                        betId: item.bet._id,
+                        status: item.status,
+                        effectiveRate: item.effectiveOdds,
+                        payout: item.payout,
+                        netMarketPL: settlement.finalNetPL,
+                        matchName: item.bet.matchName,
+                        message: isRefund
+                            ? `Match Void: ${settlement.walletCredit} refunded`
+                            : (settlement.finalNetPL >= 0
+                                ? `Settled: +${settlement.finalNetPL} net profit`
+                                : `Settled: ${settlement.finalNetPL} net P/L`),
                     });
                 }
             }
         }
-        
-        console.log(`[SETTLEMENT] Finished resolving ${activeBets.length} bets for matchId: ${matchId}`);
+
+        console.log(`[SETTLEMENT] Finished resolving ${activeBets.length} bets (${groupedBets.size} net market group(s)) for matchId: ${matchId}`);
 
         if (settledForArchive.length > 0) {
             supabaseService.archiveSettledBets(settledForArchive).catch(() => {});
@@ -247,4 +304,4 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
     }
 };
 
-module.exports = { settleMatch, getEffectiveSettlementRate };
+module.exports = { settleMatch, getEffectiveSettlementRate, computeGroupSettlementOutcome };

@@ -389,9 +389,9 @@ class ResultCacheService {
   }
 
   /**
-   * Evict expired (>24h) result entries from Redis and provider memory caches.
+   * Evict expired (>24h) or reopened match result entries from Redis and (optionally) Supabase.
    */
-  async evictMatchIds(ids = []) {
+  async evictMatchIds(ids = [], { purgeSupabase = false } = {}) {
     const cleanSet = new Set();
     for (const id of ids) {
       if (!id) continue;
@@ -411,6 +411,10 @@ class ResultCacheService {
         this.redis.del(`bpx:score:${id}`),
         this.redis.del(`bpx:odds:${id}`),
       ]).catch(() => {});
+    }
+
+    if (purgeSupabase && cleanSet.size > 0 && typeof this.supabase?.deleteMatchResultsByIds === 'function') {
+      await this.supabase.deleteMatchResultsByIds(Array.from(cleanSet)).catch(() => {});
     }
 
     // Prune expired or explicitly evicted items from bpx:matches:results

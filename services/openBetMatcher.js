@@ -2,6 +2,13 @@ const Bet = require('../models/Bet');
 const Match = require('../models/Match');
 const User = require('../models/User');
 
+const {
+  evaluateOddsExecution,
+  calculateOpenToMatchedAdjustment,
+  getExposureGroup,
+  getStandaloneLiability,
+} = require('./exposureEngine');
+
 const lastCheckMap = new Map();
 
 function matchesTeamName(runnerStr, teamStr) {
@@ -116,12 +123,14 @@ function getActiveMarketOdds(matchInDb, runner, betType, marketType) {
 
 /**
  * Checks open bets for a match and matches any whose odds criteria are met by live market odds.
+ * Enforces directional matching (Back >= target, Lay <= target) and adjusts wallet exposure on match.
  */
-async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null) {
+async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options = {}) {
   if (!matchId) return 0;
   const now = Date.now();
+  const bypassThrottle = Boolean(options?.bypassThrottle || liveMatchDoc);
   const lastCheck = lastCheckMap.get(matchId) || 0;
-  if (now - lastCheck < 2000) return 0;
+  if (!bypassThrottle && now - lastCheck < 800) return 0;
   lastCheckMap.set(matchId, now);
 
   const cleanId = String(matchId).replace(/^id/, '');
@@ -136,48 +145,81 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null) {
 
   let match = liveMatchDoc;
   if (!match || !match.backOddsA) {
-    match = await Match.findOne({ matchId: { $in: [matchId, cleanId, altId] } });
+    const dbMatch = await Match.findOne({ matchId: { $in: [matchId, cleanId, altId] } }).lean();
+    match = match ? { ...(dbMatch || {}), ...match } : dbMatch;
   }
-  if (!match) return 0;
+  if (!match || match.status === 'completed' || match.status === 'cancelled') return 0;
 
   let matchedCount = 0;
 
   for (const bet of openBets) {
     const currentMarketOdds = getActiveMarketOdds(match, bet.runner, bet.type, bet.marketType);
-    if (!currentMarketOdds || isNaN(currentMarketOdds) || currentMarketOdds <= 1) continue;
-
-    const betOdds = Number(bet.odds);
-    const isBack = (bet.type || 'back').toLowerCase() === 'back';
-    let shouldMatch = false;
-
-    // BACK BET: Matches if live market back odds reaches or exceeds user's requested odds,
-    // or if the market odds match the user's requested odds within small rounding tolerance
-    if (isBack) {
-      if (currentMarketOdds >= betOdds || Math.abs(currentMarketOdds - betOdds) <= 0.001) {
-        shouldMatch = true;
-      }
-    } else {
-      // LAY BET: Matches if live market lay odds drops to or is below user's requested odds,
-      // or if the market odds match user's requested odds
-      if (currentMarketOdds <= betOdds || Math.abs(currentMarketOdds - betOdds) <= 0.001) {
-        shouldMatch = true;
-      }
+    const isLineMarket = String(bet.marketType || '').toLowerCase() === 'betfair_fancy';
+    if (!currentMarketOdds || isNaN(currentMarketOdds) || (isLineMarket ? currentMarketOdds <= 0 : currentMarketOdds <= 1)) {
+      continue;
     }
 
-    if (shouldMatch) {
+    const decision = evaluateOddsExecution({
+      betType: bet.type,
+      marketType: bet.marketType || 'match_odds',
+      requestedOdds: Number(bet.odds),
+      validOdds: [currentMarketOdds],
+      orderMode: 'MARKET',
+    });
+
+    if (decision.action === 'MATCH') {
+      const execOdds = Number(decision.executionOdds || bet.odds);
+      const groupKey = bet.exposureGroup || getExposureGroup(bet.matchId, bet.marketType, bet.runner, match);
+      const userMatchedBets = await Bet.find({
+        userId: bet.userId,
+        matchId: { $in: [matchId, cleanId, altId] },
+        status: { $in: ['MATCHED', 'matched', 'pending'] },
+      }).lean();
+      const sameGroupMatched = userMatchedBets.filter(
+        (b) => (b.exposureGroup || getExposureGroup(b.matchId, b.marketType, b.runner, match)) === groupKey
+      );
+
+      const candidateForMatch = { ...(bet.toObject ? bet.toObject() : bet), odds: execOdds };
+      const adj = calculateOpenToMatchedAdjustment({
+        existingGroupBets: sameGroupMatched,
+        openBet: candidateForMatch,
+        matchDoc: match,
+      });
+
+      let updatedUser = null;
+      if (adj.walletCredit !== 0) {
+        const query = adj.walletCredit < 0
+          ? { username: bet.userId, walletBalance: { $gte: Math.abs(adj.walletCredit) } }
+          : { username: bet.userId };
+        updatedUser = await User.findOneAndUpdate(
+          query,
+          { $inc: { walletBalance: adj.walletCredit } },
+          { returnDocument: 'after' }
+        );
+        if (!updatedUser && adj.walletCredit < 0) {
+          continue; // Insufficient balance to promote open order
+        }
+      }
+
       bet.status = 'MATCHED';
-      bet.effectiveOdds = betOdds;
+      bet.odds = execOdds;
+      bet.effectiveOdds = execOdds;
+      bet.lockedAmount = adj.newLockedAmount;
+      bet.exposureGroup = adj.exposureGroup;
       await bet.save();
       matchedCount++;
 
-      console.log(`[OPEN BET MATCHED] Bet ${bet._id} (${bet.type.toUpperCase()}) for user ${bet.userId} matched at odds ${betOdds} (Market: ${currentMarketOdds}) on ${bet.matchName}`);
+      console.log(`[OPEN BET MATCHED] Bet ${bet._id} (${(bet.type || 'back').toUpperCase()}) for user ${bet.userId} matched at odds ${execOdds} (Market: ${currentMarketOdds}, walletCredit: ${adj.walletCredit}) on ${bet.matchName}`);
 
       if (io) {
+        if (updatedUser) {
+          io.emit('wallet_updated', { userId: updatedUser.username, balance: updatedUser.walletBalance });
+        }
         io.emit('open_bet_matched', {
           betId: bet._id,
           matchId: bet.matchId,
           runner: bet.runner,
-          odds: bet.odds,
+          odds: execOdds,
           stake: bet.stake,
           type: bet.type,
           userId: bet.userId,
@@ -211,22 +253,26 @@ async function expireAndRefundOpenBets(matchId, io, reason = 'MATCH_CONCLUDED') 
   let refundedCount = 0;
 
   for (const bet of openBets) {
-    const isBack = (bet.type || 'back').toLowerCase() === 'back';
-    const liability = (!isBack && bet.odds > 1) ? Math.round(bet.stake * (bet.odds - 1)) : bet.stake;
+    const refundAmount = bet.lockedAmount != null
+      ? Math.max(0, Number(bet.lockedAmount))
+      : getStandaloneLiability(bet);
 
-    const user = await User.findOneAndUpdate(
-      { username: bet.userId },
-      { $inc: { walletBalance: liability } },
-      { new: true }
-    );
+    const user = refundAmount > 0
+      ? await User.findOneAndUpdate(
+          { username: bet.userId },
+          { $inc: { walletBalance: refundAmount } },
+          { returnDocument: 'after' }
+        )
+      : await User.findOne({ username: bet.userId });
 
     bet.status = 'CANCELLED';
+    bet.lockedAmount = 0;
     bet.result = 'EXPIRED_UNMATCHED';
     bet.settledAt = new Date();
     await bet.save();
     refundedCount++;
 
-    console.log(`[OPEN BET GARBAGE REFUND] User ${bet.userId} refunded ${liability} for unmatched open bet on ${bet.matchName} (${reason})`);
+    console.log(`[OPEN BET GARBAGE REFUND] User ${bet.userId} refunded ${refundAmount} for unmatched open bet on ${bet.matchName} (${reason})`);
 
     if (io) {
       if (user) {
@@ -235,7 +281,7 @@ async function expireAndRefundOpenBets(matchId, io, reason = 'MATCH_CONCLUDED') 
       io.emit('bet_settled', {
         betId: bet._id,
         status: 'cancelled',
-        message: `Unmatched open bet expired & refunded: ${liability}`,
+        message: `Unmatched open bet expired & refunded: ${refundAmount}`,
         matchName: bet.matchName
       });
     }
@@ -258,33 +304,37 @@ async function cancelUserOpenBet(betId, username, io) {
     throw new Error('Only open/unmatched bets can be cancelled');
   }
 
-  const isBack = (bet.type || 'back').toLowerCase() === 'back';
-  const liability = (!isBack && bet.odds > 1) ? Math.round(bet.stake * (bet.odds - 1)) : bet.stake;
+  const refundAmount = bet.lockedAmount != null
+    ? Math.max(0, Number(bet.lockedAmount))
+    : getStandaloneLiability(bet);
 
-  const user = await User.findOneAndUpdate(
-    { username: bet.userId },
-    { $inc: { walletBalance: liability } },
-    { new: true }
-  );
+  const user = refundAmount > 0
+    ? await User.findOneAndUpdate(
+        { username: bet.userId },
+        { $inc: { walletBalance: refundAmount } },
+        { returnDocument: 'after' }
+      )
+    : await User.findOne({ username: bet.userId });
 
   bet.status = 'CANCELLED';
+  bet.lockedAmount = 0;
   bet.result = 'USER_CANCELLED';
   bet.settledAt = new Date();
   await bet.save();
 
-  console.log(`[USER CANCEL OPEN BET] User ${username} cancelled open bet ${betId}, refunded ${liability}`);
+  console.log(`[USER CANCEL OPEN BET] User ${username} cancelled open bet ${betId}, refunded ${refundAmount}`);
 
   if (io && user) {
     io.emit('wallet_updated', { userId: user.username, balance: user.walletBalance });
     io.emit('bet_settled', {
       betId: bet._id,
       status: 'cancelled',
-      message: `Open bet cancelled. ${liability} refunded.`,
+      message: `Open bet cancelled. ${refundAmount} refunded.`,
       matchName: bet.matchName
     });
   }
 
-  return { success: true, refunded: liability, balance: user?.walletBalance || 0 };
+  return { success: true, refunded: refundAmount, balance: user?.walletBalance || 0 };
 }
 
 module.exports = {

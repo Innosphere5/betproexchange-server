@@ -228,8 +228,10 @@ test('SupabaseService: Automatic failover to Secondary DB when Primary is full /
   assert.equal(fetchedNew.source, 'supabase:secondary');
 });
 
-test('Environment wiring: Sportmonks pool & Dual Supabase nodes loaded', () => {
-  assert.ok(poolClient.slots.length >= 1, 'Sportmonks pool must load at least 1 API key');
+test('Environment wiring: Roanuz-exclusive mode & Dual Supabase nodes loaded', () => {
+  const realScoreMgr = require('../services/scoreProviderManager');
+  assert.equal(realScoreMgr._getMode(), 'roanuz', 'ScoreProviderManager must default to Roanuz exclusive mode');
+  assert.equal(realScoreMgr._hasSportmonksKeys(), false, 'Sportmonks must be disabled in Roanuz-only mode');
   assert.equal(realSupabaseService.nodes.length, 2, 'SupabaseService must load Primary and Secondary DB nodes');
   assert.equal(realSupabaseService.nodes[0].name, 'primary');
   assert.equal(realSupabaseService.nodes[1].name, 'secondary');

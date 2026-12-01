@@ -1717,10 +1717,15 @@ class OddsApiLiveService {
         isLive: metadata.isLive
       });
 
-      // Match any open bets whose requested odds rate matches or is satisfied by new market rate
+      // Match any open bets immediately using fresh live odds payload (bypass DB writeQueue lag)
       try {
         const { checkAndMatchOpenBets } = require('./openBetMatcher');
-        checkAndMatchOpenBets(matchId, this.io).catch(() => { });
+        checkAndMatchOpenBets(
+          matchId,
+          this.io,
+          { ...oddsPayload, teamA: dbTeamAName, teamB: dbTeamBName, matchId },
+          { bypassThrottle: true }
+        ).catch(() => {});
       } catch (err) { }
     }
 

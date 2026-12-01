@@ -23,6 +23,8 @@ class ScoreProviderManager {
     this.sportmonks = deps.sportmonks || sportmonksScoreService;
     this.poolClient = deps.poolClient || poolClient;
     this.MatchModel = deps.MatchModel || Match;
+    this._hasInjectedFailoverDeps = Boolean(deps.sportmonks || deps.poolClient);
+    this._explicitMode = deps.mode || null;
 
     this.failureThreshold = Number(process.env.ROANUZ_FAILOVER_THRESHOLD || 2);
     this.recoveryProbeIntervalMs = Number(process.env.ROANUZ_RECOVERY_PROBE_MS || 60000);
@@ -48,9 +50,12 @@ class ScoreProviderManager {
   }
 
   _getMode() {
-    const mode = String(process.env.SCORE_PROVIDER_MODE || 'auto').toLowerCase().trim();
-    if (mode === 'sportmonks' || mode === 'roanuz') return mode;
-    return 'auto';
+    if (this._explicitMode) return this._explicitMode;
+    if (this._hasInjectedFailoverDeps) return 'auto';
+    if (process.env.SPORTMONKS_ENABLED === 'false') return 'roanuz';
+    const mode = String(process.env.SCORE_PROVIDER_MODE || 'roanuz').toLowerCase().trim();
+    if (mode === 'sportmonks' || mode === 'auto') return mode;
+    return 'roanuz';
   }
 
   _initialProvider() {
@@ -60,6 +65,7 @@ class ScoreProviderManager {
   }
 
   _hasSportmonksKeys() {
+    if (this._getMode() === 'roanuz') return false;
     return (this.poolClient?.slots?.length || 0) > 0;
   }
 
@@ -300,6 +306,9 @@ class ScoreProviderManager {
 
   async getLiveScore(matchId) {
     if (!matchId) return null;
+    if (this._getMode() === 'roanuz' || !this._hasSportmonksKeys()) {
+      return await this.roanuz.getLiveScore(matchId).catch(() => null);
+    }
     const primarySvc = this.activeProvider === 'sportmonks' ? this.sportmonks : this.roanuz;
     const secondarySvc = this.activeProvider === 'sportmonks' ? this.roanuz : this.sportmonks;
 
@@ -313,6 +322,9 @@ class ScoreProviderManager {
 
   async getLiveScoreForMatch(match) {
     if (!match) return null;
+    if (this._getMode() === 'roanuz' || !this._hasSportmonksKeys()) {
+      return await this.roanuz.getLiveScoreForMatch(match).catch(() => null);
+    }
     const primarySvc = this.activeProvider === 'sportmonks' ? this.sportmonks : this.roanuz;
     const secondarySvc = this.activeProvider === 'sportmonks' ? this.roanuz : this.sportmonks;
 
@@ -325,15 +337,15 @@ class ScoreProviderManager {
   }
 
   hasCachedScore(match) {
-    const ids = [match?.matchId, match?.roanuzMatchKey, match?.sportmonksFixtureId ? String(match.sportmonksFixtureId) : null].filter(Boolean);
+    const useSportmonks = this._getMode() !== 'roanuz' && this._hasSportmonksKeys();
+    const ids = [match?.matchId, match?.roanuzMatchKey, useSportmonks && match?.sportmonksFixtureId ? String(match.sportmonksFixtureId) : null].filter(Boolean);
     for (const id of ids) {
       const clean = String(id);
       const alt = clean.startsWith('id') ? clean.replace(/^id/, '') : ('id' + clean);
       if (
         this.roanuz.memoryCache?.has(clean) ||
         this.roanuz.memoryCache?.has(alt) ||
-        this.sportmonks.memoryCache?.has(clean) ||
-        this.sportmonks.memoryCache?.has(alt)
+        (useSportmonks && (this.sportmonks.memoryCache?.has(clean) || this.sportmonks.memoryCache?.has(alt)))
       ) {
         return true;
       }

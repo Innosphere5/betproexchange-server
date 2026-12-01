@@ -431,6 +431,36 @@ class SupabaseService {
     return { deletedCount: totalDeleted };
   }
 
+  /** Explicitly delete match_results rows by match_id (used when reopening falsely-completed live matches). */
+  async deleteMatchResultsByIds(ids = []) {
+    const clean = Array.from(new Set((ids || []).map((id) => String(id || '').trim()).filter(Boolean)));
+    if (clean.length === 0) return { deletedCount: 0 };
+
+    const candidates = this._getOrderedCandidateNodes();
+    if (candidates.length === 0) return { deletedCount: 0, skipped: true };
+
+    let totalDeleted = 0;
+    for (const node of candidates) {
+      try {
+        const { data, error } = await node.client
+          .from('match_results')
+          .delete()
+          .in('match_id', clean)
+          .select('match_id');
+        if (error) {
+          this._handleNodeError(node, 'deleteMatchResultsByIds', error);
+          continue;
+        }
+        const count = Array.isArray(data) ? data.length : 0;
+        totalDeleted += count;
+        this._recordNodeSuccess(node);
+      } catch (err) {
+        this._handleNodeError(node, 'deleteMatchResultsByIds', err);
+      }
+    }
+    return { deletedCount: totalDeleted };
+  }
+
   /**
    * Read non-expired completed match results (<24h old) merged seamlessly across configured DBs
    * so results remain visible even during/after Primary -> Secondary failover.

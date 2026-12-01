@@ -203,8 +203,12 @@ class SportmonksPoolClient {
     this.slots = [];
     this.rrIndex = 0;  // round-robin pointer
 
-    // Load all API keys from environment
-    const envKeys = [
+    const sportmonksDisabled =
+      process.env.SPORTMONKS_ENABLED === 'false' ||
+      String(process.env.SCORE_PROVIDER_MODE || '').toLowerCase().trim() === 'roanuz';
+
+    // Load all API keys from environment unless explicitly disabled
+    const envKeys = sportmonksDisabled ? [] : [
       'SPORTMONKS_API_KEY',
       'SPORTMONKS_API_KEY_2',
       'SPORTMONKS_API_KEY_3',
@@ -222,8 +226,10 @@ class SportmonksPoolClient {
       }
     }
 
-    if (this.slots.length === 0) {
-      console.error('[ApiPool] ❌ No Sportmonks API keys found in environment!');
+    if (sportmonksDisabled) {
+      console.log('[ApiPool] ⏸️ Sportmonks disabled (Roanuz exclusive live score mode).');
+    } else if (this.slots.length === 0) {
+      console.log('[ApiPool] ⏸️ No Sportmonks API keys active.');
     } else {
       const capacity = this.slots.length * TRIAL_LIMIT;
       console.log(`[ApiPool] ✅ ${this.slots.length} key(s) loaded. Combined capacity: ${capacity} req/min`);
@@ -243,8 +249,10 @@ class SportmonksPoolClient {
     // Stale cache — last successful response per endpoint (for last-resort fallback)
     this.staleCache = new Map();
 
-    // Health log — periodic status to console
-    this._startHealthMonitor();
+    // Health log — periodic status to console only when Sportmonks keys are active
+    if (this.slots.length > 0) {
+      this._startHealthMonitor();
+    }
   }
 
   // ── Key Selection Algorithm ─────────────────────────────────────────

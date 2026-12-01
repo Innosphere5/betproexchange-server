@@ -262,13 +262,13 @@ const updateLiveScores = async (io) => {
                 isTestMatch: matchInDb?.isTestMatch,
             });
 
-            const isLiveStatus = Boolean(liveData.status?.live === true || 
-                                          liveData.status?.statusName === 'Live' || 
-                                          liveData.status?.statusId === 1);
+            const isLiveStatus = Boolean(liveData.status?.live === true ||
+                liveData.status?.statusName === 'Live' ||
+                liveData.status?.statusId === 1);
 
             const isApiFinished = !isLiveStatus && !isTestMatch && (
-                                  liveData.status?.statusName === 'Finished' || 
-                                  liveData.status?.statusId === 2
+                liveData.status?.statusName === 'Finished' ||
+                liveData.status?.statusId === 2
             );
 
             const isTargetReached = parsedScore.target > 0 && (
@@ -278,9 +278,24 @@ const updateLiveScores = async (io) => {
 
             const isBallsExhausted = parsedScore.target > 0 && parsedScore.remBalls === 0 && parsedScore.remRuns > 0;
 
+            let isApiConfirmedFinished = isApiFinished;
+            if (isApiFinished) {
+                try {
+                    const { verifyMatchCompletionWithRoanuz } = require('./resultSettlementService');
+                    const rzCheck = await verifyMatchCompletionWithRoanuz(matchInDb, liveData);
+                    if (rzCheck.known && !rzCheck.confirmedCompleted) {
+                        console.log(`[ScoreService] ⏸️ Match ${matchId} (${matchInDb.teamA} v ${matchInDb.teamB}) still active in Roanuz (${rzCheck.rzStatus}/${rzCheck.rzPlayStatus}) — ignoring Oddspapi Finished.`);
+                        isApiConfirmedFinished = false;
+                        if (rzCheck.roanuzKey && !matchInDb.roanuzMatchKey) {
+                            await Match.updateOne({ matchId }, { $set: { roanuzMatchKey: rzCheck.roanuzKey } }).catch(() => { });
+                        }
+                    }
+                } catch (_) { }
+            }
+
             const isFinished = isTestMatch
                 ? false
-                : (isApiFinished || (parsedScore.target > 0 && isTargetReached) || (!isLiveStatus && isBallsExhausted));
+                : (isApiConfirmedFinished || (parsedScore.target > 0 && isTargetReached) || (!isLiveStatus && isBallsExhausted));
 
             let winner = null; // Always derive winner fresh — never carry stale DB value for live matches
 
@@ -330,18 +345,18 @@ const updateLiveScores = async (io) => {
                         teamB_runs: teamB_score,
                         teamA_wickets: parsedScore.teamA_wickets,
                         teamB_wickets: parsedScore.teamB_wickets,
-                        overs:      oversDisplay,
-                        wickets:    parsedScore.wickets,
-                        target:     parsedScore.target,
-                        runRate:    parsedScore.runRate,
+                        overs: oversDisplay,
+                        wickets: parsedScore.wickets,
+                        target: parsedScore.target,
+                        runRate: parsedScore.runRate,
                         reqRunRate: parsedScore.reqRunRate,
-                        thisOver:   parsedScore.thisOver,
-                        remRuns:    parsedScore.remRuns,
-                        remBalls:   parsedScore.remBalls,
+                        thisOver: parsedScore.thisOver,
+                        remRuns: parsedScore.remRuns,
+                        remBalls: parsedScore.remBalls,
                         battingTeam: parsedScore.battingTeam,
                         battingTeamName: parsedScore.battingTeamName,
-                        innings:    parsedScore.innings,
-                        periods:    parsedScore.periods,
+                        innings: parsedScore.innings,
+                        periods: parsedScore.periods,
                         // Track whether overs came from real odds market data or were estimated
                         oversSource: parsedScore.oversSource || 'estimated',
                         lastUpdated: new Date()
@@ -391,7 +406,7 @@ const updateLiveScores = async (io) => {
                         { ...updatedDoc, ...updatePayload, matchId },
                         io,
                         { broadcastCatalog: true }
-                    ).catch(() => {});
+                    ).catch(() => { });
                     settleMatch(matchId, winner || 'VOID', io).catch(err => {
                         console.error('[ScoreService] Settlement error:', err.message);
                     });
@@ -414,39 +429,39 @@ const updateLiveScores = async (io) => {
 
             if (io) {
                 io.emit('live_score_update', {
-                    matchId:    matchId,
-                    score:      parsedScore.battingTeam === 'teamB' ? p2Total : p1Total,
-                    overs:      oversDisplay,
-                    wickets:    parsedScore.wickets,
+                    matchId: matchId,
+                    score: parsedScore.battingTeam === 'teamB' ? p2Total : p1Total,
+                    overs: oversDisplay,
+                    wickets: parsedScore.wickets,
                     teamA_wickets: parsedScore.teamA_wickets,
                     teamB_wickets: parsedScore.teamB_wickets,
-                    status:     currentStatus,
+                    status: currentStatus,
                     teamA_runs: teamA_score,
                     teamB_runs: teamB_score,
-                    target:     parsedScore.target,
-                    runRate:    parsedScore.runRate,
+                    target: parsedScore.target,
+                    runRate: parsedScore.runRate,
                     reqRunRate: parsedScore.reqRunRate,
-                    thisOver:   parsedScore.thisOver,
-                    remRuns:    parsedScore.remRuns,
-                    remBalls:   parsedScore.remBalls,
+                    thisOver: parsedScore.thisOver,
+                    remRuns: parsedScore.remRuns,
+                    remBalls: parsedScore.remBalls,
                     battingTeam: parsedScore.battingTeam,
                     battingTeamName: parsedScore.battingTeamName,
-                    innings:    parsedScore.innings,
-                    periods:    parsedScore.periods
+                    innings: parsedScore.innings,
+                    periods: parsedScore.periods
                 });
 
                 const fancyMarketsService = require('./fancyMarketsService');
                 fancyMarketsService.handleLiveMatchOdds(matchId, io);
             }
         }
-        
+
         // 2. Handle matches marked 'live' in DB but NOT in the current API response
         //    IMPORTANT: /fixtures/live only returns ~5 results, so omission does NOT mean finished.
         //    We must do a targeted fixture lookup to verify the actual status before settling.
         const liveMatchIdsFromApi = response.map(m => m.fixtureId);
-        const staleMatches = await Match.find({ 
-            status: 'live', 
-            matchId: { $nin: liveMatchIdsFromApi } 
+        const staleMatches = await Match.find({
+            status: 'live',
+            matchId: { $nin: liveMatchIdsFromApi }
         });
 
         if (staleMatches.length > 0) {
@@ -486,28 +501,30 @@ const updateLiveScores = async (io) => {
                             const p2 = parseInt(String(parsedScore.teamB_runs).split('/')[0], 10) || 0;
                             await Match.updateOne(
                                 { matchId: staleMatch.matchId },
-                                { $set: {
-                                    status: 'live',
-                                    winner: null, // Clear any stale winner
-                                    score: {
-                                        teamA_runs: parsedScore.teamA_runs,
-                                        teamB_runs: parsedScore.teamB_runs,
-                                        overs: parsedScore.overs,
-                                        wickets: parsedScore.wickets,
-                                        target: parsedScore.target,
-                                        runRate: parsedScore.runRate,
-                                        reqRunRate: parsedScore.reqRunRate,
-                                        thisOver: parsedScore.thisOver,
-                                        remRuns: parsedScore.remRuns,
-                                        remBalls: parsedScore.remBalls,
-                                        battingTeam: parsedScore.battingTeam,
-                                        battingTeamName: parsedScore.battingTeamName,
-                                        innings: parsedScore.innings,
-                                        periods: parsedScore.periods,
+                                {
+                                    $set: {
+                                        status: 'live',
+                                        winner: null, // Clear any stale winner
+                                        score: {
+                                            teamA_runs: parsedScore.teamA_runs,
+                                            teamB_runs: parsedScore.teamB_runs,
+                                            overs: parsedScore.overs,
+                                            wickets: parsedScore.wickets,
+                                            target: parsedScore.target,
+                                            runRate: parsedScore.runRate,
+                                            reqRunRate: parsedScore.reqRunRate,
+                                            thisOver: parsedScore.thisOver,
+                                            remRuns: parsedScore.remRuns,
+                                            remBalls: parsedScore.remBalls,
+                                            battingTeam: parsedScore.battingTeam,
+                                            battingTeamName: parsedScore.battingTeamName,
+                                            innings: parsedScore.innings,
+                                            periods: parsedScore.periods,
+                                            lastUpdated: new Date()
+                                        },
                                         lastUpdated: new Date()
-                                    },
-                                    lastUpdated: new Date()
-                                }}
+                                    }
+                                }
                             );
                             if (io) {
                                 io.emit('live_score_update', {
@@ -532,6 +549,9 @@ const updateLiveScores = async (io) => {
                             }
                             console.log(`[ScoreService] ✅ ${staleMatch.teamA} v ${staleMatch.teamB} confirmed STILL LIVE via targeted lookup.`);
                         } else if (isFinished) {
+                            if (staleMatch.roanuzMatchKey || scoreProviderManager.hasCachedScore(staleMatch)) {
+                                continue;
+                            }
                             confirmedStaleIds.push(staleMatch.matchId);
                             console.log(`[ScoreService] 🏁 ${staleMatch.teamA} v ${staleMatch.teamB} confirmed FINISHED via targeted lookup.`);
                         } else {

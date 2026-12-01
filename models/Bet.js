@@ -10,6 +10,9 @@ const betSchema = new mongoose.Schema({
   type: { type: String, enum: ['back', 'lay'], default: 'back' },
   marketType: { type: String, enum: ['match_odds', 'toss', 'bookmaker', 'fancy', 'figure', 'even_odd', 'tied_match'], default: 'match_odds' },
   isLive: { type: Boolean, default: false },
+  lockedAmount: { type: Number, default: null },
+  exposureGroup: { type: String, default: null },
+  orderMode: { type: String, enum: ['MARKET', 'OPEN'], default: 'MARKET' },
   createdAt: { type: Date, default: Date.now },
   status: { 
     type: String, 
