@@ -3166,18 +3166,11 @@ router.post('/declare-match-winner', auth, isAuthorized, async (req, res) => {
     match.bookmakerLayB = null;
     await match.save();
 
-    const supabaseService = require('../services/supabaseService');
-    const { broadcastActiveCatalog } = require('../services/matchCatalogService');
-    supabaseService.archiveCompletedMatchResult(match).catch(() => {});
-
+    const resultCacheService = require('../services/resultCacheService');
     const io = req.app.get('io');
-    await settleMatch(matchId, normDeclared, io);
+    await resultCacheService.publishCompletedMatchResult(match, io, { broadcastCatalog: true }).catch(() => {});
 
-    if (io) {
-      io.emit('match_updated', match);
-      io.emit('match_settled', { matchId, winner: normDeclared });
-      await broadcastActiveCatalog(io);
-    }
+    await settleMatch(matchId, normDeclared, io);
 
     console.log(`[Admin] 🏆 Match winner declared and bets settled for ${match.teamA} v ${match.teamB}: ${normDeclared}`);
 
@@ -3252,18 +3245,11 @@ router.post('/settle-match', auth, isAuthorized, async (req, res) => {
     match.bookmakerLayB = null;
     await match.save();
 
-    const supabaseService = require('../services/supabaseService');
-    const { broadcastActiveCatalog } = require('../services/matchCatalogService');
-    supabaseService.archiveCompletedMatchResult(match).catch(() => {});
-
+    const resultCacheService = require('../services/resultCacheService');
     const io = req.app.get('io');
-    await settleMatch(matchId, finalWinner.trim(), io);
+    await resultCacheService.publishCompletedMatchResult(match, io, { broadcastCatalog: true }).catch(() => {});
 
-    if (io) {
-      io.emit('match_updated', match);
-      io.emit('match_settled', { matchId, winner: finalWinner.trim() });
-      await broadcastActiveCatalog(io);
-    }
+    await settleMatch(matchId, finalWinner.trim(), io);
 
     res.json({
       success: true,

@@ -180,6 +180,16 @@ const updateMatchStatuses = async (io) => {
                 await match.save();
                 console.log(`[StatusService] Match ${match.matchId} status updated to ${newStatus}`);
 
+                if (newStatus === 'completed') {
+                    const resultCacheService = require('./resultCacheService');
+                    await resultCacheService.publishCompletedMatchResult(match, io, { broadcastCatalog: false }).catch(() => {});
+
+                    // Settle bets and refund unmatched open bets immediately
+                    settleMatch(match.matchId, match.winner || 'VOID', io).catch(err => {
+                        console.error('[StatusService] Settlement trigger error:', err.message);
+                    });
+                }
+
                 // Real-time Socket.IO synchronization
                 if (io) {
                     io.emit('live_score_update', {
@@ -210,22 +220,6 @@ const updateMatchStatuses = async (io) => {
                             tossLayB: null,
                             isLive: true,
                             updatedAt: now
-                        });
-                    }
-
-                    if (newStatus === 'completed') {
-                        supabaseService.archiveCompletedMatchResult(match).catch(() => {});
-
-                        // Settle bets and refund unmatched open bets immediately
-                        settleMatch(match.matchId, match.winner || 'VOID', io).catch(err => {
-                            console.error('[StatusService] Settlement trigger error:', err.message);
-                        });
-
-                        io.emit('match_updated', match);
-                        io.emit('match_settled', {
-                            matchId: match.matchId,
-                            winner: match.winner,
-                            score: match.score
                         });
                     }
                 }

@@ -63,8 +63,16 @@ class ScoreProviderManager {
     return (this.poolClient?.slots?.length || 0) > 0;
   }
 
-  _isHardRoanuzFailure(status) {
-    return status === 401 || status === 402 || status === 403 || status === 429;
+  _isHardRoanuzFailure(status, errCode = null, errMsg = null) {
+    if (status === 401 || status === 402 || status === 403 || status === 429) return true;
+    if (status === 400) {
+      const code = String(errCode || this.roanuzClient?.lastErrorCode || '').toUpperCase();
+      const msg = String(errMsg || this.roanuzClient?.lastErrorMessage || '').toLowerCase();
+      if (code.startsWith('A-400') || msg.includes('project key') || msg.includes('invalid') || msg.includes('auth')) {
+        return true;
+      }
+    }
+    return false;
   }
 
   _switchProvider(nextProvider, reason) {
@@ -182,7 +190,7 @@ class ScoreProviderManager {
         const shouldFailoverNow =
           this._hasSportmonksKeys() &&
           (
-            this._isHardRoanuzFailure(errStatus) ||
+            this._isHardRoanuzFailure(errStatus, this.roanuzClient?.lastErrorCode, this.roanuz.lastSyncError) ||
             (this.roanuzClient.authBackoffUntil && Date.now() < this.roanuzClient.authBackoffUntil) ||
             this.roanuzConsecutiveFailures >= this.failureThreshold
           );

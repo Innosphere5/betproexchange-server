@@ -1025,22 +1025,16 @@ class SportmonksScoreService {
 
             if (isCompleted) {
               const { settleMatch } = require('./settlementService');
-              const { broadcastActiveCatalog } = require('./matchCatalogService');
-              const supabaseService = require('./supabaseService');
+              const resultCacheService = require('./resultCacheService');
               const updatedDoc = matchInDb?.toObject ? matchInDb.toObject() : matchInDb;
-              supabaseService.archiveCompletedMatchResult({ ...updatedDoc, ...updatePayload, matchId: matchDbId }).catch(() => {});
+              await resultCacheService.publishCompletedMatchResult(
+                { ...updatedDoc, ...updatePayload, matchId: matchDbId },
+                this.io,
+                { broadcastCatalog: true }
+              ).catch(() => {});
               settleMatch(matchDbId, parsed.winner || 'VOID', this.io).catch(err => {
                 console.error('[Sportmonks] Settlement error:', err.message);
               });
-              if (this.io) {
-                this.io.emit('match_updated', { ...updatedDoc, ...updatePayload, matchId: matchDbId });
-                this.io.emit('match_settled', {
-                  matchId: matchDbId,
-                  winner: parsed.winner,
-                  score: updatePayload.score
-                });
-                broadcastActiveCatalog(this.io).catch(() => {});
-              }
             }
 
             if (this.io) {

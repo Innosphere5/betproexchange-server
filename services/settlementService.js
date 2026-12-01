@@ -227,19 +227,17 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
             supabaseService.archiveSettledBets(settledForArchive).catch(() => {});
         }
 
-        // Purge Redis caches and run 1-day completed match cleanup
+        // Write-through completed result to 24h cache if match doc exists and clear stale live entries
         try {
-            const redisCache = require('./upstashRedisCache');
-            await redisCache.invalidateMatchCatalogs();
-            const altId = String(matchId).startsWith('id') ? String(matchId).replace(/^id/, '') : ('id' + String(matchId));
-            await Promise.all([
-                redisCache.del(`bpx:odds:${matchId}`).catch(() => {}),
-                redisCache.del(`bpx:odds:${altId}`).catch(() => {}),
-                redisCache.del(`bpx:score:${matchId}`).catch(() => {}),
-                redisCache.del(`bpx:score:${altId}`).catch(() => {}),
-                redisCache.del(`bpx:match:${matchId}`).catch(() => {}),
-                redisCache.del(`bpx:match:${altId}`).catch(() => {})
-            ]);
+            const resultCacheService = require('./resultCacheService');
+            if (match) {
+                match.status = 'completed';
+                match.winner = winningTeam;
+                match.completedAt = match.completedAt || new Date();
+                await resultCacheService.publishCompletedMatchResult(match, io, { broadcastCatalog: false }).catch(() => {});
+            } else {
+                await resultCacheService.evictMatchIds([matchId]);
+            }
 
             const { cleanupCompletedMatches } = require('./matchService');
             cleanupCompletedMatches().catch(() => {});

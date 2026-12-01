@@ -385,22 +385,16 @@ const updateLiveScores = async (io) => {
 
                 if (isFinished) {
                     const { settleMatch } = require('./settlementService');
-                    const { broadcastActiveCatalog } = require('./matchCatalogService');
-                    const supabaseService = require('./supabaseService');
+                    const resultCacheService = require('./resultCacheService');
                     const updatedDoc = matchInDb?.toObject ? matchInDb.toObject() : matchInDb;
-                    supabaseService.archiveCompletedMatchResult({ ...updatedDoc, ...updatePayload }).catch(() => {});
+                    await resultCacheService.publishCompletedMatchResult(
+                        { ...updatedDoc, ...updatePayload, matchId },
+                        io,
+                        { broadcastCatalog: true }
+                    ).catch(() => {});
                     settleMatch(matchId, winner || 'VOID', io).catch(err => {
                         console.error('[ScoreService] Settlement error:', err.message);
                     });
-                    if (io) {
-                        io.emit('match_updated', { ...updatedDoc, ...updatePayload });
-                        io.emit('match_settled', {
-                            matchId: matchId,
-                            winner: winner,
-                            score: updatePayload.score
-                        });
-                        broadcastActiveCatalog(io).catch(() => {});
-                    }
                 }
 
                 if (shouldCloseToss && io) {

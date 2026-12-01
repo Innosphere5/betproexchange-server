@@ -1,15 +1,21 @@
 const axios = require('axios');
 
+const cleanCred = (val, fallback) => {
+  const cleaned = String(val || '').trim().replace(/^['"]|['"]$/g, '');
+  return cleaned || fallback;
+};
+
 class RoanuzClient {
   constructor() {
-    this.projectKey = process.env.ROANUZ_PROJECT_KEY || 'RS_P_2116179427653193740';
-    this.apiKey = process.env.ROANUZ_API_KEY || 'RS5:ce5d8bd1983f35ecf5f87a416378e75f';
+    this.projectKey = cleanCred(process.env.ROANUZ_PROJECT_KEY, 'RS_P_2116179427653193740');
+    this.apiKey = cleanCred(process.env.ROANUZ_API_KEY, 'RS5:ce5d8bd1983f35ecf5f87a416378e75f');
     this.baseUrl = 'https://api.sports.roanuz.com/v5';
     this.authToken = null;
     this.tokenExpiresAt = 0;
     this.authPromise = null;
     this.authBackoffUntil = 0;
     this.lastErrorStatus = null;
+    this.lastErrorCode = null;
     this.lastErrorMessage = null;
     this.lastSuccessAt = 0;
   }
@@ -59,11 +65,13 @@ class RoanuzClient {
         }
       } catch (err) {
         const status = err.response?.status;
+        const errCode = err.response?.data?.error?.code || null;
         this.lastErrorStatus = status || null;
+        this.lastErrorCode = errCode;
         this.lastErrorMessage = err.response?.data?.error?.msg || err.message;
-        if (status === 403 || status === 402 || status === 401) {
+        if (status === 400 || status === 401 || status === 402 || status === 403) {
           this.authBackoffUntil = Date.now() + 5 * 60 * 1000;
-          console.warn(`[Roanuz] ⚠️ Authentication ${status} (${this.lastErrorMessage}). Backing off for 5 minutes. Triggering Sportmonks failover.`);
+          console.warn(`[Roanuz] ⚠️ Authentication ${status}${errCode ? ` (${errCode})` : ''} (${this.lastErrorMessage}). Backing off for 5 minutes and triggering Sportmonks failover.`);
         } else if (status === 429) {
           this.authBackoffUntil = Date.now() + 60 * 1000;
           console.warn('[Roanuz] ⚠️ Rate limit 429 during auth. Backing off 60s. Triggering Sportmonks failover.');

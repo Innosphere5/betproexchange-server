@@ -74,44 +74,15 @@ router.get('/', async (req, res) => {
     }
 });
 
-// Get recently completed matches (<24h) from MongoDB + Supabase 24h archive
+// Get recently completed matches (<24h) from L1/Redis 24h Result Cache + MongoDB + Dual-Supabase
 router.get('/results', async (req, res) => {
     try {
-        const redisCache = require('../services/upstashRedisCache');
-        const cached = await redisCache.get('bpx:matches:results');
-        if (cached && Array.isArray(cached) && cached.length > 0) {
-            return res.json(cached);
-        }
-
-        // Trigger non-blocking 24h purge (important on serverless deployments without cron)
+        // Trigger non-blocking 24h purge (evicts expired >24h entries from DBs + Redis cache)
         const { cleanupCompletedMatches } = require('../services/matchService');
         cleanupCompletedMatches().catch(() => {});
 
-        const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-        const [mongoCompleted, supaCompleted] = await Promise.all([
-            Match.find({
-                $and: [
-                    { status: { $ne: 'live' } },
-                    { $or: [{ status: 'completed' }, { winner: { $ne: null } }] },
-                    {
-                        $or: [
-                            { completedAt: { $gte: oneDayAgo } },
-                            { completedAt: null, lastUpdated: { $gte: oneDayAgo } }
-                        ]
-                    }
-                ]
-            }).sort({ completedAt: -1, lastUpdated: -1 }).limit(40).lean(),
-            supabaseService.getActiveMatchResults({ limit: 40 }).catch(() => [])
-        ]);
-
-        const mergedMap = new Map();
-        for (const item of [...supaCompleted, ...mongoCompleted]) {
-            const key = String(item.matchId || '').replace(/^id/, '');
-            if (key) mergedMap.set(key, item);
-        }
-        const completed = Array.from(mergedMap.values()).slice(0, 40);
-
-        redisCache.set('bpx:matches:results', completed, 30000).catch(() => {});
+        const resultCacheService = require('../services/resultCacheService');
+        const completed = await resultCacheService.getCachedResultsList({ limit: 40 });
         res.json(completed);
     } catch (err) {
         res.status(500).json({ message: err.message });
@@ -126,12 +97,23 @@ router.get('/:id', async (req, res) => {
         const numId = Number(String(lookupId).replace(/^id/, ''));
 
         const redisCache = require('../services/upstashRedisCache');
+        const resultCacheService = require('../services/resultCacheService');
 
-        // ⚡ Tier 1: Check Upstash Redis cache (<5ms instant response)
+        // ⚡ Tier 0: Instant <1ms Completed Result Cache (auto-expires after 24h)
+        const instantResult = await resultCacheService.getCachedResultById(lookupId);
+        if (instantResult && instantResult.status === 'completed') {
+            return res.json(instantResult);
+        }
+
+        // ⚡ Tier 1: Check Upstash Redis match cache (<5ms instant response)
         const cached = await redisCache.get(`bpx:match:${lookupId}`) ||
           await redisCache.get(`bpx:match:${lookupId.toLowerCase()}`) ||
           await redisCache.get(`bpx:match:${altMatchId}`);
         if (cached && typeof cached === 'object') {
+            const cachedCompleted = cached.status === 'completed' || cached.status === 'resulted' || cached.isCompleted || Boolean(cached.winner);
+            if (cachedCompleted) {
+                return res.json(cached);
+            }
             try {
                 const [hotOdds, hotScore] = await Promise.all([
                     redisCache.getOdds(lookupId) || redisCache.getOdds(lookupId.toLowerCase()) || redisCache.getOdds(altMatchId),
@@ -259,6 +241,14 @@ router.get('/:id', async (req, res) => {
             return res.status(404).json({ message: 'Match not found' });
         }
         
+        const isMatchAlreadyCompleted = match.status === 'completed' || match.status === 'resulted' || match.isCompleted || Boolean(match.winner);
+
+        if (isMatchAlreadyCompleted) {
+            // Ensure completed match is published to 24h Redis + Supabase cache (never overwrite with live score)
+            const canonical = await resultCacheService.publishCompletedMatchResult(match, null, { broadcastCatalog: false }).catch(() => null);
+            return res.json(canonical || (match.toObject ? match.toObject() : match));
+        }
+
         // Merge authoritative in-memory / Redis live score from Roanuz primary or Sportmonks failover
         let hotScore = null;
         try {

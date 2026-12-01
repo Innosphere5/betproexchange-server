@@ -811,16 +811,35 @@ class RoanuzScoreService {
           }
           if (parsed.tossWinner) dbPayload.tossWinner = parsed.tossWinner;
           if (parsed.tossDecision) dbPayload.tossDecision = parsed.tossDecision;
-          this._scheduledDbWrite(matchDbId, dbPayload);
+
           if (parsed.status === 'completed') {
-            const supabaseService = require('./supabaseService');
-            supabaseService.archiveCompletedMatchResult({ ...(matchInDb?.toObject ? matchInDb.toObject() : matchInDb), ...dbPayload, matchId: matchDbId }).catch(() => {});
+            dbPayload.marketStatus = 'CLOSED';
+            dbPayload.bookmakerMarketStatus = 'CLOSED';
+            dbPayload.tossMarketStatus = 'CLOSED';
+            const pending = this.dbWritePending.get(matchDbId);
+            if (pending) {
+              clearTimeout(pending.timer);
+              this.dbWritePending.delete(matchDbId);
+            }
+            await Match.updateOne({ matchId: matchDbId }, { $set: dbPayload }).catch(() => {});
+
+            const resultCacheService = require('./resultCacheService');
+            const { settleMatch } = require('./settlementService');
+            const completedDoc = { ...(matchInDb?.toObject ? matchInDb.toObject() : matchInDb), ...dbPayload, matchId: matchDbId };
+            await resultCacheService.publishCompletedMatchResult(completedDoc, this.io, { broadcastCatalog: true }).catch(() => {});
+            settleMatch(matchDbId, parsed.winner || 'VOID', this.io).catch(err => {
+              console.error('[Roanuz] Settlement trigger error:', err.message);
+            });
+          } else {
+            this._scheduledDbWrite(matchDbId, dbPayload);
           }
 
           // Emit real-time Socket.IO events to clients
           if (this.io) {
             const socketPayload = {
               matchId: matchDbId,
+              status: parsed.status,
+              winner: parsed.winner || null,
               teamA_runs: parsed.teamA_runs,
               teamB_runs: parsed.teamB_runs,
               teamA_wickets: parsed.teamA_wickets,

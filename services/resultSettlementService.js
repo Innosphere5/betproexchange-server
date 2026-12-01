@@ -360,19 +360,11 @@ const processMatchResults = async (io) => {
                     { upsert: true, new: true }
                 );
 
-                supabaseService.archiveCompletedMatchResult(updatedMatch).catch(() => {});
+                const resultCacheService = require('./resultCacheService');
+                await resultCacheService.publishCompletedMatchResult(updatedMatch, io, { broadcastCatalog: false }).catch(() => {});
 
                 // Trigger Bet Settlement for this match across all parent hierarchies
                 await settleMatch(matchId, winningTeam, io);
-
-                if (io && updatedMatch) {
-                    io.emit('match_updated', updatedMatch);
-                    io.emit('match_settled', {
-                        matchId: matchId,
-                        winner: winningTeam,
-                        score: updatedMatch.score
-                    });
-                }
             }
         }
 

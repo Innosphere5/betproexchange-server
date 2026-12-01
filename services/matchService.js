@@ -211,13 +211,8 @@ async function cleanupCompletedMatches() {
     await OddsMarket.deleteMany({ dbMatchId: { $in: staleIds } }).catch(() => {});
 
     try {
-      const redisCache = require('./upstashRedisCache');
-      await redisCache.invalidateMatchCatalogs();
-      for (const id of staleIds) {
-        await redisCache.del(`bpx:odds:${id}`).catch(() => {});
-        await redisCache.del(`bpx:score:${id}`).catch(() => {});
-        await redisCache.del(`bpx:match:${id}`).catch(() => {});
-      }
+      const resultCacheService = require('./resultCacheService');
+      await resultCacheService.evictMatchIds(staleIds);
     } catch (rErr) {}
 
     console.log(`[MatchService] 🧹 1-Day Cleanup: Permanently deleted ${deleteRes.deletedCount} old completed match(es) from DB.`);
