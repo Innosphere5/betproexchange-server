@@ -486,6 +486,7 @@ class RoanuzScoreService {
     this.lastSyncAt = 0;
     this.lastSyncError = null;
     this.lastSyncErrorStatus = null;
+    this._lastBackoffLogAt = 0;
   }
 
   /**
@@ -944,8 +945,15 @@ class RoanuzScoreService {
     } catch (err) {
       this.lastSyncOk = false;
       this.lastSyncError = err.message;
-      this.lastSyncErrorStatus = err.response?.status || roanuzClient.lastErrorStatus || null;
-      console.error('[Roanuz] ❌ Live sync error:', err.message);
+      this.lastSyncErrorStatus = err.response?.status || err.status || roanuzClient.lastErrorStatus || this.lastSyncErrorStatus || null;
+      if (err.isBackoff) {
+        if (Date.now() - this._lastBackoffLogAt >= 30000) {
+          this._lastBackoffLogAt = Date.now();
+          console.warn('[Roanuz] ⚠️ Live sync paused:', err.message);
+        }
+      } else {
+        console.error('[Roanuz] ❌ Live sync error:', err.message);
+      }
       return 0;
     } finally {
       this.isSyncing = false;

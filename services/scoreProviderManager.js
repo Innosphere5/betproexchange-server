@@ -366,6 +366,12 @@ class ScoreProviderManager {
         lastSuccessAt: this.lastRoanuzSuccessAt ? new Date(this.lastRoanuzSuccessAt).toISOString() : null,
         lastSyncError: this.roanuz.lastSyncError || null,
         lastSyncErrorStatus: this.roanuz.lastSyncErrorStatus || this.roanuzClient.lastErrorStatus || null,
+        lastErrorCode: this.roanuzClient.lastErrorCode || null,
+        lastAuthError: this.roanuzClient.lastErrorMessage || null,
+        usingFallbackCredentials: Boolean(this.roanuzClient.usingFallbackCredentials),
+        projectKeyMasked: this.roanuzClient.projectKey
+          ? `${String(this.roanuzClient.projectKey).slice(0, 8)}...${String(this.roanuzClient.projectKey).slice(-4)}`
+          : null,
         inBackoff: Boolean(this.roanuzClient.authBackoffUntil && Date.now() < this.roanuzClient.authBackoffUntil),
         backoffUntil: this.roanuzClient.authBackoffUntil ? new Date(this.roanuzClient.authBackoffUntil).toISOString() : null
       },

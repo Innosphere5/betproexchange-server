@@ -308,7 +308,7 @@ const processMatchResults = async (io) => {
                 if (rzCheck.known && !rzCheck.confirmedCompleted) {
                     console.log(`[ResultSettlement] ⏸️ Match ${matchId} (${dbMatch?.teamA || ''} v ${dbMatch?.teamB || ''}) is STILL ACTIVE in Roanuz (${rzCheck.rzStatus}/${rzCheck.rzPlayStatus}) — ignoring Oddspapi Finished.`);
                     if (rzCheck.roanuzKey && dbMatch && !dbMatch.roanuzMatchKey) {
-                        await Match.updateOne({ matchId: dbMatch.matchId }, { $set: { roanuzMatchKey: rzCheck.roanuzKey } }).catch(() => {});
+                        await Match.updateOne({ matchId: dbMatch.matchId }, { $set: { roanuzMatchKey: rzCheck.roanuzKey } }).catch(() => { });
                     }
                     continue;
                 }
