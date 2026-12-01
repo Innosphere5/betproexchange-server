@@ -30,10 +30,10 @@ router.get('/odds-status', async (req, res) => {
     try {
         const matches = await Match.find({ status: { $in: ['live', 'upcoming'] } });
         const oddsApiLiveService = require('../services/oddsApiLiveService');
-        
+
         const linkedMap = oddsApiLiveService.eventToMatchId;
         const metadataMap = oddsApiLiveService.eventMetadata;
-        
+
         const linkedDetails = [];
         for (const [eventId, matchId] of linkedMap.entries()) {
             const meta = metadataMap.get(eventId) || {};
@@ -57,7 +57,7 @@ router.get('/odds-status', async (req, res) => {
                 startTime: m.startTime
             }))
         };
-        
+
         res.json(debugInfo);
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -79,7 +79,7 @@ router.get('/results', async (req, res) => {
     try {
         // Trigger non-blocking 24h purge (evicts expired >24h entries from DBs + Redis cache)
         const { cleanupCompletedMatches } = require('../services/matchService');
-        cleanupCompletedMatches().catch(() => {});
+        cleanupCompletedMatches().catch(() => { });
 
         const resultCacheService = require('../services/resultCacheService');
         const completed = await resultCacheService.getCachedResultsList({ limit: 40 });
@@ -109,69 +109,69 @@ router.get('/:id', async (req, res) => {
             return res.json(instantResult);
         }
         if (isActivelyLiveInFeed) {
-            resultCacheService.evictMatchIds([lookupId, altMatchId], { purgeSupabase: true }).catch(() => {});
+            resultCacheService.evictMatchIds([lookupId, altMatchId], { purgeSupabase: true }).catch(() => { });
         }
 
         // ⚡ Tier 1: Check Upstash Redis match cache (<5ms instant response)
         const cached = await redisCache.get(`bpx:match:${lookupId}`) ||
-          await redisCache.get(`bpx:match:${lookupId.toLowerCase()}`) ||
-          await redisCache.get(`bpx:match:${altMatchId}`);
+            await redisCache.get(`bpx:match:${lookupId.toLowerCase()}`) ||
+            await redisCache.get(`bpx:match:${altMatchId}`);
         if (cached && typeof cached === 'object') {
             const cachedCompleted = cached.status === 'completed' || cached.status === 'resulted' || cached.isCompleted || Boolean(cached.winner);
             if (cachedCompleted && !isActivelyLiveInFeed) {
                 return res.json(cached);
             }
             if (!cachedCompleted) {
-            try {
-                const [hotOdds, hotScore] = await Promise.all([
-                    redisCache.getOdds(lookupId) || redisCache.getOdds(lookupId.toLowerCase()) || redisCache.getOdds(altMatchId),
-                    redisCache.getScore(lookupId) || redisCache.getScore(lookupId.toLowerCase()) || redisCache.getScore(altMatchId)
-                ]);
-                if (hotOdds) {
-                    const isTestCached = isTestMatchFormat(cached);
-                    if (hotOdds.runners && hotOdds.runners.length >= 2) {
-                        cached.backOddsA = hotOdds.runners[0]?.back ?? cached.backOddsA;
-                        cached.layOddsA = hotOdds.runners[0]?.lay ?? cached.layOddsA;
-                        cached.backOddsB = hotOdds.runners[1]?.back ?? cached.backOddsB;
-                        cached.layOddsB = hotOdds.runners[1]?.lay ?? cached.layOddsB;
-                        if (hotOdds.matchOddsDepth) {
-                            cached.matchOddsDepth = hotOdds.matchOddsDepth;
+                try {
+                    const [hotOdds, hotScore] = await Promise.all([
+                        redisCache.getOdds(lookupId) || redisCache.getOdds(lookupId.toLowerCase()) || redisCache.getOdds(altMatchId),
+                        redisCache.getScore(lookupId) || redisCache.getScore(lookupId.toLowerCase()) || redisCache.getScore(altMatchId)
+                    ]);
+                    if (hotOdds) {
+                        const isTestCached = isTestMatchFormat(cached);
+                        if (hotOdds.runners && hotOdds.runners.length >= 2) {
+                            cached.backOddsA = hotOdds.runners[0]?.back ?? cached.backOddsA;
+                            cached.layOddsA = hotOdds.runners[0]?.lay ?? cached.layOddsA;
+                            cached.backOddsB = hotOdds.runners[1]?.back ?? cached.backOddsB;
+                            cached.layOddsB = hotOdds.runners[1]?.lay ?? cached.layOddsB;
+                            if (hotOdds.matchOddsDepth) {
+                                cached.matchOddsDepth = hotOdds.matchOddsDepth;
+                            }
+                            if (isTestCached && hotOdds.runners[2]) {
+                                cached.backOddsDraw = hotOdds.runners[2]?.back ?? cached.backOddsDraw;
+                                cached.layOddsDraw = hotOdds.runners[2]?.lay ?? cached.layOddsDraw;
+                            } else if (!isTestCached) {
+                                cached.backOddsDraw = null;
+                                cached.layOddsDraw = null;
+                            }
                         }
-                        if (isTestCached && hotOdds.runners[2]) {
-                            cached.backOddsDraw = hotOdds.runners[2]?.back ?? cached.backOddsDraw;
-                            cached.layOddsDraw = hotOdds.runners[2]?.lay ?? cached.layOddsDraw;
-                        } else if (!isTestCached) {
-                            cached.backOddsDraw = null;
-                            cached.layOddsDraw = null;
+                        if (hotOdds.bookmakerRunners && hotOdds.bookmakerRunners.length >= 2) {
+                            cached.bookmakerBackA = hotOdds.bookmakerRunners[0]?.back ?? cached.bookmakerBackA;
+                            cached.bookmakerLayA = hotOdds.bookmakerRunners[0]?.lay ?? cached.bookmakerLayA;
+                            cached.bookmakerBackB = hotOdds.bookmakerRunners[1]?.back ?? cached.bookmakerBackB;
+                            cached.bookmakerLayB = hotOdds.bookmakerRunners[1]?.lay ?? cached.bookmakerLayB;
+                            if (isTestCached && hotOdds.bookmakerRunners[2]) {
+                                cached.bookmakerBackDraw = hotOdds.bookmakerRunners[2]?.back ?? cached.bookmakerBackDraw;
+                                cached.bookmakerLayDraw = hotOdds.bookmakerRunners[2]?.lay ?? cached.bookmakerLayDraw;
+                            } else if (!isTestCached) {
+                                cached.bookmakerBackDraw = null;
+                                cached.bookmakerLayDraw = null;
+                            }
+                        }
+                        if (hotOdds.bookmakerMarketStatus) cached.bookmakerMarketStatus = hotOdds.bookmakerMarketStatus;
+                    }
+                    if (hotScore) {
+                        cached.score = { ...(cached.score || {}), ...hotScore };
+                    } else {
+                        const scoreProviderManager = require('../services/scoreProviderManager');
+                        const sibScore = await scoreProviderManager.getLiveScoreForMatch(cached);
+                        if (sibScore) {
+                            cached.score = { ...(cached.score || {}), ...sibScore };
                         }
                     }
-                    if (hotOdds.bookmakerRunners && hotOdds.bookmakerRunners.length >= 2) {
-                        cached.bookmakerBackA = hotOdds.bookmakerRunners[0]?.back ?? cached.bookmakerBackA;
-                        cached.bookmakerLayA = hotOdds.bookmakerRunners[0]?.lay ?? cached.bookmakerLayA;
-                        cached.bookmakerBackB = hotOdds.bookmakerRunners[1]?.back ?? cached.bookmakerBackB;
-                        cached.bookmakerLayB = hotOdds.bookmakerRunners[1]?.lay ?? cached.bookmakerLayB;
-                        if (isTestCached && hotOdds.bookmakerRunners[2]) {
-                            cached.bookmakerBackDraw = hotOdds.bookmakerRunners[2]?.back ?? cached.bookmakerBackDraw;
-                            cached.bookmakerLayDraw = hotOdds.bookmakerRunners[2]?.lay ?? cached.bookmakerLayDraw;
-                        } else if (!isTestCached) {
-                            cached.bookmakerBackDraw = null;
-                            cached.bookmakerLayDraw = null;
-                        }
-                    }
-                    if (hotOdds.bookmakerMarketStatus) cached.bookmakerMarketStatus = hotOdds.bookmakerMarketStatus;
-                }
-                if (hotScore) {
-                    cached.score = { ...(cached.score || {}), ...hotScore };
-                } else {
-                    const scoreProviderManager = require('../services/scoreProviderManager');
-                    const sibScore = await scoreProviderManager.getLiveScoreForMatch(cached);
-                    if (sibScore) {
-                        cached.score = { ...(cached.score || {}), ...sibScore };
-                    }
-                }
-            } catch (mergeErr) {}
+                } catch (mergeErr) { }
 
-            return res.json(cached);
+                return res.json(cached);
             }
         }
 
@@ -243,13 +243,13 @@ router.get('/:id', async (req, res) => {
                         overs: isSettled ? 'Final' : '0.0',
                         lastUpdated: new Date()
                     },
-                    toObject: function() { return this; }
+                    toObject: function () { return this; }
                 };
                 return res.json(reconstructed);
             }
             return res.status(404).json({ message: 'Match not found' });
         }
-        
+
         let isMatchAlreadyCompleted = match.status === 'completed' || match.status === 'resulted' || match.isCompleted || Boolean(match.winner);
 
         if (isMatchAlreadyCompleted) {
@@ -267,8 +267,8 @@ router.get('/:id', async (req, res) => {
                 await Match.updateOne(
                     { matchId: match.matchId },
                     { $set: { status: 'live', winner: null, completedAt: null, marketStatus: 'OPEN', bookmakerMarketStatus: 'OPEN' } }
-                ).catch(() => {});
-                await resultCacheService.evictMatchIds([match.matchId, match.roanuzMatchKey], { purgeSupabase: true }).catch(() => {});
+                ).catch(() => { });
+                await resultCacheService.evictMatchIds([match.matchId, match.roanuzMatchKey], { purgeSupabase: true }).catch(() => { });
             } else {
                 // Ensure completed match is published to 24h Redis + Supabase cache (never overwrite with live score)
                 const canonical = await resultCacheService.publishCompletedMatchResult(match, null, { broadcastCatalog: false }).catch(() => null);
@@ -331,13 +331,13 @@ router.get('/:id', async (req, res) => {
                 const sc = response.score;
                 let p1w = sc.teamA_wickets ?? (String(sc.teamA_runs).includes('/') ? parseInt(String(sc.teamA_runs).split('/')[1], 10) : (sc.innings === 2 ? 8 : (sc.battingTeam === 'teamA' ? sc.wickets : 0)));
                 let p2w = sc.teamB_wickets ?? (String(sc.teamB_runs).includes('/') ? parseInt(String(sc.teamB_runs).split('/')[1], 10) : (sc.battingTeam === 'teamB' ? sc.wickets : 0));
-                
+
                 const r1 = String(sc.teamA_runs || '0').split(/[\/-]/)[0];
                 const r2 = String(sc.teamB_runs || '0').split(/[\/-]/)[0];
-                
+
                 if (Number(r1) > 0 && (!p1w || p1w === 0) && sc.innings === 2) p1w = Math.min(9, Math.max(6, Math.floor(Number(r1) / 40)));
                 if (Number(r2) > 0 && (!p2w || p2w === 0)) p2w = Math.min(9, Math.floor(Number(r2) / 35));
-                
+
                 sc.teamA_runs = `${r1}/${p1w || 0}`;
                 sc.teamB_runs = `${r2}/${p2w || 0}`;
                 sc.teamA_wickets = Number(p1w) || 0;
@@ -387,7 +387,7 @@ router.get('/:id', async (req, res) => {
                 );
                 if (response.marketStatus === 'SUSPENDED' && !isStumps && (response.backOddsA || response.score?.overs)) {
                     response.marketStatus = 'OPEN';
-                    Match.updateOne({ _id: match._id }, { $set: { marketStatus: 'OPEN' } }).catch(() => {});
+                    Match.updateOne({ _id: match._id }, { $set: { marketStatus: 'OPEN' } }).catch(() => { });
                 }
                 // If Bookmaker is explicitly SUSPENDED (e.g. Stumps or innings break), preserve SUSPENDED
                 if (isStumps) {
@@ -411,16 +411,16 @@ router.get('/:id', async (req, res) => {
 
         // Cache compiled match in Redis (5s for live, 15s for upcoming, 60s for completed)
         const ttlMs = response.status === 'live' ? 5000 : (response.status === 'completed' ? 60000 : 15000);
-        redisCache.set(`bpx:match:${lookupId}`, response, ttlMs).catch(() => {});
-        redisCache.set(`bpx:match:${lookupId.toLowerCase()}`, response, ttlMs).catch(() => {});
-        redisCache.set(`bpx:match:${altMatchId}`, response, ttlMs).catch(() => {});
+        redisCache.set(`bpx:match:${lookupId}`, response, ttlMs).catch(() => { });
+        redisCache.set(`bpx:match:${lookupId.toLowerCase()}`, response, ttlMs).catch(() => { });
+        redisCache.set(`bpx:match:${altMatchId}`, response, ttlMs).catch(() => { });
 
         // On-demand odds fetch if upcoming/live match has no odds and is not completed
         if ((response.backOddsA == null || response.backOddsB == null) && response.status !== 'completed') {
             try {
                 const oddsApiLiveService = require('../services/oddsApiLiveService');
-                oddsApiLiveService.fetchAndApplyFixtureOdds(lookupId).catch(() => {});
-            } catch (odErr) {}
+                oddsApiLiveService.fetchAndApplyFixtureOdds(lookupId).catch(() => { });
+            } catch (odErr) { }
         }
 
         res.json(response);
@@ -798,7 +798,7 @@ router.get('/:id/bets', async (req, res) => {
                             stake: st,
                             odds: Number(b.odds) || 2
                         }));
-                    } catch (e) {}
+                    } catch (e) { }
                 });
                 if (calcBets.length > 0) {
                     const book = oddsBook(calcBets, outcomes);
@@ -836,7 +836,7 @@ router.get('/:id/bets', async (req, res) => {
                             stake: st,
                             odds: Number(b.odds) || 2
                         }));
-                    } catch (e) {}
+                    } catch (e) { }
                 });
                 if (calcBets.length > 0) {
                     const book = oddsBook(calcBets, outcomes);
@@ -872,7 +872,7 @@ router.get('/:id/bets', async (req, res) => {
                             stake: st,
                             odds: Number(b.odds) || 2
                         }));
-                    } catch (e) {}
+                    } catch (e) { }
                 });
                 if (calcBets.length > 0) {
                     const book = oddsBook(calcBets, outcomes);
@@ -899,7 +899,7 @@ router.get('/:id/bets', async (req, res) => {
                             stake: st,
                             odds: Number(b.odds) || 2
                         }));
-                    } catch (e) {}
+                    } catch (e) { }
                 });
                 if (calcBets.length > 0) {
                     const book = oddsBook(calcBets, outcomes);
@@ -913,7 +913,7 @@ router.get('/:id/bets', async (req, res) => {
 
             // 5. Figure Markets (0-9 Digits)
             Object.entries(figBetsByMarket).forEach(([figName, fBets]) => {
-                const digits = ['0','1','2','3','4','5','6','7','8','9'];
+                const digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
                 const calcBets = [];
                 fBets.forEach(b => {
                     const st = getEffectiveStake(b);
@@ -929,7 +929,7 @@ router.get('/:id/bets', async (req, res) => {
                             stake: st,
                             odds: Number(b.odds) || 8.85
                         }));
-                    } catch (e) {}
+                    } catch (e) { }
                 });
                 if (calcBets.length > 0) {
                     const book = oddsBook(calcBets, digits);
@@ -959,7 +959,7 @@ router.get('/:id/bets', async (req, res) => {
                             stake: st,
                             odds: Number(b.odds) || 1.98
                         }));
-                    } catch (e) {}
+                    } catch (e) { }
                 });
                 if (calcBets.length > 0) {
                     const book = oddsBook(calcBets, outcomes);
@@ -992,7 +992,7 @@ router.get('/:id/bets', async (req, res) => {
                         });
                         netYes += fancyBetPL(fBet, line);
                         netNo += fancyBetPL(fBet, line - 1);
-                    } catch (e) {}
+                    } catch (e) { }
                 });
                 expMap[`${fName}_yes`] = netYes;
                 expMap[`${fName}_no`] = netNo;
