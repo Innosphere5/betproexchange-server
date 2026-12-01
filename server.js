@@ -34,7 +34,9 @@ const server = http.createServer(app);
 // Allowed production frontend origins
 const ALLOWED_ORIGINS = [
   'https://www.betproexchange.site',
-  'https://betproexchange.site'
+  'https://betproexchange.site',
+  'https://www.betproexchange.online',
+  'https://betproexchange.online'
 ];
 
 const isOriginAllowed = (origin) => {
