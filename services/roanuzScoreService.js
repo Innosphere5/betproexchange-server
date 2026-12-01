@@ -411,6 +411,18 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
   const detectedFormat = (roanuzFormat === 'oneday' || roanuzFormat === 'odi' || maxOvers === 50) ? 'ODI' :
     (roanuzFormat === 'test') ? 'TEST' : 'T20';
 
+  // Active Innings count across match (handles limited-overs 2nd innings a_1/b_1 and 4-innings Tests)
+  const hasInnStarted = (inn) => Boolean(
+    inn && ((inn.score?.runs ?? 0) > 0 || (inn.wickets ?? 0) > 0 || (inn.score?.balls ?? 0) > 0 || inn.is_completed)
+  );
+  const startedInningsCount = [innA1, innB1, innA2, innB2].filter(hasInnStarted).length;
+  const matchInnings = target > 0 && detectedFormat !== 'TEST'
+    ? 2
+    : Math.max(
+        1,
+        (live.innings && live.innings.endsWith('2')) ? Math.max(3, startedInningsCount) : startedInningsCount
+      );
+
   // Active Innings Stats (fours, sixes, extras, recentOvers)
   const activeInnObj = innings[live.innings] || (isTeamABatting ? (innA2 || innA1) : (innB2 || innB1)) || {};
   const calcExtraTotal = (ex) => {
@@ -453,7 +465,7 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
     battingTeam,
     battingTeamName,
     bowlingTeamName,
-    innings: (live.innings && live.innings.endsWith('2')) ? 2 : 1,
+    innings: matchInnings,
     statusText,
     status,
     winner,
@@ -918,15 +930,21 @@ class RoanuzScoreService {
                 this.io.emit('live_score_update', { ...socketPayload, matchId: String(matchData.key) });
               }
 
-              // Trigger fancy markets pricing, synthetic Test/live odds if missing, and suspension engine
+              // Trigger fancy markets pricing, live score-implied odds when exchange quotes are missing/stale, and suspension engine
               try {
                 const fancyMarketsService = require('./fancyMarketsService');
                 fancyMarketsService.handleLiveMatchOdds(matchDbId, this.io);
-                if (
+                const oddsApiLiveService = require('./oddsApiLiveService');
+                const needsLiveScoreOdds =
                   parsed.status === 'live' &&
-                  (!matchInDb?.backOddsA || !matchInDb?.backOddsB || matchInDb?.bookmaker === 'synthetic-implied' || (parsed.format === 'TEST' && !matchInDb?.backOddsDraw))
-                ) {
-                  const oddsApiLiveService = require('./oddsApiLiveService');
+                  (
+                    !matchInDb?.backOddsA ||
+                    !matchInDb?.backOddsB ||
+                    matchInDb?.bookmaker === 'synthetic-implied' ||
+                    (parsed.format === 'TEST' && !matchInDb?.backOddsDraw) ||
+                    !oddsApiLiveService.hasFreshExchangeQuotes(matchDbId)
+                  );
+                if (needsLiveScoreOdds) {
                   oddsApiLiveService.syncSyntheticOddsForMatch(matchDbId, this.io).catch(() => { });
                 }
               } catch (fErr) { }

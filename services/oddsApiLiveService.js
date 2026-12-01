@@ -11,6 +11,11 @@ const {
   formatLiquidityVolume,
   resolveBetfairFancyMeta,
 } = require("./oddspapiCricketCatalog");
+const {
+  computeLimitedOversWinProb,
+  snapToBetfairTick,
+  tickForPrice,
+} = require("./matchWinProbability");
 require("dotenv").config();
 
 // ─── Configuration ─────────────────────────────────────────────────────────────
@@ -59,6 +64,9 @@ class OddsApiLiveService {
 
     // Throttle for score-driven synthetic odds refreshes
     this.syntheticSyncTimes = new Map();
+
+    // Tracks latest real external exchange/bookmaker timestamp per matchId
+    this.lastExchangeQuoteAt = new Map();
 
     // Odds cache: DB matchId → latest odds payload (for dedup)
     this.oddsCache = new Map();
@@ -1080,7 +1088,11 @@ class OddsApiLiveService {
 
     let dbMatch = dbMatchHint || null;
 
-    // If no exchange/bookmaker odds found, check if DB already has valid odds
+    if (bestHomePrice > 0 && bestAwayPrice > 0 && usedBookie && usedBookie !== 'synthetic-implied') {
+      this.lastExchangeQuoteAt.set(String(matchId), Date.now());
+    }
+
+    // If no exchange/bookmaker odds found, check if DB has genuinely fresh/break exchange odds
     if (bestHomePrice === 0 || bestAwayPrice === 0) {
       if (!dbMatch && Match.db?.readyState === 1) {
         try {
@@ -1088,16 +1100,27 @@ class OddsApiLiveService {
         } catch (e) {}
       }
 
-      // PRESERVE EXISTING ODDS: If match already has valid exchange odds in DB, KEEP them!
-      // When a match is at Stumps or in a break, OddsPapi's active quotes are empty.
-      // But reject legacy uncalibrated synthetic bug (1.6 / 2.4) or non-exchange synthetic placeholders
+      const rawStText = String(dbMatch?.score?.statusText || metadata?.statusText || '').toLowerCase();
+      const isBreakPaused = Boolean(
+        rawStText.includes('stump') ||
+        rawStText.includes('lunch') ||
+        rawStText.includes('tea') ||
+        rawStText.includes('rain') ||
+        rawStText.includes('innings break') ||
+        rawStText.includes('bad light')
+      );
+      const hasFreshRealExchange = this.hasFreshExchangeQuotes(matchId, 45000);
+
+      // Preserve existing DB exchange odds ONLY during natural breaks (Stumps/Innings Break)
+      // or when real external exchange quotes were received recently (<45s).
       const isLegacySyntheticBug = dbMatch && dbMatch.backOddsA === 1.6 && dbMatch.backOddsB === 2.4;
       const hasRealExchangeDbOdds = dbMatch &&
         dbMatch.backOddsA > 1 &&
         dbMatch.backOddsB > 1 &&
         dbMatch.bookmaker &&
         dbMatch.bookmaker !== 'synthetic-implied' &&
-        !isLegacySyntheticBug;
+        !isLegacySyntheticBug &&
+        (isBreakPaused || hasFreshRealExchange);
 
       if (hasRealExchangeDbOdds) {
         homeBack = dbMatch.backOddsA;
@@ -1255,82 +1278,23 @@ class OddsApiLiveService {
             drawLay = Number((drawBack >= 4 ? drawBack + 0.15 : drawBack + 0.02).toFixed(2));
             drawBackVol = "600K";
             drawLayVol = "250K";
-          } else if (innings === 2 && target > 0) {
-            // 2nd innings: calculate win probability from required run rate
-            const chasingRuns = battingTeam === 'teamB' ? p2Runs : p1Runs;
-            const remainingRuns = Math.max(0, target - chasingRuns);
-            const league = (dbMatch.league || '').toLowerCase();
-            const isODI = league.includes('odi') || league.includes('one day') || league.includes('tri-series') || league.includes('world cup');
-            const maxBalls = isODI ? 300 : 120;
-            const avgRPO = isODI ? 5.5 : 8.0;
-            const estimatedBallsBowled = Math.min(Math.round((chasingRuns / avgRPO) * 6), maxBalls);
-            const remainingBalls = Math.max(1, maxBalls - estimatedBallsBowled);
-            const rrr = (remainingRuns / (remainingBalls / 6));
-
-            // Win probability for chasing team based on RRR vs average
-            let chasingWinProb;
-            if (remainingRuns <= 0) {
-              chasingWinProb = 0.98; // Already won
-            } else if (rrr < avgRPO * 0.7) {
-              chasingWinProb = 0.80 + Math.random() * 0.05; // Easy chase
-            } else if (rrr < avgRPO) {
-              chasingWinProb = 0.55 + Math.random() * 0.1; // Competitive
-            } else if (rrr < avgRPO * 1.5) {
-              chasingWinProb = 0.30 + Math.random() * 0.1; // Difficult
-            } else if (rrr < avgRPO * 2) {
-              chasingWinProb = 0.15 + Math.random() * 0.05; // Very difficult
-            } else {
-              chasingWinProb = 0.05 + Math.random() * 0.05; // Nearly impossible
-            }
-
-            const fieldingWinProb = 1 - chasingWinProb;
-
-            if (battingTeam === 'teamB') {
-              // Team A batted first, Team B chasing
-              homeImpliedOdds = Math.max(1.01, Number((1 / fieldingWinProb).toFixed(2)));
-              awayImpliedOdds = Math.max(1.01, Number((1 / chasingWinProb).toFixed(2)));
-            } else {
-              // Team B batted first, Team A chasing
-              homeImpliedOdds = Math.max(1.01, Number((1 / chasingWinProb).toFixed(2)));
-              awayImpliedOdds = Math.max(1.01, Number((1 / fieldingWinProb).toFixed(2)));
-            }
           } else {
-            // 1st innings: Calculate odds dynamically from run rate vs par score (No dummy 1.6 / 2.4)
-            const currentOvers = parseFloat(String(dbMatch.score?.overs || '10').replace(/[^0-9.]/g, '')) || 10;
-            const currentRuns = battingTeam === 'teamB' ? p2Runs : p1Runs;
-            const crr = currentOvers > 0 ? (currentRuns / currentOvers) : 7.5;
-            const isT20 = (dbMatch.league || '').toLowerCase().includes('t20') || (dbMatch.format === 'T20');
-            const parRR = isT20 ? 8.2 : 5.4;
-            const diff = crr - parRR;
-            const battingWinProb = Math.max(0.25, Math.min(0.75, 0.50 + (diff * 0.06)));
-            const bowlingWinProb = 1 - battingWinProb;
-
-            if (battingTeam === 'teamB') {
-              homeImpliedOdds = Number((1 / bowlingWinProb).toFixed(2));
-              awayImpliedOdds = Number((1 / battingWinProb).toFixed(2));
-            } else {
-              homeImpliedOdds = Number((1 / battingWinProb).toFixed(2));
-              awayImpliedOdds = Number((1 / bowlingWinProb).toFixed(2));
-            }
+            // Limited-overs (T10 / T20 / ODI) 1st innings OR 2nd innings chase:
+            // Calibrated ball-by-ball Monte Carlo model accounting for exact remaining balls, wickets fallen, and target
+            const limitedRes = computeLimitedOversWinProb(dbMatch.score, dbMatch, metadata);
+            homeImpliedOdds = snapToBetfairTick(1 / Math.max(0.001, limitedRes.probA));
+            awayImpliedOdds = snapToBetfairTick(1 / Math.max(0.001, limitedRes.probB));
           }
 
-          const tickForPrice = (p) => {
-            if (p < 2) return 0.01;
-            if (p < 3) return 0.02;
-            if (p < 4) return 0.05;
-            if (p < 6) return 0.1;
-            if (p < 10) return 0.2;
-            if (p < 20) return 0.5;
-            return 1.0;
-          };
           const buildLadderPair = (backPx, baseVols) => {
-            const t = tickForPrice(backPx);
-            const b0 = Number(Math.max(1.01, backPx).toFixed(2));
-            const b1 = Number(Math.max(1.01, b0 - tickForPrice(Math.max(1.01, b0 - 0.01))).toFixed(2));
-            const b2 = Number(Math.max(1.01, b1 - tickForPrice(Math.max(1.01, b1 - 0.01))).toFixed(2));
-            const l0 = Number((b0 + (backPx >= 10 ? 2 * t : (backPx >= 3 ? 2 * t : t))).toFixed(2));
-            const l1 = Number((l0 + tickForPrice(l0)).toFixed(2));
-            const l2 = Number((l1 + tickForPrice(l1)).toFixed(2));
+            const b0 = snapToBetfairTick(backPx);
+            const t0 = tickForPrice(b0);
+            const b1 = snapToBetfairTick(Math.max(1.01, b0 - tickForPrice(Math.max(1.01, b0 - 0.01))));
+            const b2 = snapToBetfairTick(Math.max(1.01, b1 - tickForPrice(Math.max(1.01, b1 - 0.01))));
+            const rawL0 = b0 >= 1000 ? 1000 : Math.min(1000, b0 + (b0 >= 10 ? 2 * t0 : (b0 >= 3 ? 2 * t0 : t0)));
+            const l0 = snapToBetfairTick(rawL0);
+            const l1 = snapToBetfairTick(Math.min(1000, l0 + tickForPrice(l0)));
+            const l2 = snapToBetfairTick(Math.min(1000, l1 + tickForPrice(l1)));
             return {
               back: b0,
               lay: l0,
@@ -1398,25 +1362,27 @@ class OddsApiLiveService {
     }
 
     let needsSwap = false;
-    if (this.swapCache.has(matchId)) {
-      needsSwap = this.swapCache.get(matchId);
-    } else {
-      try {
-        if (!dbMatch) {
-          dbMatch = await Match.findOne({ matchId });
-        }
-        if (dbMatch) {
-          const dbTeamA = this.normalize(dbMatch.teamA);
-          const apiHome = this.normalize(metadata.home);
-          const apiAway = this.normalize(metadata.away);
-
-          if (dbTeamA === apiAway && dbTeamA !== apiHome) {
-            needsSwap = true;
+    if (usedBookie !== 'synthetic-implied') {
+      if (this.swapCache.has(matchId)) {
+        needsSwap = this.swapCache.get(matchId);
+      } else {
+        try {
+          if (!dbMatch) {
+            dbMatch = await Match.findOne({ matchId });
           }
-        }
-        // Cache the swap decision so we don't hit the DB again for this match
-        this.swapCache.set(matchId, needsSwap);
-      } catch (err) { }
+          if (dbMatch) {
+            const dbTeamA = this.normalize(dbMatch.teamA);
+            const apiHome = this.normalize(metadata.home);
+            const apiAway = this.normalize(metadata.away);
+
+            if (dbTeamA === apiAway && dbTeamA !== apiHome) {
+              needsSwap = true;
+            }
+          }
+          // Cache the swap decision so we don't hit the DB again for this match
+          this.swapCache.set(matchId, needsSwap);
+        } catch (err) { }
+      }
     }
 
     const teamABack = needsSwap ? awayBack : homeBack;
@@ -1477,12 +1443,20 @@ class OddsApiLiveService {
     };
 
     // ─── Calculate Bookmaker Odds (BPExch-compatible tighter spread & fixed depth) ──
-    const bmBackA = teamABack ? Number(teamABack.toFixed(2)) : null;
-    const bmLayA = teamALay ? Number(Math.max(teamALay, (teamABack || 0) + 0.01).toFixed(2)) : (bmBackA ? Number((bmBackA + 0.02).toFixed(2)) : null);
-    const bmBackB = teamBBack ? Number((teamBBack >= 2 ? teamBBack - 0.02 : teamBBack).toFixed(2)) : null;
-    const bmLayB = teamBLay ? Number((teamBLay >= 2 ? teamBLay + 0.02 : teamBLay + 0.01).toFixed(2)) : (bmBackB ? Number((bmBackB + 0.02).toFixed(2)) : null);
-    const bmBackDraw = isTestMatch && drawBack ? Number(drawBack.toFixed(2)) : null;
-    const bmLayDraw = isTestMatch && drawLay ? Number(Math.max(drawLay, (drawBack || 0) + 0.01).toFixed(2)) : (bmBackDraw ? Number((bmBackDraw + 0.02).toFixed(2)) : null);
+    const toBmBack = (px) => (!px ? null : (px >= 100 ? 101 : Number(px.toFixed(2))));
+    const toBmLay = (backPx, layPx) => {
+      if (!backPx) return null;
+      if (backPx >= 100) return 105;
+      if (backPx <= 1.02) return 1.02;
+      const base = layPx ? Math.max(layPx, backPx + 0.01) : (backPx + 0.02);
+      return Number(Math.min(105, base).toFixed(2));
+    };
+    const bmBackA = toBmBack(teamABack);
+    const bmLayA = toBmLay(bmBackA, teamALay);
+    const bmBackB = teamBBack ? (teamBBack >= 100 ? 101 : Number((teamBBack >= 2 ? teamBBack - 0.02 : teamBBack).toFixed(2))) : null;
+    const bmLayB = toBmLay(bmBackB, teamBLay ? (teamBLay >= 2 ? teamBLay + 0.02 : teamBLay + 0.01) : null);
+    const bmBackDraw = isTestMatch && drawBack ? toBmBack(drawBack) : null;
+    const bmLayDraw = isTestMatch && drawBack ? toBmLay(bmBackDraw, drawLay) : null;
 
     const statusLower = String(dbMatch?.score?.statusText || metadata?.statusText || metadata?.statusName || '').toLowerCase();
     const isAtStumps = Boolean(
@@ -2567,6 +2541,12 @@ class OddsApiLiveService {
       console.warn(`[OddsApiLive] On-demand odds fetch warning for ${fixtureIdOrMatchId}:`, err.message);
       return false;
     }
+  }
+
+  hasFreshExchangeQuotes(matchId, maxAgeMs = 45000) {
+    if (!matchId) return false;
+    const ts = this.lastExchangeQuoteAt?.get(String(matchId)) || 0;
+    return ts > 0 && (Date.now() - ts) < maxAgeMs;
   }
 
   /**
