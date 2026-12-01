@@ -481,6 +481,10 @@ class RoanuzScoreService {
     this.dbWritePending = new Map();  // matchId -> { payload, timer }
     this.DB_WRITE_DEBOUNCE_MS = 1200; // Fast DB persistence (~1.2s) so REST and reloads stay in sync
     this.lastPreTossCheck = new Map(); // roanuzKey -> timestampMs
+    this.lastSyncOk = null;
+    this.lastSyncAt = 0;
+    this.lastSyncError = null;
+    this.lastSyncErrorStatus = null;
   }
 
   /**
@@ -876,8 +880,15 @@ class RoanuzScoreService {
         }
       }
 
+      this.lastSyncOk = true;
+      this.lastSyncAt = Date.now();
+      this.lastSyncError = null;
+      this.lastSyncErrorStatus = null;
       return activeMatches.length;
     } catch (err) {
+      this.lastSyncOk = false;
+      this.lastSyncError = err.message;
+      this.lastSyncErrorStatus = err.response?.status || roanuzClient.lastErrorStatus || null;
       console.error('[Roanuz] ❌ Live sync error:', err.message);
       return 0;
     } finally {

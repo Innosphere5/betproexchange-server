@@ -647,10 +647,10 @@ class FancyMarketsService {
   async ensureMatchMarkets(match, io = null) {
     if (!match) return match;
 
-    // Merge authoritative in-memory / Redis live score from Roanuz
+    // Merge authoritative in-memory / Redis live score from Roanuz primary or Sportmonks failover
     try {
-      const { roanuzScoreService } = require('./roanuzScoreService');
-      const hotScore = await roanuzScoreService.getLiveScoreForMatch(match);
+      const scoreProviderManager = require('./scoreProviderManager');
+      const hotScore = await scoreProviderManager.getLiveScoreForMatch(match);
       if (hotScore) {
         match.score = {
           ...(match.score || {}),
@@ -905,10 +905,10 @@ class FancyMarketsService {
       }
       if (!match) return;
 
-      // Merge latest hot score from Roanuz (0ms latency)
+      // Merge latest hot score from Roanuz primary or Sportmonks failover (0ms latency)
       try {
-        const { roanuzScoreService } = require('./roanuzScoreService');
-        const hotScore = await roanuzScoreService.getLiveScoreForMatch(match);
+        const scoreProviderManager = require('./scoreProviderManager');
+        const hotScore = await scoreProviderManager.getLiveScoreForMatch(match);
         if (hotScore) {
           match.score = {
             ...(match.score || {}),

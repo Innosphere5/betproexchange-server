@@ -9,6 +9,9 @@ class RoanuzClient {
     this.tokenExpiresAt = 0;
     this.authPromise = null;
     this.authBackoffUntil = 0;
+    this.lastErrorStatus = null;
+    this.lastErrorMessage = null;
+    this.lastSuccessAt = 0;
   }
 
   /**
@@ -44,6 +47,9 @@ class RoanuzClient {
         if (res.data && res.data.data && res.data.data.token) {
           this.authToken = res.data.data.token;
           this.authBackoffUntil = 0;
+          this.lastErrorStatus = null;
+          this.lastErrorMessage = null;
+          this.lastSuccessAt = Date.now();
           // data.expires is unix timestamp in seconds
           this.tokenExpiresAt = (res.data.data.expires || (Math.floor(now / 1000) + 86400)) * 1000;
           console.log(`[Roanuz] 🔑 Successfully authenticated. Token active until ${new Date(this.tokenExpiresAt).toISOString()}`);
@@ -53,9 +59,14 @@ class RoanuzClient {
         }
       } catch (err) {
         const status = err.response?.status;
-        if (status === 403) {
+        this.lastErrorStatus = status || null;
+        this.lastErrorMessage = err.response?.data?.error?.msg || err.message;
+        if (status === 403 || status === 402 || status === 401) {
           this.authBackoffUntil = Date.now() + 5 * 60 * 1000;
-          console.warn('[Roanuz] ⚠️ Authentication 403 (Access limited to specific user groups). Backing off for 5 minutes. Live scores will continue via OddsPapi feed.');
+          console.warn(`[Roanuz] ⚠️ Authentication ${status} (${this.lastErrorMessage}). Backing off for 5 minutes. Triggering Sportmonks failover.`);
+        } else if (status === 429) {
+          this.authBackoffUntil = Date.now() + 60 * 1000;
+          console.warn('[Roanuz] ⚠️ Rate limit 429 during auth. Backing off 60s. Triggering Sportmonks failover.');
         } else {
           console.error('[Roanuz] ❌ Authentication failed:', err.response?.data || err.message);
         }
@@ -93,14 +104,30 @@ class RoanuzClient {
         timeout: options.timeout || 8000
       });
 
+      if (res.data?.error) {
+        const apiErr = new Error(res.data.error.msg || res.data.error.code || 'Roanuz API error');
+        apiErr.response = { status: res.data.http_status_code || 503, data: res.data };
+        this.lastErrorStatus = apiErr.response.status;
+        this.lastErrorMessage = apiErr.message;
+        throw apiErr;
+      }
+
+      this.lastErrorStatus = null;
+      this.lastErrorMessage = null;
+      this.lastSuccessAt = Date.now();
       return res.data;
     } catch (err) {
       const status = err.response?.status;
+      this.lastErrorStatus = status || null;
+      this.lastErrorMessage = err.response?.data?.error?.msg || err.message;
       if (status === 401 && retries > 0) {
         console.warn(`[Roanuz] Token expired (HTTP 401). Refreshing token and retrying...`);
         this.authToken = null;
         await this.getAuthToken(true);
         return this.request(endpoint, options, retries - 1);
+      }
+      if (status === 402 || status === 403 || status === 429) {
+        this.authBackoffUntil = Date.now() + (status === 429 ? 60 * 1000 : 5 * 60 * 1000);
       }
       throw err;
     }

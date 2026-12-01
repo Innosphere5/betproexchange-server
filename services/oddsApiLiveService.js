@@ -1126,12 +1126,13 @@ class OddsApiLiveService {
         // Try to derive implied odds from live scores (Roanuz authoritative score or DB score)
         try {
           if (!dbMatch) return;
-          // Merge authoritative in-memory / Redis / DB sibling live score from Roanuz
+          // Merge authoritative in-memory / Redis / DB sibling live score from Roanuz or Sportmonks failover
           try {
-            const { roanuzScoreService } = require('./roanuzScoreService');
-            const hotScore = await roanuzScoreService.getLiveScoreForMatch(dbMatch) ||
-              await roanuzScoreService.getLiveScore(matchId) ||
-              (dbMatch.roanuzMatchKey ? await roanuzScoreService.getLiveScore(dbMatch.roanuzMatchKey) : null);
+            const scoreProviderManager = require('./scoreProviderManager');
+            const hotScore = await scoreProviderManager.getLiveScoreForMatch(dbMatch) ||
+              await scoreProviderManager.getLiveScore(matchId) ||
+              (dbMatch.roanuzMatchKey ? await scoreProviderManager.getLiveScore(dbMatch.roanuzMatchKey) : null) ||
+              (dbMatch.sportmonksFixtureId ? await scoreProviderManager.getLiveScore(String(dbMatch.sportmonksFixtureId)) : null);
             if (hotScore) {
               dbMatch.score = {
                 ...(dbMatch.score || {}),
@@ -1830,8 +1831,8 @@ class OddsApiLiveService {
       if (matchInDb.roanuzMatchKey) {
         return; // Roanuz is the exclusive authoritative score provider for this fixture
       }
-      const { roanuzScoreService } = require('./roanuzScoreService');
-      if (roanuzScoreService?.memoryCache?.has(String(matchId)) || roanuzScoreService?.memoryCache?.has(String(matchInDb.matchId))) {
+      const scoreProviderManager = require('./scoreProviderManager');
+      if (scoreProviderManager.hasCachedScore(matchInDb)) {
         return;
       }
 
@@ -2116,14 +2117,13 @@ class OddsApiLiveService {
             }
           }
 
-          // If match is active in Roanuz, is in-play, or has a fresh live score, do NOT suspend! Refresh live market to OPEN
+          // If match is active in Roanuz or Sportmonks failover, is in-play, or has a fresh live score, do NOT suspend! Refresh live market to OPEN
           try {
-            const { roanuzScoreService } = require('./roanuzScoreService');
+            const scoreProviderManager = require('./scoreProviderManager');
             const isRoanuzActive = match.status === 'live' ||
               match.inplay === true ||
               Boolean(match.score?.overs && match.score.overs !== '0' && match.score.overs !== '0.0') ||
-              roanuzScoreService?.memoryCache?.has(String(market.matchId)) ||
-              (match.roanuzMatchKey && roanuzScoreService?.memoryCache?.has(String(match.roanuzMatchKey))) ||
+              scoreProviderManager.hasCachedScore(match) ||
               (match.score?.lastUpdated && (Date.now() - new Date(match.score.lastUpdated).getTime() < 60 * 60 * 1000));
 
             if (isRoanuzActive) {

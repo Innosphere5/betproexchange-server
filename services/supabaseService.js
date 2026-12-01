@@ -4,30 +4,77 @@ require('dotenv').config();
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const SCHEMA_RETRY_MS = 60 * 1000;
+const LIMIT_COOLDOWN_MS = 10 * 60 * 1000; // 10 min backoff when a Supabase project is full or hits quota
+const TRANSIENT_COOLDOWN_MS = 30 * 1000; // 30s backoff on temporary network/5xx errors
 
 /**
- * SupabaseService — Relational Archive, 24h Match Result Expiry & Ledger Store
+ * SupabaseService — Dual-Database Relational Archive, 24h Match Result Expiry & Ledger Store
  *
- * Designed as the PostgreSQL companion to MongoDB Atlas + Upstash Redis:
- *   - Redis (TCP): sub-5ms quotes, scores, catalog hot cache
- *   - MongoDB: active operational matches, nested markets, atomic wallet & bet locks
- *   - Supabase PostgreSQL: 24h completed result archive, settled bet archive,
- *     financial ledger, suspension audits, and JWKS token verification
+ * High-Availability & Limit Failover Architecture:
+ *   - Supports Primary (SUPABASE_*) and Secondary Failover (SUPABASE_2_*) PostgreSQL projects
+ *   - If Primary hits storage/row/egress/rate limits or becomes paused/full/unreachable,
+ *     writes and reads automatically fail over to Secondary with zero downtime.
+ *   - Reads merge non-expired (<24h) results across both DBs so historical continuity
+ *     is preserved seamlessly across failover transitions.
  */
 class SupabaseService {
-  constructor() {
-    this.url = process.env.SUPABASE_URL || '';
-    this.publishableKey = process.env.SUPABASE_PUBLISHABLE_KEY || '';
-    this.secretKey = process.env.SUPABASE_SECRET_KEY || '';
-    this.jwksUrl = process.env.SUPABASE_JWKS_URL || (this.url ? `${this.url.replace(/\/+$/, '')}/auth/v1/.well-known/jwks.json` : '');
+  constructor(options = {}) {
+    this.nodes = [];
+    this.activeIndex = 0;
+    this.failoverCount = 0;
+    this.lastFailoverReason = null;
+    this.lastFailoverAt = null;
 
-    this.client = null;
-    this.jwks = null;
+    if (Array.isArray(options.nodes) && options.nodes.length > 0) {
+      this.nodes = options.nodes.map((cfg, idx) => this._buildNode(cfg, idx));
+    } else {
+      const configs = [
+        {
+          name: 'primary',
+          url: process.env.SUPABASE_URL || '',
+          publishableKey: process.env.SUPABASE_PUBLISHABLE_KEY || '',
+          secretKey: process.env.SUPABASE_SECRET_KEY || '',
+          jwksUrl: process.env.SUPABASE_JWKS_URL || '',
+        },
+        {
+          name: 'secondary',
+          url: process.env.SUPABASE_2_URL || '',
+          publishableKey: process.env.SUPABASE_2_PUBLISHABLE_KEY || '',
+          secretKey: process.env.SUPABASE_2_SECRET_KEY || '',
+          jwksUrl: process.env.SUPABASE_2_JWKS_URL || '',
+        },
+      ];
+
+      configs.forEach((cfg, idx) => {
+        if (cfg.url && cfg.secretKey) {
+          this.nodes.push(this._buildNode(cfg, idx));
+        }
+      });
+    }
+
+    // Preserve legacy top-level properties for primary node backward compatibility
+    const primaryNode = this.nodes[0] || null;
+    this.url = primaryNode?.url || process.env.SUPABASE_URL || '';
+    this.publishableKey = primaryNode?.publishableKey || process.env.SUPABASE_PUBLISHABLE_KEY || '';
+    this.secretKey = primaryNode?.secretKey || process.env.SUPABASE_SECRET_KEY || '';
+    this.jwksUrl = primaryNode?.jwksUrl || '';
+    this.client = primaryNode?.client || null;
+    this.jwks = primaryNode?.jwks || null;
     this.schemaMissingUntil = 0;
     this.schemaWarned = false;
+  }
 
-    if (this.url && this.secretKey) {
-      this.client = createClient(this.url, this.secretKey, {
+  _buildNode(cfg, idx) {
+    const url = String(cfg.url || '').trim();
+    const secretKey = String(cfg.secretKey || '').trim();
+    const publishableKey = String(cfg.publishableKey || '').trim();
+    const jwksUrl = String(
+      cfg.jwksUrl || (url ? `${url.replace(/\/+$/, '')}/auth/v1/.well-known/jwks.json` : '')
+    ).trim();
+
+    let client = cfg.client || null;
+    if (!client && url && secretKey) {
+      client = createClient(url, secretKey, {
         auth: {
           persistSession: false,
           autoRefreshToken: false,
@@ -39,17 +86,37 @@ class SupabaseService {
       });
     }
 
-    if (this.jwksUrl) {
+    let jwks = cfg.jwks || null;
+    if (!jwks && jwksUrl) {
       try {
-        this.jwks = createRemoteJWKSet(new URL(this.jwksUrl));
+        jwks = createRemoteJWKSet(new URL(jwksUrl));
       } catch (err) {
-        console.warn('[Supabase] Invalid SUPABASE_JWKS_URL:', err.message);
+        console.warn(`[Supabase:${cfg.name || idx}] Invalid JWKS URL:`, err.message);
       }
     }
+
+    return {
+      index: idx,
+      name: cfg.name || (idx === 0 ? 'primary' : `secondary-${idx}`),
+      url,
+      publishableKey,
+      secretKey,
+      jwksUrl,
+      client,
+      jwks,
+      schemaMissingUntil: 0,
+      schemaWarned: false,
+      degradedUntil: 0,
+      degradedIsCapacityOnly: false,
+      degradedReason: null,
+      consecutiveFailures: 0,
+      totalWrites: 0,
+      totalErrors: 0,
+    };
   }
 
   isConfigured() {
-    return Boolean(this.client);
+    return this.nodes.some((n) => Boolean(n.client));
   }
 
   _isSchemaUnavailableError(error) {
@@ -66,32 +133,190 @@ class SupabaseService {
     );
   }
 
-  _handleError(op, error) {
-    if (!error) return;
-    if (this._isSchemaUnavailableError(error)) {
-      this.schemaMissingUntil = Date.now() + SCHEMA_RETRY_MS;
-      if (!this.schemaWarned) {
-        this.schemaWarned = true;
-        console.warn(
-          `[Supabase] Schema tables not initialized yet (${op}). Run supabase/migrations/001_betpro_dual_db.sql in Supabase SQL Editor.`
-        );
-      }
-      return;
-    }
-    console.warn(`[Supabase] ${op} warning:`, error.message || String(error));
+  /**
+   * Detect storage full, quota exhausted, rate limits, paused project, or max connection limits.
+   */
+  _isLimitOrCapacityError(error) {
+    if (!error) return false;
+    const status = Number(error.status || error.statusCode || 0);
+    const code = String(error.code || '').toUpperCase();
+    const msg = `${error.message || ''} ${error.details || ''} ${error.hint || ''}`.toLowerCase();
+
+    if ([402, 413, 429, 507].includes(status)) return true;
+    if (['53100', '53200', '53300', '53400', '54000'].includes(code)) return true;
+
+    return (
+      msg.includes('quota') ||
+      msg.includes('storage') ||
+      msg.includes('disk full') ||
+      msg.includes('no space left') ||
+      msg.includes('limit exceeded') ||
+      msg.includes('row limit') ||
+      msg.includes('exceeded') ||
+      msg.includes('capacity') ||
+      msg.includes('too many requests') ||
+      msg.includes('too many connections') ||
+      msg.includes('rate limit') ||
+      msg.includes('project is paused') ||
+      msg.includes('paused') ||
+      msg.includes('payment required') ||
+      msg.includes('egress') ||
+      msg.includes('bandwidth')
+    );
+  }
+
+  _isNodeQueryReady(node, now = Date.now()) {
+    return Boolean(node?.client && now >= node.schemaMissingUntil && now >= node.degradedUntil);
   }
 
   _canQuery() {
-    return Boolean(this.client && Date.now() >= this.schemaMissingUntil);
+    const now = Date.now();
+    return this.nodes.some((n) => this._isNodeQueryReady(n, now));
   }
 
-  /** Verify a Supabase-issued JWT using the configured JWKS endpoint. */
+  /**
+   * Returns configured nodes in priority order: active healthy node first, then remaining healthy nodes.
+   */
+  _getOrderedCandidateNodes() {
+    if (this.nodes.length === 0) return [];
+    const now = Date.now();
+    const active = this.nodes[this.activeIndex];
+    const readyOthers = this.nodes.filter((n, idx) => idx !== this.activeIndex && this._isNodeQueryReady(n, now));
+    const result = [];
+
+    if (active && this._isNodeQueryReady(active, now)) {
+      result.push(active);
+    }
+    result.push(...readyOthers);
+
+    // If all nodes are in cooldown, try any client whose schema isn't missing as last resort
+    if (result.length === 0) {
+      const nonSchemaBlocked = this.nodes.filter((n) => n.client && now >= n.schemaMissingUntil);
+      return nonSchemaBlocked.length > 0 ? nonSchemaBlocked : this.nodes.filter((n) => n.client);
+    }
+    return result;
+  }
+
+  /**
+   * Candidate nodes for reads: active node first, plus any schema-ready node including
+   * capacity-full nodes so 24h completed match results written before failover remain readable.
+   */
+  _getReadCandidateNodes() {
+    if (this.nodes.length === 0) return [];
+    const now = Date.now();
+    const eligible = this.nodes.filter(
+      (n) => n?.client && now >= n.schemaMissingUntil && (now >= n.degradedUntil || n.degradedIsCapacityOnly)
+    );
+    const active = eligible.find((n) => n.index === this.activeIndex);
+    const others = eligible.filter((n) => n.index !== this.activeIndex);
+    if (active) return [active, ...others];
+    if (others.length > 0) return others;
+    return this._getOrderedCandidateNodes();
+  }
+
+  _handleNodeError(node, op, error) {
+    if (!error) return;
+    node.totalErrors += 1;
+    node.consecutiveFailures += 1;
+
+    if (this._isSchemaUnavailableError(error)) {
+      node.schemaMissingUntil = Date.now() + SCHEMA_RETRY_MS;
+      node.degradedIsCapacityOnly = false;
+      if (node.index === 0) this.schemaMissingUntil = node.schemaMissingUntil;
+      if (!node.schemaWarned) {
+        node.schemaWarned = true;
+        console.warn(
+          `[Supabase:${node.name}] Schema tables not initialized yet (${op}). Run supabase/migrations/001_betpro_dual_db.sql in Supabase SQL Editor.`
+        );
+      }
+    } else if (this._isLimitOrCapacityError(error)) {
+      node.degradedUntil = Date.now() + LIMIT_COOLDOWN_MS;
+      const errMsg = String(error.message || '').toLowerCase();
+      node.degradedIsCapacityOnly = !errMsg.includes('paused') && Number(error.status) !== 429;
+      node.degradedReason = error.message || 'Quota/storage limit reached';
+      console.warn(`[Supabase:${node.name}] 🔴 Capacity/Limit hit during ${op} (${node.degradedReason}). Failing over!`);
+    } else {
+      node.degradedUntil = Date.now() + TRANSIENT_COOLDOWN_MS;
+      node.degradedIsCapacityOnly = false;
+      node.degradedReason = error.message || String(error);
+      console.warn(`[Supabase:${node.name}] ⚠️ ${op} error:`, node.degradedReason);
+    }
+
+    // Automatically promote another healthy node if this was the active node
+    if (node.index === this.activeIndex && this.nodes.length > 1) {
+      const now = Date.now();
+      const nextReady = this.nodes.find((n) => n.index !== node.index && this._isNodeQueryReady(n, now))
+        || this.nodes.find((n) => n.index !== node.index && n.client && now >= n.schemaMissingUntil);
+
+      if (nextReady) {
+        this.activeIndex = nextReady.index;
+        this.failoverCount += 1;
+        this.lastFailoverReason = `${node.name}: ${node.degradedReason || error.message || 'unavailable'}`;
+        this.lastFailoverAt = new Date();
+        console.warn(`[Supabase] 🔄 Active DB switched: ${node.name} → ${nextReady.name} (${this.lastFailoverReason})`);
+      }
+    }
+  }
+
+  _recordNodeSuccess(node) {
+    node.consecutiveFailures = 0;
+    node.degradedUntil = 0;
+    node.degradedIsCapacityOnly = false;
+    node.degradedReason = null;
+    node.schemaMissingUntil = 0;
+    node.totalWrites += 1;
+  }
+
+  /**
+   * Execute a write operation with automatic failover across Primary -> Secondary Supabase DBs.
+   */
+  async _executeWrite(opName, fn) {
+    const candidates = this._getOrderedCandidateNodes();
+    if (candidates.length === 0) return { ok: false, skipped: true };
+
+    let lastErr = null;
+    for (const node of candidates) {
+      try {
+        const res = await fn(node.client, node);
+        if (res && res.error) {
+          this._handleNodeError(node, opName, res.error);
+          lastErr = res.error;
+          continue;
+        }
+        this._recordNodeSuccess(node);
+        return { ok: true, node: node.name, data: res?.data };
+      } catch (err) {
+        this._handleNodeError(node, opName, err);
+        lastErr = err;
+      }
+    }
+
+    return { ok: false, error: lastErr?.message || 'All Supabase databases unavailable' };
+  }
+
+  /** Verify a Supabase-issued JWT using Primary JWKS with automatic Secondary JWKS fallback. */
   async verifySupabaseJwt(token) {
-    if (!token || !this.jwks) {
+    if (!token) throw new Error('Supabase JWKS verifier requires a token');
+    const ordered = [];
+    if (this.nodes[this.activeIndex]?.jwks) ordered.push(this.nodes[this.activeIndex]);
+    for (const n of this.nodes) {
+      if (n.jwks && n.index !== this.activeIndex) ordered.push(n);
+    }
+    if (ordered.length === 0 && this.jwks) ordered.push({ jwks: this.jwks });
+    if (ordered.length === 0) {
       throw new Error('Supabase JWKS verifier is not configured');
     }
-    const { payload } = await jwtVerify(token, this.jwks);
-    return payload;
+
+    let lastErr = null;
+    for (const node of ordered) {
+      try {
+        const { payload } = await jwtVerify(token, node.jwks);
+        return payload;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('Invalid Supabase JWT');
   }
 
   /** Map a Mongo Match document (or plain object) into the match_results Postgres row. */
@@ -161,130 +386,159 @@ class SupabaseService {
     };
   }
 
-  /** Archive a completed match result into Supabase with 24-hour auto-expiry. */
+  /** Archive a completed match result into active Supabase (with automatic limit failover). */
   async archiveCompletedMatchResult(matchDoc) {
     if (!this._canQuery()) return { ok: false, skipped: true };
     const row = SupabaseService.buildMatchResultRow(matchDoc);
     if (!row) return { ok: false, skipped: true };
 
-    try {
-      const { error } = await this.client
-        .from('match_results')
-        .upsert(row, { onConflict: 'match_id' });
-      if (error) {
-        this._handleError('archiveCompletedMatchResult', error);
-        return { ok: false, error: error.message };
-      }
-      return { ok: true };
-    } catch (err) {
-      this._handleError('archiveCompletedMatchResult', err);
-      return { ok: false, error: err.message };
-    }
+    const res = await this._executeWrite('archiveCompletedMatchResult', (client) =>
+      client.from('match_results').upsert(row, { onConflict: 'match_id' })
+    );
+    return res.ok ? { ok: true, node: res.node } : res;
   }
 
-  /** Delete all expired match_results rows (>24h old) from Supabase. */
+  /** Delete all expired match_results rows (>24h old) across all configured Supabase DBs. */
   async purgeExpiredMatchResults(now = new Date()) {
-    if (!this._canQuery()) return { deletedCount: 0, skipped: true };
-    try {
-      const nowIso = now.toISOString();
-      const { data, error } = await this.client
-        .from('match_results')
-        .delete()
-        .lte('expires_at', nowIso)
-        .select('match_id');
-      if (error) {
-        this._handleError('purgeExpiredMatchResults', error);
-        return { deletedCount: 0, error: error.message };
+    const candidates = this._getOrderedCandidateNodes();
+    if (candidates.length === 0) return { deletedCount: 0, skipped: true };
+
+    let totalDeleted = 0;
+    const nowIso = now.toISOString();
+
+    for (const node of candidates) {
+      try {
+        const { data, error } = await node.client
+          .from('match_results')
+          .delete()
+          .lte('expires_at', nowIso)
+          .select('match_id');
+        if (error) {
+          this._handleNodeError(node, 'purgeExpiredMatchResults', error);
+          continue;
+        }
+        const count = Array.isArray(data) ? data.length : 0;
+        totalDeleted += count;
+        this._recordNodeSuccess(node);
+        if (count > 0) {
+          console.log(`[Supabase:${node.name}] Purged ${count} expired match result(s) (>24h).`);
+        }
+      } catch (err) {
+        this._handleNodeError(node, 'purgeExpiredMatchResults', err);
       }
-      const deletedCount = Array.isArray(data) ? data.length : 0;
-      if (deletedCount > 0) {
-        console.log(`[Supabase] Purged ${deletedCount} expired match result(s) (>24h).`);
-      }
-      return { deletedCount };
-    } catch (err) {
-      this._handleError('purgeExpiredMatchResults', err);
-      return { deletedCount: 0, error: err.message };
     }
+
+    return { deletedCount: totalDeleted };
   }
 
-  /** Read non-expired completed match results (<24h old) from Supabase. */
+  /**
+   * Read non-expired completed match results (<24h old) merged seamlessly across configured DBs
+   * so results remain visible even during/after Primary -> Secondary failover.
+   */
   async getActiveMatchResults({ limit = 40 } = {}) {
-    if (!this._canQuery()) return [];
-    try {
-      const nowIso = new Date().toISOString();
-      const { data, error } = await this.client
-        .from('match_results')
-        .select('*')
-        .gt('expires_at', nowIso)
-        .order('completed_at', { ascending: false })
-        .limit(limit);
-      if (error) {
-        this._handleError('getActiveMatchResults', error);
-        return [];
-      }
-      return (data || []).map((r) => ({
-        matchId: r.match_id,
-        teamA: r.team_a,
-        teamB: r.team_b,
-        league: r.league,
-        status: r.status || 'completed',
-        winner: r.winner,
-        score: r.score || {},
-        startTime: r.start_time,
-        completedAt: r.completed_at,
-        expiresAt: r.expires_at,
-        lastUpdated: r.updated_at || r.completed_at,
-        source: 'supabase',
-      }));
-    } catch (err) {
-      this._handleError('getActiveMatchResults', err);
-      return [];
-    }
+    const candidates = this._getReadCandidateNodes();
+    if (candidates.length === 0) return [];
+
+    const nowIso = new Date().toISOString();
+    const byMatchId = new Map();
+
+    await Promise.all(
+      candidates.map(async (node) => {
+        try {
+          const { data, error } = await node.client
+            .from('match_results')
+            .select('*')
+            .gt('expires_at', nowIso)
+            .order('completed_at', { ascending: false })
+            .limit(limit);
+
+          if (error) {
+            this._handleNodeError(node, 'getActiveMatchResults', error);
+            return;
+          }
+          for (const r of (data || [])) {
+            const mapped = {
+              matchId: r.match_id,
+              teamA: r.team_a,
+              teamB: r.team_b,
+              league: r.league,
+              status: r.status || 'completed',
+              winner: r.winner,
+              score: r.score || {},
+              startTime: r.start_time,
+              completedAt: r.completed_at,
+              expiresAt: r.expires_at,
+              lastUpdated: r.updated_at || r.completed_at,
+              source: `supabase:${node.name}`,
+            };
+            const prev = byMatchId.get(mapped.matchId);
+            if (!prev || new Date(mapped.lastUpdated || 0) >= new Date(prev.lastUpdated || 0)) {
+              byMatchId.set(mapped.matchId, mapped);
+            }
+          }
+        } catch (err) {
+          this._handleNodeError(node, 'getActiveMatchResults', err);
+        }
+      })
+    );
+
+    return Array.from(byMatchId.values())
+      .sort((a, b) => new Date(b.completedAt || 0) - new Date(a.completedAt || 0))
+      .slice(0, limit);
   }
 
-  /** Lookup a single non-expired match result by matchId (with/without 'id' prefix). */
+  /** Lookup a single non-expired match result by matchId across active/failover Supabase DBs. */
   async getMatchResultById(lookupId) {
-    if (!this._canQuery() || !lookupId) return null;
+    if (!lookupId) return null;
+    const candidates = this._getReadCandidateNodes();
+    if (candidates.length === 0) return null;
+
     const raw = String(lookupId).trim();
     const clean = raw.replace(/^id/i, '');
     const prefixed = `id${clean}`;
-    try {
-      const nowIso = new Date().toISOString();
-      const { data, error } = await this.client
-        .from('match_results')
-        .select('*')
-        .in('match_id', Array.from(new Set([raw, clean, prefixed])))
-        .gt('expires_at', nowIso)
-        .limit(1)
-        .maybeSingle();
-      if (error) {
-        this._handleError('getMatchResultById', error);
-        return null;
+    const nowIso = new Date().toISOString();
+
+    for (const node of candidates) {
+      try {
+        const { data, error } = await node.client
+          .from('match_results')
+          .select('*')
+          .in('match_id', Array.from(new Set([raw, clean, prefixed])))
+          .gt('expires_at', nowIso)
+          .limit(1)
+          .maybeSingle();
+
+        if (error) {
+          this._handleNodeError(node, 'getMatchResultById', error);
+          continue;
+        }
+        if (data) {
+          return {
+            matchId: data.match_id,
+            teamA: data.team_a,
+            teamB: data.team_b,
+            league: data.league,
+            status: 'completed',
+            isCompleted: true,
+            winner: data.winner,
+            score: data.score || {},
+            startTime: data.start_time,
+            completedAt: data.completed_at,
+            marketStatus: 'CLOSED',
+            bookmakerMarketStatus: 'CLOSED',
+            tossMarketStatus: 'CLOSED',
+            source: `supabase:${node.name}`,
+          };
+        }
+      } catch (err) {
+        this._handleNodeError(node, 'getMatchResultById', err);
       }
-      if (!data) return null;
-      return {
-        matchId: data.match_id,
-        teamA: data.team_a,
-        teamB: data.team_b,
-        league: data.league,
-        status: 'completed',
-        isCompleted: true,
-        winner: data.winner,
-        score: data.score || {},
-        startTime: data.start_time,
-        completedAt: data.completed_at,
-        marketStatus: 'CLOSED',
-        bookmakerMarketStatus: 'CLOSED',
-        tossMarketStatus: 'CLOSED',
-        source: 'supabase',
-      };
-    } catch (err) {
-      this._handleError('getMatchResultById', err);
-      return null;
     }
+
+    return null;
   }
 
-  /** Mirror settled bets to Supabase bet_settlement_archive. */
+  /** Mirror settled bets to Supabase bet_settlement_archive (with automatic failover). */
   async archiveSettledBets(bets) {
     if (!this._canQuery()) return { ok: false, skipped: true };
     const list = (Array.isArray(bets) ? bets : [bets])
@@ -292,22 +546,13 @@ class SupabaseService {
       .filter(Boolean);
     if (list.length === 0) return { ok: true, count: 0 };
 
-    try {
-      const { error } = await this.client
-        .from('bet_settlement_archive')
-        .upsert(list, { onConflict: 'bet_id' });
-      if (error) {
-        this._handleError('archiveSettledBets', error);
-        return { ok: false, error: error.message };
-      }
-      return { ok: true, count: list.length };
-    } catch (err) {
-      this._handleError('archiveSettledBets', err);
-      return { ok: false, error: err.message };
-    }
+    const res = await this._executeWrite('archiveSettledBets', (client) =>
+      client.from('bet_settlement_archive').upsert(list, { onConflict: 'bet_id' })
+    );
+    return res.ok ? { ok: true, count: list.length, node: res.node } : res;
   }
 
-  /** Mirror financial transactions to Supabase financial_ledger. */
+  /** Mirror financial transactions to Supabase financial_ledger (with automatic failover). */
   async archiveFinancialTransactions(txs) {
     if (!this._canQuery()) return { ok: false, skipped: true };
     const list = (Array.isArray(txs) ? txs : [txs])
@@ -315,22 +560,13 @@ class SupabaseService {
       .filter(Boolean);
     if (list.length === 0) return { ok: true, count: 0 };
 
-    try {
-      const { error } = await this.client
-        .from('financial_ledger')
-        .upsert(list, { onConflict: 'mongo_tx_id' });
-      if (error) {
-        this._handleError('archiveFinancialTransactions', error);
-        return { ok: false, error: error.message };
-      }
-      return { ok: true, count: list.length };
-    } catch (err) {
-      this._handleError('archiveFinancialTransactions', err);
-      return { ok: false, error: err.message };
-    }
+    const res = await this._executeWrite('archiveFinancialTransactions', (client) =>
+      client.from('financial_ledger').upsert(list, { onConflict: 'mongo_tx_id' })
+    );
+    return res.ok ? { ok: true, count: list.length, node: res.node } : res;
   }
 
-  /** Mirror suspension audit rows to Supabase suspension_audit_log. */
+  /** Mirror suspension audit rows to Supabase suspension_audit_log (with automatic failover). */
   async archiveSuspensionAudits(audits) {
     if (!this._canQuery()) return { ok: false, skipped: true };
     const list = (Array.isArray(audits) ? audits : [audits])
@@ -351,60 +587,99 @@ class SupabaseService {
       .filter(Boolean);
     if (list.length === 0) return { ok: true, count: 0 };
 
-    try {
-      const { error } = await this.client
-        .from('suspension_audit_log')
-        .upsert(list, { onConflict: 'mongo_audit_id' });
-      if (error) {
-        this._handleError('archiveSuspensionAudits', error);
-        return { ok: false, error: error.message };
-      }
-      return { ok: true, count: list.length };
-    } catch (err) {
-      this._handleError('archiveSuspensionAudits', err);
-      return { ok: false, error: err.message };
-    }
+    const res = await this._executeWrite('archiveSuspensionAudits', (client) =>
+      client.from('suspension_audit_log').upsert(list, { onConflict: 'mongo_audit_id' })
+    );
+    return res.ok ? { ok: true, count: list.length, node: res.node } : res;
   }
 
-  /** Health diagnostic reported via /health and /api/pool-status. */
-  async healthCheck() {
-    if (!this.isConfigured()) {
-      return { configured: false, reachable: false, schemaReady: false, jwksConfigured: Boolean(this.jwks) };
+  async _checkSingleNodeHealth(node) {
+    if (!node.client) {
+      return { name: node.name, configured: false, reachable: false, schemaReady: false, jwksConfigured: Boolean(node.jwks) };
     }
     try {
-      const { error } = await this.client
+      const { error } = await node.client
         .from('match_results')
         .select('match_id')
         .limit(1);
+
       if (!error) {
-        this.schemaMissingUntil = 0;
-        return { configured: true, reachable: true, schemaReady: true, jwksConfigured: Boolean(this.jwks) };
+        node.schemaMissingUntil = 0;
+        return {
+          name: node.name,
+          url: node.url,
+          configured: true,
+          reachable: true,
+          schemaReady: true,
+          degraded: Date.now() < node.degradedUntil,
+          degradedReason: node.degradedReason,
+          totalWrites: node.totalWrites,
+          totalErrors: node.totalErrors,
+          jwksConfigured: Boolean(node.jwks),
+        };
       }
       if (this._isSchemaUnavailableError(error)) {
         return {
+          name: node.name,
+          url: node.url,
           configured: true,
           reachable: true,
           schemaReady: false,
-          jwksConfigured: Boolean(this.jwks),
+          jwksConfigured: Boolean(node.jwks),
           notice: 'Run supabase/migrations/001_betpro_dual_db.sql in Supabase SQL Editor',
         };
       }
+      const errMsg = String(error.message || '').toLowerCase();
+      const isNetworkErr =
+        errMsg.includes('fetch failed') ||
+        errMsg.includes('enotfound') ||
+        errMsg.includes('econnrefused') ||
+        errMsg.includes('etimedout');
       return {
+        name: node.name,
+        url: node.url,
         configured: true,
-        reachable: true,
+        reachable: !isNetworkErr,
         schemaReady: false,
-        jwksConfigured: Boolean(this.jwks),
+        jwksConfigured: Boolean(node.jwks),
         error: error.message,
       };
     } catch (err) {
       return {
+        name: node.name,
+        url: node.url,
         configured: true,
         reachable: false,
         schemaReady: false,
-        jwksConfigured: Boolean(this.jwks),
+        jwksConfigured: Boolean(node.jwks),
         error: err.message,
       };
     }
+  }
+
+  /** Dual-DB health diagnostic reported via /health and /api/pool-status. */
+  async healthCheck() {
+    if (!this.isConfigured()) {
+      return { configured: false, reachable: false, schemaReady: false, jwksConfigured: Boolean(this.jwks), nodes: [] };
+    }
+
+    const nodeReports = await Promise.all(this.nodes.map((n) => this._checkSingleNodeHealth(n)));
+    const activeNode = this.nodes[this.activeIndex];
+    const anyReachable = nodeReports.some((r) => r.reachable);
+    const anySchemaReady = nodeReports.some((r) => r.schemaReady);
+
+    return {
+      configured: true,
+      reachable: anyReachable,
+      schemaReady: anySchemaReady,
+      jwksConfigured: nodeReports.some((r) => r.jwksConfigured),
+      activeNode: activeNode?.name || 'primary',
+      failoverActive: this.activeIndex > 0,
+      failoverCount: this.failoverCount,
+      lastFailoverReason: this.lastFailoverReason,
+      lastFailoverAt: this.lastFailoverAt ? this.lastFailoverAt.toISOString() : null,
+      nodes: nodeReports,
+    };
   }
 }
 

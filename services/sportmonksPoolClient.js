@@ -511,7 +511,7 @@ class SportmonksPoolClient {
 
   /** Log key health every 5 minutes */
   _startHealthMonitor() {
-    setInterval(() => {
+    const t = setInterval(() => {
       const s = this.getStatus();
       console.log(`[ApiPool] 📊 Health: ${s.availableKeys}/${s.totalKeys} keys available | capacity: ${s.combinedCapacity}`);
       s.slots.forEach(sl => {
@@ -520,6 +520,7 @@ class SportmonksPoolClient {
         console.log(`[ApiPool]   ${sl.label} [${sl.masked}] score=${sl.healthScore} status=${sl.status}${cool}${cb} calls=${sl.totalCalls} errors=${sl.totalErrors}`);
       });
     }, 5 * 60 * 1000); // every 5 minutes
+    if (typeof t.unref === 'function') t.unref();
   }
 }
 

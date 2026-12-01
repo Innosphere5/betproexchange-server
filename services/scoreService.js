@@ -3,6 +3,7 @@ const { getData, getFixtureOdds } = require('./apiManager');
 const { getOrInitializeMatchState, advanceCricketState, extractOddsHint } = require('./cricketEngine');
 const { sportmonksScoreService, parseSportmonksFixture } = require('./sportmonksScoreService');
 const { roanuzScoreService, parseRoanuzMatch } = require('./roanuzScoreService');
+const scoreProviderManager = require('./scoreProviderManager');
 
 const normalizeScoreValue = (value, fallback = 0) => {
     if (value === null || value === undefined || value === '') return fallback;
@@ -99,8 +100,8 @@ const extractLiveScorePayload = (liveData, existingMatchOrScore = {}, oddsHint =
  */
 const updateLiveScores = async (io) => {
     try {
-        // Run Roanuz live scores sync (non-blocking) — primary real-time engine
-        await roanuzScoreService.syncLiveScores(io).catch(() => 0);
+        // Run orchestrated Roanuz primary + Sportmonks failover live score sync
+        await scoreProviderManager.syncOnce(io).catch(() => 0);
 
         // OddsPapi /fixtures/live — global live feed (may exclude some leagues like WBBL)
         const response = await getData('fixtures/live');
@@ -210,9 +211,9 @@ const updateLiveScores = async (io) => {
                 });
                 console.log(`[ScoreService] Automatically added verified real LIVE match: ${matchInDb.teamA} v ${matchInDb.teamB} (Toss Closed)`);
             } else {
-                // Primary Guard: Never let delayed OddsPapi scores overwrite matches managed by Roanuz Cricket API
-                if (matchInDb.roanuzMatchKey || roanuzScoreService.memoryCache?.has(String(matchId)) || roanuzScoreService.memoryCache?.has(String(matchInDb.matchId))) {
-                    continue; // Authoritative Roanuz live ball-by-ball active — skip OddsPapi fallback
+                // Primary Guard: Never let delayed OddsPapi scores overwrite matches managed by Roanuz or Sportmonks failover
+                if (matchInDb.roanuzMatchKey || scoreProviderManager.hasCachedScore(matchInDb)) {
+                    continue; // Authoritative Roanuz/Sportmonks live ball-by-ball active — skip OddsPapi fallback
                 }
 
                 // Guard: Don't overwrite if Sportmonks updated this match within the last 30 seconds
@@ -468,7 +469,7 @@ const updateLiveScores = async (io) => {
                         const isFinished = !stillLive && (f.status?.statusName === 'Finished' || f.status?.statusId === 2);
                         if (stillLive) {
                             // Never let delayed OddsPapi scores overwrite authoritative Roanuz or fresh Sportmonks data
-                            if (staleMatch.roanuzMatchKey || roanuzScoreService.memoryCache?.has(String(staleMatch.matchId))) {
+                            if (staleMatch.roanuzMatchKey || scoreProviderManager.hasCachedScore(staleMatch)) {
                                 continue;
                             }
                             const lastUp = staleMatch.score?.lastUpdated || staleMatch.lastUpdated;

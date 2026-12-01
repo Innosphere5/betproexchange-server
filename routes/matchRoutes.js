@@ -173,8 +173,8 @@ router.get('/:id', async (req, res) => {
                 if (hotScore) {
                     cached.score = { ...(cached.score || {}), ...hotScore };
                 } else {
-                    const { roanuzScoreService } = require('../services/roanuzScoreService');
-                    const sibScore = await roanuzScoreService.getLiveScoreForMatch(cached);
+                    const scoreProviderManager = require('../services/scoreProviderManager');
+                    const sibScore = await scoreProviderManager.getLiveScoreForMatch(cached);
                     if (sibScore) {
                         cached.score = { ...(cached.score || {}), ...sibScore };
                     }
@@ -259,11 +259,11 @@ router.get('/:id', async (req, res) => {
             return res.status(404).json({ message: 'Match not found' });
         }
         
-        // Merge authoritative in-memory / Redis live score from Roanuz (0ms latency, no stale DB lag)
+        // Merge authoritative in-memory / Redis live score from Roanuz primary or Sportmonks failover
         let hotScore = null;
         try {
-            const { roanuzScoreService } = require('../services/roanuzScoreService');
-            hotScore = await roanuzScoreService.getLiveScoreForMatch(match);
+            const scoreProviderManager = require('../services/scoreProviderManager');
+            hotScore = await scoreProviderManager.getLiveScoreForMatch(match);
             if (hotScore) {
                 match.score = {
                     ...(match.score || {}),
@@ -444,19 +444,13 @@ router.get('/:id/scores', async (req, res) => {
     }
 });
 
-// GET /api/matches/:id/live-score - Instant Roanuz Real-Time Live Cricket Score
+// GET /api/matches/:id/live-score - Instant Roanuz Primary / Sportmonks Failover Live Score
 router.get('/:id/live-score', async (req, res) => {
     try {
-        const { roanuzScoreService } = require('../services/roanuzScoreService');
-        const score = await roanuzScoreService.getLiveScore(req.params.id);
+        const scoreProviderManager = require('../services/scoreProviderManager');
+        const score = await scoreProviderManager.getLiveScore(req.params.id);
         if (score) {
             return res.status(200).json(score);
-        }
-        // Fallback to sportmonks if needed
-        const { sportmonksScoreService } = require('../services/sportmonksScoreService');
-        const smScore = await sportmonksScoreService.getLiveScore(req.params.id);
-        if (smScore) {
-            return res.status(200).json(smScore);
         }
         return res.status(404).json({ message: 'Live score not available for this match' });
     } catch (err) {

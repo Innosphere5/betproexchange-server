@@ -398,26 +398,30 @@ app.get(['/health', '/api/health'], async (req, res) => {
   const state = mongoose.connection.readyState;
   const stateMap = { 0: 'disconnected', 1: 'connected', 2: 'connecting', 3: 'disconnecting' };
   const supabaseService = require('./services/supabaseService');
+  const scoreProviderManager = require('./services/scoreProviderManager');
   const supabase = await supabaseService.healthCheck().catch(e => ({ configured: supabaseService.isConfigured(), error: e.message }));
   res.json({
     status: 'ok',
     server: 'running',
     dbState: stateMap[state] || state,
     hasMongoUri: Boolean(process.env.MONGO_URI),
+    scoreProvider: scoreProviderManager.getStatus(),
     supabase,
     time: new Date().toISOString()
   });
 });
 
-// API Key Pool + Redis Cache + Supabase Health Endpoint (admin/monitoring use)
+// API Key Pool + Redis Cache + Score Failover + Dual Supabase Health Endpoint (admin/monitoring use)
 app.get('/api/pool-status', async (req, res) => {
   try {
     const poolClient = require('./services/sportmonksPoolClient');
     const redisCache = require('./services/upstashRedisCache');
     const supabaseService = require('./services/supabaseService');
+    const scoreProviderManager = require('./services/scoreProviderManager');
     const supabase = await supabaseService.healthCheck().catch(e => ({ configured: supabaseService.isConfigured(), error: e.message }));
     res.json({
       ok: true,
+      scoreProvider: scoreProviderManager.getStatus(),
       pool: poolClient.getStatus(),
       cache: redisCache.getStats(),
       supabase,
