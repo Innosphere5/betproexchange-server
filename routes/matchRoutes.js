@@ -9,6 +9,11 @@ const { shouldIncludeFixture, isTestMatchFormat } = require('../services/fixture
 const { SIDE, FANCY, oddsBet, oddsBook, fancyBet, fancyBook, accountSummary } = require('../utils/betCalc');
 const { getViewerNetShare, getAllDescendantUsernames, findUserByKey } = require('../services/hierarchyHelper');
 const {
+    resolveMatchBetViewerScope,
+    normalizeBetMarketType,
+    calculateMatchExposureBooks,
+} = require('../services/matchBetsHelper');
+const {
     deduplicateMatches,
     getLiveMatchesList,
     getAllMatchesList,
@@ -618,18 +623,44 @@ router.get('/:id/bets', async (req, res) => {
             viewerUser = await findUserByKey(currentUser.userId) || await User.findOne({ username: currentUser.userId }).lean();
         }
 
-        const isAdmin = Boolean(viewerUser && ['superadmin', 'admin', 'master', 'supermaster'].includes(viewerUser.role));
+        const viewerScope = await resolveMatchBetViewerScope({
+            viewerUser,
+            currentUser,
+            getAllDescendantUsernamesFn: getAllDescendantUsernames,
+        });
+        const isAdmin = viewerScope.isAdmin;
 
-        // 2. Query bets for this match (both active and settled to reflect true positions)
-        let betQuery = { matchId: { $in: matchIdList }, status: { $in: ['pending', 'MATCHED', 'matched', 'unmatched', 'won', 'lost', 'WIN', 'LOSE', 'OPEN', 'open'] } };
-        let allowedUsernames = null;
-
-        if (isAdmin && viewerUser) {
-            allowedUsernames = await getAllDescendantUsernames(viewerUser);
-            betQuery.userId = { $in: allowedUsernames };
+        // 2. Query bets strictly scoped to viewer role:
+        //    - master / supermaster / admin / superadmin: hierarchy descendant bets (and self)
+        //    - regular bettor ('user'): ONLY their own bets (never other bettors' bets)
+        //    - unauthenticated guest: empty list (never leak bettor slips)
+        if (viewerScope.mode === 'guest') {
+            return res.json({
+                matchId,
+                matchName: match ? `${match.teamA} v ${match.teamB}` : '',
+                status: match?.status || 'upcoming',
+                isLive: match ? match.status === 'live' : false,
+                matchedBets: [],
+                openBets: [],
+                totalMatched: 0,
+                totalOpen: 0,
+                exposure: {},
+                userExposure: {},
+                adminExposure: {},
+                tossExposure: {},
+                exposureByMarket: {},
+            });
         }
 
-        const bets = await Bet.find(betQuery).sort({ createdAt: -1 }).lean();
+        const betQuery = {
+            matchId: { $in: matchIdList },
+            status: { $in: ['pending', 'MATCHED', 'matched', 'unmatched', 'won', 'lost', 'WIN', 'LOSE', 'OPEN', 'open'] },
+            userId: { $in: viewerScope.allowedUsernames },
+        };
+
+        const rawBets = await Bet.find(betQuery).sort({ createdAt: -1 }).lean();
+        const allowedLowerSet = new Set(viewerScope.allowedUsernames.map(u => String(u).toLowerCase()));
+        const bets = rawBets.filter(b => b.userId && allowedLowerSet.has(String(b.userId).toLowerCase()));
 
         // 3. Resolve user details and master/parent usernames
         const userIds = [...new Set(bets.map(b => b.userId).filter(Boolean))];
@@ -681,7 +712,7 @@ router.get('/:id/bets', async (req, res) => {
                 better: b.userId,
                 master: bettorDoc?.parentId ? (userMap[bettorDoc.parentId.toString()]?.username || 'Direct') : 'Direct',
                 type: b.type || 'back',
-                marketType: b.marketType || 'match_odds',
+                marketType: normalizeBetMarketType(b),
                 line: b.line,
                 isLive: Boolean(b.isLive),
                 status: b.status,
@@ -728,296 +759,47 @@ router.get('/:id/bets', async (req, res) => {
             adminExposure['The Draw_bm'] = 0;
         }
 
-        const currentUsername = currentUser?.userId;
-        const myBets = currentUsername ? bets.filter(b => b.userId === currentUsername) : [];
+        const viewerIdentities = new Set(
+            [viewerUser?.username, currentUser?.userId].filter(Boolean).map(u => String(u).toLowerCase())
+        );
+        const myBets = viewerIdentities.size > 0
+            ? bets.filter(b => b.userId && viewerIdentities.has(String(b.userId).toLowerCase()))
+            : [];
 
-        // Helper function to calculate book using betCalc
-        function calculateBookForBets(betList, isAdminPerspective = false) {
-            const expMap = {};
-            const marketExposures = [];
-
-            const moBets = [];
-            const bmBets = [];
-            const tossBets = [];
-            const tiedBets = [];
-            const figBetsByMarket = {};
-            const eoBetsByMarket = {};
-            const fancyBetsByMarket = {};
-
-            betList.forEach(b => {
-                const mType = b.marketType || 'match_odds';
-                if (mType === 'match_odds') moBets.push(b);
-                else if (mType === 'bookmaker') bmBets.push(b);
-                else if (mType === 'toss') tossBets.push(b);
-                else if (mType === 'tied_match') tiedBets.push(b);
-                else if (mType === 'figure') {
-                    const figName = b.runner ? b.runner.split(' - ')[0] : 'Figure';
-                    if (!figBetsByMarket[figName]) figBetsByMarket[figName] = [];
-                    figBetsByMarket[figName].push(b);
-                } else if (mType === 'even_odd') {
-                    const eoName = b.runner ? b.runner.split(' - ')[0] : 'Even/Odd';
-                    if (!eoBetsByMarket[eoName]) eoBetsByMarket[eoName] = [];
-                    eoBetsByMarket[eoName].push(b);
-                } else if (mType === 'fancy') {
-                    const fName = b.runner;
-                    if (!fancyBetsByMarket[fName]) fancyBetsByMarket[fName] = [];
-                    fancyBetsByMarket[fName].push(b);
-                }
-            });
-
-            function getEffectiveStake(b) {
-                if (isAdminPerspective && viewerUser) {
-                    const bettorDoc = userMap[b.userId?.toLowerCase()] || userMap[b.userId];
-                    const netShare = getViewerNetShare(viewerUser, bettorDoc, userMap);
-                    if (netShare <= 0) return 0;
-                    return Math.round((Number(b.stake) || 0) * (netShare / 100));
-                }
-                return Math.round(Number(b.stake) || 0);
-            }
-
-            // 1. Match Odds
-            if (moBets.length > 0 && teamA && teamB) {
-                const outcomes = [teamA, teamB];
-                if (isTestMatch || moBets.some(b => ['the draw', 'draw', 'x'].includes(String(b.runner || '').trim().toLowerCase()))) {
-                    outcomes.push('The Draw');
-                }
-                const calcBets = [];
-                moBets.forEach(b => {
-                    const st = getEffectiveStake(b);
-                    if (st <= 0) return;
-                    try {
-                        let side = (b.type || 'back').toUpperCase();
-                        if (isAdminPerspective) side = (side === 'BACK' ? 'LAY' : 'BACK');
-                        let runnerStr = (b.runner || '').trim().toLowerCase();
-                        let matchedSel = outcomes.find(o => o.trim().toLowerCase() === runnerStr);
-                        if (!matchedSel && ['the draw', 'draw', 'x'].includes(runnerStr)) matchedSel = 'The Draw';
-                        if (!matchedSel) matchedSel = b.runner;
-                        calcBets.push(oddsBet({
-                            side: side === 'LAY' ? SIDE.LAY : SIDE.BACK,
-                            selection: matchedSel,
-                            stake: st,
-                            odds: Number(b.odds) || 2
-                        }));
-                    } catch (e) { }
-                });
-                if (calcBets.length > 0) {
-                    const book = oddsBook(calcBets, outcomes);
-                    outcomes.forEach(out => {
-                        expMap[out] = book.pl[out] || 0;
-                    });
-                    if (book.exposure > 0) marketExposures.push(book.exposure);
-                }
-            }
-
-            // 2. Bookmaker
-            if (bmBets.length > 0 && teamA && teamB) {
-                const keyA = `${teamA}_bm`;
-                const keyB = `${teamB}_bm`;
-                const keyDraw = 'The Draw_bm';
-                const outcomes = [keyA, keyB];
-                if (isTestMatch || bmBets.some(b => ['the draw', 'draw', 'x'].includes(String(b.runner || '').replace(/\s+bm$/i, '').trim().toLowerCase()))) {
-                    outcomes.push(keyDraw);
-                }
-                const calcBets = [];
-                bmBets.forEach(b => {
-                    const st = getEffectiveStake(b);
-                    if (st <= 0) return;
-                    try {
-                        let side = (b.type || 'back').toUpperCase();
-                        if (isAdminPerspective) side = (side === 'BACK' ? 'LAY' : 'BACK');
-                        let sel = b.runner;
-                        let normSel = sel?.trim().toLowerCase();
-                        if (normSel === teamA?.trim().toLowerCase()) sel = keyA;
-                        else if (normSel === teamB?.trim().toLowerCase()) sel = keyB;
-                        else if (['the draw', 'draw', 'x', 'the draw_bm', 'draw_bm'].includes(normSel)) sel = keyDraw;
-                        calcBets.push(oddsBet({
-                            side: side === 'LAY' ? SIDE.LAY : SIDE.BACK,
-                            selection: sel,
-                            stake: st,
-                            odds: Number(b.odds) || 2
-                        }));
-                    } catch (e) { }
-                });
-                if (calcBets.length > 0) {
-                    const book = oddsBook(calcBets, outcomes);
-                    outcomes.forEach(out => {
-                        expMap[out] = book.pl[out] || 0;
-                    });
-                    if (book.exposure > 0) marketExposures.push(book.exposure);
-                }
-            }
-
-            // 3. Toss
-            if (tossBets.length > 0 && teamA && teamB) {
-                const tossA = `${teamA} To Win The Toss`;
-                const tossB = `${teamB} To Win The Toss`;
-                const outcomes = [tossA, tossB];
-                const calcBets = [];
-                tossBets.forEach(b => {
-                    const st = getEffectiveStake(b);
-                    if (st <= 0) return;
-                    try {
-                        let side = (b.type || 'back').toUpperCase();
-                        if (isAdminPerspective) side = (side === 'BACK' ? 'LAY' : 'BACK');
-                        const normRunner = (b.runner || '').trim().toLowerCase();
-                        let sel = outcomes.find(o => o.toLowerCase() === normRunner);
-                        if (!sel) {
-                            if (teamA && (normRunner === teamA.toLowerCase() || normRunner.includes(teamA.toLowerCase()))) sel = tossA;
-                            else if (teamB && (normRunner === teamB.toLowerCase() || normRunner.includes(teamB.toLowerCase()))) sel = tossB;
-                            else sel = b.runner;
-                        }
-                        calcBets.push(oddsBet({
-                            side: side === 'LAY' ? SIDE.LAY : SIDE.BACK,
-                            selection: sel,
-                            stake: st,
-                            odds: Number(b.odds) || 2
-                        }));
-                    } catch (e) { }
-                });
-                if (calcBets.length > 0) {
-                    const book = oddsBook(calcBets, outcomes);
-                    expMap[tossA] = book.pl[tossA] || 0;
-                    expMap[tossB] = book.pl[tossB] || 0;
-                    if (book.exposure > 0) marketExposures.push(book.exposure);
-                }
-            }
-
-            // 4. Tied Match
-            if (tiedBets.length > 0) {
-                const outcomes = ['tied_yes', 'tied_no'];
-                const calcBets = [];
-                tiedBets.forEach(b => {
-                    const st = getEffectiveStake(b);
-                    if (st <= 0) return;
-                    try {
-                        let side = (b.type || 'back').toUpperCase();
-                        if (isAdminPerspective) side = (side === 'BACK' ? 'LAY' : 'BACK');
-                        const isYes = String(b.runner).toLowerCase().includes('yes');
-                        calcBets.push(oddsBet({
-                            side: side === 'LAY' ? SIDE.LAY : SIDE.BACK,
-                            selection: isYes ? 'tied_yes' : 'tied_no',
-                            stake: st,
-                            odds: Number(b.odds) || 2
-                        }));
-                    } catch (e) { }
-                });
-                if (calcBets.length > 0) {
-                    const book = oddsBook(calcBets, outcomes);
-                    expMap['tied_yes'] = book.pl['tied_yes'] || 0;
-                    expMap['tied_no'] = book.pl['tied_no'] || 0;
-                    expMap['Yes'] = book.pl['tied_yes'] || 0;
-                    expMap['No'] = book.pl['tied_no'] || 0;
-                    if (book.exposure > 0) marketExposures.push(book.exposure);
-                }
-            }
-
-            // 5. Figure Markets (0-9 Digits)
-            Object.entries(figBetsByMarket).forEach(([figName, fBets]) => {
-                const digits = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
-                const calcBets = [];
-                fBets.forEach(b => {
-                    const st = getEffectiveStake(b);
-                    if (st <= 0) return;
-                    try {
-                        let side = (b.type || 'back').toUpperCase();
-                        if (isAdminPerspective) side = (side === 'BACK' ? 'LAY' : 'BACK');
-                        const digitMatch = String(b.runner).match(/\d+/);
-                        const sel = digitMatch ? digitMatch[0] : '0';
-                        calcBets.push(oddsBet({
-                            side: side === 'LAY' ? SIDE.LAY : SIDE.BACK,
-                            selection: sel,
-                            stake: st,
-                            odds: Number(b.odds) || 8.85
-                        }));
-                    } catch (e) { }
-                });
-                if (calcBets.length > 0) {
-                    const book = oddsBook(calcBets, digits);
-                    digits.forEach(d => {
-                        expMap[`${figName} - Digit ${d}`] = book.pl[d] || 0;
-                        expMap[`${figName}_${d}`] = book.pl[d] || 0;
-                        expMap[`digit_${d}`] = book.pl[d] || 0;
-                    });
-                    if (book.exposure > 0) marketExposures.push(book.exposure);
-                }
-            });
-
-            // 6. Even / Odd Markets
-            Object.entries(eoBetsByMarket).forEach(([eoName, eBets]) => {
-                const outcomes = ['EVEN', 'ODD'];
-                const calcBets = [];
-                eBets.forEach(b => {
-                    const st = getEffectiveStake(b);
-                    if (st <= 0) return;
-                    try {
-                        let side = (b.type || 'back').toUpperCase();
-                        if (isAdminPerspective) side = (side === 'BACK' ? 'LAY' : 'BACK');
-                        const isEven = String(b.runner).toUpperCase().includes('EVEN');
-                        calcBets.push(oddsBet({
-                            side: side === 'LAY' ? SIDE.LAY : SIDE.BACK,
-                            selection: isEven ? 'EVEN' : 'ODD',
-                            stake: st,
-                            odds: Number(b.odds) || 1.98
-                        }));
-                    } catch (e) { }
-                });
-                if (calcBets.length > 0) {
-                    const book = oddsBook(calcBets, outcomes);
-                    expMap[`${eoName}_even`] = book.pl['EVEN'] || 0;
-                    expMap[`${eoName}_odd`] = book.pl['ODD'] || 0;
-                    expMap[`${eoName}_yes`] = book.pl['ODD'] || 0;
-                    expMap[`${eoName}_no`] = book.pl['EVEN'] || 0;
-                    expMap[eoName] = book.pl['ODD'] || book.pl['EVEN'] || 0;
-                    if (book.exposure > 0) marketExposures.push(book.exposure);
-                }
-            });
-
-            // 7. Fancy / Session Markets (Dual Yes / No display)
-            Object.entries(fancyBetsByMarket).forEach(([fName, fBets]) => {
-                let netYes = 0;
-                let netNo = 0;
-                fBets.forEach(b => {
-                    const st = getEffectiveStake(b);
-                    if (st <= 0) return;
-                    try {
-                        let side = b.type === 'lay' ? FANCY.NO : FANCY.YES;
-                        if (isAdminPerspective) side = (side === FANCY.YES ? FANCY.NO : FANCY.YES);
-                        const line = Number.isInteger(Number(b.line)) ? parseInt(b.line) : 50;
-                        const rate = Math.round(Number(b.odds) * 100) > 100 ? Math.round(Number(b.odds) * 100) : 100;
-                        const fBet = fancyBet({
-                            side,
-                            line,
-                            rate: Math.min(rate, 200),
-                            stake: st
-                        });
-                        netYes += fancyBetPL(fBet, line);
-                        netNo += fancyBetPL(fBet, line - 1);
-                    } catch (e) { }
-                });
-                expMap[`${fName}_yes`] = netYes;
-                expMap[`${fName}_no`] = netNo;
-                expMap[fName] = netYes;
-                const mExp = Math.max(0, -Math.min(netYes, netNo));
-                if (mExp > 0) marketExposures.push(mExp);
-            });
-
-            const worstTotal = marketExposures.reduce((a, b) => a + b, 0);
-            return { expMap, marketExposures, totalExposure: worstTotal };
-        }
+        let userByMarket = {};
+        let adminByMarket = {};
 
         // --- USER EXPOSURE CALCULATION (Feature 1) ---
         if (myBets.length > 0) {
-            const userCalc = calculateBookForBets(myBets, false);
+            const userCalc = calculateMatchExposureBooks({
+                betList: myBets,
+                teamA,
+                teamB,
+                isTestMatch,
+                isAdminPerspective: false,
+            });
             Object.assign(userExposure, userCalc.expMap);
+            userByMarket = userCalc.byMarket;
         }
 
-        // --- ADMIN / BOOKMAKER EXPOSURE CALCULATION (Descendant Bets & Hierarchy Net Share) ---
-        if (bets.length > 0) {
-            const adminCalc = calculateBookForBets(bets, true);
+        // --- ADMIN / HIERARCHY EXPOSURE CALCULATION (Only for master/admin viewers) ---
+        if (isAdmin && bets.length > 0) {
+            const adminCalc = calculateMatchExposureBooks({
+                betList: bets,
+                teamA,
+                teamB,
+                isTestMatch,
+                isAdminPerspective: true,
+                viewerUser,
+                userMap,
+                getViewerNetShareFn: getViewerNetShare,
+            });
             Object.assign(adminExposure, adminCalc.expMap);
+            adminByMarket = adminCalc.byMarket;
         }
 
-        const primaryExposure = isAdmin ? adminExposure : (myBets.length > 0 ? userExposure : adminExposure);
+        const primaryExposure = isAdmin ? adminExposure : userExposure;
+        const primaryByMarket = isAdmin ? adminByMarket : userByMarket;
 
         res.json({
             matchId,
@@ -1030,7 +812,9 @@ router.get('/:id/bets', async (req, res) => {
             totalOpen: openBets.length,
             exposure: primaryExposure,
             userExposure,
-            adminExposure
+            adminExposure: isAdmin ? adminExposure : {},
+            tossExposure: primaryByMarket?.toss || {},
+            exposureByMarket: primaryByMarket,
         });
     } catch (error) {
         console.error("Error in /api/matches/:id/bets:", error);

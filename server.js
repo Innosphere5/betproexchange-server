@@ -468,8 +468,9 @@ function getValidMarketOddsList(matchInDb, runner, betType, marketType) {
 
   const teamAName = String(matchInDb.teamA || '').trim();
   const teamBName = String(matchInDb.teamB || '').trim();
-  const isTeamA = matchesTeamName(normRunner, teamAName);
-  const isTeamB = matchesTeamName(normRunner, teamBName);
+  const isTossRunnerName = normRunner.includes('to win the toss');
+  const isTeamA = !isTossRunnerName && matchesTeamName(normRunner, teamAName);
+  const isTeamB = !isTossRunnerName && matchesTeamName(normRunner, teamBName);
   const isDraw = normRunner === 'the draw' || normRunner === 'draw' || normRunner === 'x';
 
   // 2. Bookmaker Market
@@ -668,8 +669,12 @@ app.get('/api/matches/:matchId/suspension-stream', (req, res) => {
 app.post('/api/user/bet', auth, async (req, res) => {
   try {
     const { matchId, runner, stake, odds, isLive, type, marketType, orderMode, isOpenBetOrder } = req.body;
+    const resolvedMarketType = String(marketType || 'match_odds').trim().toLowerCase() || 'match_odds';
     if (!matchId) return res.status(400).json({ error: 'Missing matchId' });
     if (!stake || isNaN(stake) || stake <= 0) return res.status(400).json({ error: 'Invalid stake' });
+    if ((resolvedMarketType === 'match_odds' || resolvedMarketType === 'bookmaker') && String(runner || '').toLowerCase().includes('to win the toss')) {
+      return res.status(400).json({ error: 'Invalid toss runner for this market' });
+    }
 
     // Section 0 Gate: Paper mode by default; real money needs REAL_MONEY_ENABLED=true + LEGAL_SIGNOFF_REF
     const isPaperMode = process.env.PAPER_MODE !== 'false';
@@ -679,7 +684,7 @@ app.post('/api/user/bet', auth, async (req, res) => {
     }
 
     const numOdds = parseFloat(odds);
-    const isLineMarket = marketType === 'betfair_fancy';
+    const isLineMarket = resolvedMarketType === 'betfair_fancy';
     if (isNaN(numOdds) || (isLineMarket ? numOdds <= 0 : numOdds <= 1)) {
       return res.status(400).json({ error: 'Bet not placed to this market' });
     }
@@ -693,7 +698,7 @@ app.post('/api/user/bet', auth, async (req, res) => {
     if (activeMatchDoc.status === 'completed' || activeMatchDoc.status === 'cancelled') {
       return res.status(400).json({ error: 'This match has already concluded' });
     }
-    if (marketType === 'bookmaker' && activeMatchDoc.bookmakerMarketStatus === 'CLOSED') {
+    if (resolvedMarketType === 'bookmaker' && activeMatchDoc.bookmakerMarketStatus === 'CLOSED') {
       return res.status(400).json({ error: 'Bookmaker market is closed for this match' });
     }
     if (activeMatchDoc.marketStatus === 'CLOSED') {
@@ -701,12 +706,12 @@ app.post('/api/user/bet', auth, async (req, res) => {
     }
 
     // Enforce suspension check
-    if (isMarketSuspended(activeMatchDoc, runner, marketType)) {
+    if (isMarketSuspended(activeMatchDoc, runner, resolvedMarketType)) {
       return res.status(400).json({ error: 'Market is currently suspended' });
     }
 
     // Enforce toss market validation: strictly closed for live or completed matches
-    if (marketType === 'toss') {
+    if (resolvedMarketType === 'toss') {
       const isStartedOrLive = activeMatchDoc.status === 'live' || activeMatchDoc.status === 'completed' || activeMatchDoc.status === 'resulted' || (activeMatchDoc.startTime && new Date() >= new Date(activeMatchDoc.startTime));
       if (isStartedOrLive || activeMatchDoc.tossMarketStatus === 'CLOSED' || activeMatchDoc.tossWinner) {
         return res.status(400).json({ error: 'Toss betting is closed for this match (toss already completed)' });
@@ -718,7 +723,7 @@ app.post('/api/user/bet', auth, async (req, res) => {
     if (acceptanceDelayMs > 0) {
       await new Promise(resolve => setTimeout(resolve, acceptanceDelayMs));
       const freshMatch = await Match.findOne({ matchId: { $in: [matchId, altMatchId] } });
-      if (!freshMatch || freshMatch.status === 'completed' || freshMatch.status === 'cancelled' || isMarketSuspended(freshMatch, runner, marketType)) {
+      if (!freshMatch || freshMatch.status === 'completed' || freshMatch.status === 'cancelled' || isMarketSuspended(freshMatch, runner, resolvedMarketType)) {
         return res.status(400).json({ error: 'Market was suspended during acceptance delay' });
       }
       activeMatchDoc = freshMatch;
@@ -728,10 +733,10 @@ app.post('/api/user/bet', auth, async (req, res) => {
     const { calculatePlacementDelta, evaluateOddsExecution } = require('./services/exposureEngine');
     const betType = (type || 'back').toLowerCase();
     const resolvedOrderMode = String(orderMode || (isOpenBetOrder ? 'OPEN' : 'MARKET')).toUpperCase() === 'OPEN' ? 'OPEN' : 'MARKET';
-    const validOdds = getValidMarketOddsList(activeMatchDoc, runner, betType, marketType);
+    const validOdds = getValidMarketOddsList(activeMatchDoc, runner, betType, resolvedMarketType);
     const execDecision = evaluateOddsExecution({
       betType,
-      marketType: marketType || 'match_odds',
+      marketType: resolvedMarketType,
       requestedOdds: numOdds,
       validOdds,
       orderMode: resolvedOrderMode,
@@ -764,8 +769,8 @@ app.post('/api/user/bet', auth, async (req, res) => {
       : (betType === 'back' ? Math.round(stake * (finalOdds - 1)) : Math.round(stake));
 
     // Resolve accurate category based on marketType and match sportKey
-    let betCategory = marketType || 'cricket';
-    if (!marketType || marketType === 'match_odds') {
+    let betCategory = resolvedMarketType || 'cricket';
+    if (!resolvedMarketType || resolvedMarketType === 'match_odds') {
       const sport = (activeMatchDoc.sportKey || '').toLowerCase();
       if (sport.includes('soccer') || sport.includes('football')) betCategory = 'soccer';
       else if (sport.includes('tennis')) betCategory = 'tennis';
@@ -791,7 +796,7 @@ app.post('/api/user/bet', auth, async (req, res) => {
       stake: Math.round(Number(stake)),
       odds: finalOdds,
       type: betType,
-      marketType: marketType || 'match_odds',
+      marketType: resolvedMarketType,
     };
     const exposureResult = calculatePlacementDelta({
       existingBets: existingActiveBets,
@@ -822,7 +827,7 @@ app.post('/api/user/bet', auth, async (req, res) => {
       effectiveOdds: initialStatus === 'MATCHED' ? finalOdds : null,
       isLive: Boolean(isLive),
       type: betType,
-      marketType: marketType || 'match_odds',
+      marketType: resolvedMarketType,
       status: initialStatus,
       lockedAmount: exposureResult.walletDelta,
       exposureGroup: exposureResult.exposureGroup,
