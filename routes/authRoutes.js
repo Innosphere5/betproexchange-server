@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const auth = require('../middleware/auth');
 const { getEffectiveWalletBalance, isSuperAdminRole } = require('../utils/superAdminWallet');
+const userCreationPipeline = require('../services/userCreationPipeline');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'a7df1cecb1c78b4b7bab8261102f22ab98715c8877cccacc392786588d189e15';
 
@@ -48,9 +49,12 @@ router.post('/login', async (req, res) => {
       return res.status(400).json({ error: 'Username and password are required' });
     }
 
-    // Case-insensitive lookup with regex-escaping for SuperAdmin accounts like MD97FS, MD202FS, Adnan
+    // Case-insensitive lookup with regex-escaping + cache-first fallback for newly queued accounts
     const safeUsername = String(username).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const user = await User.findOne({ username: { $regex: new RegExp(`^${safeUsername}$`, 'i') } });
+    let user = await User.findOne({ username: { $regex: new RegExp(`^${safeUsername}$`, 'i') } });
+    if (!user) {
+      user = await userCreationPipeline.getCachedUser(username);
+    }
     if (!user) return res.status(400).json({ error: 'Invalid credentials' });
 
     if (user.status === 'inactive') {
@@ -73,7 +77,14 @@ router.post('/login', async (req, res) => {
 // Get Current User
 router.get('/me', auth, async (req, res) => {
   try {
-    const user = await User.findOne({ username: req.user.userId }).select('-password');
+    let user = await User.findOne({ username: req.user.userId }).select('-password');
+    if (!user) {
+      const cached = await userCreationPipeline.getCachedUser(req.user.userId);
+      if (cached) {
+        const { password: _pw, ...safeCached } = cached;
+        user = safeCached;
+      }
+    }
     if (user && isSuperAdminRole(user)) {
       const obj = user.toObject ? user.toObject() : { ...user };
       obj.walletBalance = getEffectiveWalletBalance(user);

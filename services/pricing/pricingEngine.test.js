@@ -66,13 +66,13 @@ test('computeMatchOdds computes calibrated odds for live match', () => {
     assert.equal(f.layVol, '100');
   }
 
-  // Check Figure market
+  // Check Figure market (universal rate 8.85, always OPEN)
   assert.ok(res.figureMarkets.length > 0);
   const fig = res.figureMarkets[0];
   assert.equal(fig.status, 'OPEN');
   assert.equal(fig.digits.length, 10);
   for (const d of fig.digits) {
-    assert.ok(d.odds >= 1.01 && d.odds <= 20, `Digit ${d.digit} odds ${d.odds} must be between 1.01 and 20`);
+    assert.equal(d.odds, 8.85, `Digit ${d.digit} odds must be universal 8.85`);
     assert.equal(d.status, 'OPEN');
   }
 
@@ -111,8 +111,10 @@ test('computeMatchOdds marks markets SUSPENDED when match is not live', () => {
   const openEO = res.evenOddMarkets.filter(eo => eo.status === 'OPEN');
   assert.equal(openEO.length, 0);
 
-  const openFig = res.figureMarkets.filter(fig => fig.status === 'OPEN');
-  assert.equal(openFig.length, 0);
+  // Figure market remains universally OPEN at 8.85 even pre-match
+  assert.ok(res.figureMarkets.length > 0);
+  assert.equal(res.figureMarkets[0].status, 'OPEN');
+  assert.ok(res.figureMarkets[0].digits.every(d => d.odds === 8.85 && d.status === 'OPEN'));
 });
 
 test('computeMatchOdds determinism: same input gives exact same lines', () => {

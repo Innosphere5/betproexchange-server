@@ -842,10 +842,13 @@ class OddsApiLiveService {
     }
 
     // Accumulate/merge incoming quotes into persistent event quotes cache
+    // Avoid preserving zombie pre-match/early prices when a full REST snapshot marks markets inactive or omitted
     if (!this.eventQuotes.has(eventId)) {
       this.eventQuotes.set(eventId, {});
     }
     const storedBookies = this.eventQuotes.get(eventId);
+    const isFullSnapshot = !eventObj.bookie && Object.keys(bookiesMap).length > 0 &&
+      Object.values(bookiesMap).every(v => v && typeof v === 'object' && Object.keys(v).length >= 2);
 
     for (const [key, val] of Object.entries(bookiesMap)) {
       if (val && typeof val === "object") {
@@ -853,12 +856,17 @@ class OddsApiLiveService {
           // Flat REST style: key is OddsId, val is outcome quote object
           const bk = val.bookmaker;
           if (!storedBookies[bk]) storedBookies[bk] = {};
-          storedBookies[bk][key] = { ...(storedBookies[bk][key] || {}), ...val };
+          storedBookies[bk][key] = { ...val };
         } else {
-          // Nested WS style: key is bookmaker, val is outcome map
-          if (!storedBookies[key]) storedBookies[key] = {};
+          // Nested WS / bookmaker style: key is bookmaker, val is outcome map
+          if (!storedBookies[key] || isFullSnapshot) {
+            storedBookies[key] = {};
+          }
           for (const [qKey, qVal] of Object.entries(val)) {
-            storedBookies[key][qKey] = { ...(storedBookies[key][qKey] || {}), ...qVal };
+            if (!qVal || typeof qVal !== 'object') continue;
+            storedBookies[key][qKey] = qVal.active === false
+              ? { ...(storedBookies[key][qKey] || {}), ...qVal, active: false }
+              : { ...(storedBookies[key][qKey] || {}), ...qVal };
           }
         }
       }
@@ -949,9 +957,14 @@ class OddsApiLiveService {
           }
         }
       } else {
-        const quoteList = Object.values(outcomes).filter(
-          (q) => q && q.active !== false && q.price > 0,
-        );
+        const quoteList = Object.values(outcomes).filter((q) => {
+          if (!q || q.active === false) return false;
+          if (Number(q.price) > 0) return true;
+          if (isExchange && (q.meta?.availableToBack?.length > 0 || q.meta?.availableToLay?.length > 0)) {
+            return true;
+          }
+          return false;
+        });
 
         // Group by marketId to find h2h / match odds market (2 or 3 outcomes)
         const byMarket = {};
@@ -964,7 +977,32 @@ class OddsApiLiveService {
         // Select accurate Match Odds market:
         // - Non-Test (T10/T20/ODI): market 271 (Winner incl. super over) takes Priority 1 over low-liquidity 273 (1X2)
         // - Test: market 273 (1X2 with Draw outcome 274) takes Priority 1
-        const winnerMarket = selectAccurateMatchOddsMarket(byMarket, isTestMatchEarly);
+        let winnerMarket = selectAccurateMatchOddsMarket(byMarket, isTestMatchEarly);
+
+        // One-sided Exchange Tail Reconstruction:
+        // When an exchange runner drops to 1.01-1.08 on Betfair Exchange, the underdog often loses active quotes (>100-1000).
+        // Do NOT drop betfair-ex in favor of capped sportsbook (Pinnacle 6..9); reconstruct the complementary 100-1000 leg cleanly.
+        if (!winnerMarket && isExchange) {
+          const allRaw271 = Object.values(outcomes).filter(
+            (q) => q && (String(q.marketId) === '271' || (!isTestMatchEarly && !q.marketId))
+          );
+          if (allRaw271.length >= 2) {
+            allRaw271.sort((a, b) => (Number(a.outcomeId) || 0) - (Number(b.outcomeId) || 0));
+            const q0 = allRaw271[0];
+            const q1 = allRaw271[1];
+            const d0 = extractRunnerDepthFromQuote(q0, true, "100");
+            const d1 = extractRunnerDepthFromQuote(q1, true, "100");
+            if (d0.back > 1 && d0.back <= 1.15 && (!d1.back || d1.back <= 1)) {
+              const compPx = snapToBetfairTick(1 / Math.max(0.001, 1.015 - 1 / d0.back));
+              homeOutcome = q0;
+              awayOutcome = { ...q1, price: compPx, meta: { availableToBack: [{ price: compPx, size: 100 }], availableToLay: [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }] } };
+            } else if (d1.back > 1 && d1.back <= 1.15 && (!d0.back || d0.back <= 1)) {
+              const compPx = snapToBetfairTick(1 / Math.max(0.001, 1.015 - 1 / d1.back));
+              homeOutcome = { ...q0, price: compPx, meta: { availableToBack: [{ price: compPx, size: 100 }], availableToLay: [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }] } };
+              awayOutcome = q1;
+            }
+          }
+        }
 
         if (winnerMarket) {
           if (winnerMarket.length === 3 || winnerMarket.some(q => q.outcomeId === 274 || String(q.name || q.outcomeName || '').trim().toLowerCase() === 'the draw' || String(q.name || q.outcomeName || '').trim().toLowerCase() === 'draw')) {
@@ -987,8 +1025,8 @@ class OddsApiLiveService {
       if (
         homeOutcome &&
         awayOutcome &&
-        (homeOutcome.price || homeOutcome.meta?.availableToBack?.[0]?.price) &&
-        (awayOutcome.price || awayOutcome.meta?.availableToBack?.[0]?.price)
+        (homeOutcome.price || homeOutcome.meta?.availableToBack?.[0]?.price || (isExchange && homeOutcome.meta?.availableToLay?.[0]?.price >= 100)) &&
+        (awayOutcome.price || awayOutcome.meta?.availableToBack?.[0]?.price || (isExchange && awayOutcome.meta?.availableToLay?.[0]?.price >= 100))
       ) {
         usedBookie = bookieKey;
 
@@ -1087,8 +1125,50 @@ class OddsApiLiveService {
     } = snapshot;
 
     let dbMatch = dbMatchHint || null;
+    let reconciledFromLiveScore = false;
 
-    if (bestHomePrice > 0 && bestAwayPrice > 0 && usedBookie && usedBookie !== 'synthetic-implied') {
+    const isExchangeFeed = Boolean(usedBookie && (usedBookie.toLowerCase().includes('ex') || usedBookie.toLowerCase().includes('betfair')));
+    const isLiveNow = Boolean(
+      metadata.isLive ||
+      dbMatch?.status === 'live' ||
+      dbMatch?.inplay === true ||
+      Boolean(dbMatch?.score?.overs && dbMatch.score.overs !== '0' && dbMatch.score.overs !== '0.0')
+    );
+
+    // Sportsbook Reconciler Guard:
+    // Non-exchange sportsbooks (e.g. Pinnacle) cap longshot live cricket odds around 6..9 when a team is overwhelmingly ahead.
+    // Check live score win probability: if true exchange probability indicates an extreme favourite (underdog >= 25 / 100+),
+    // clear soft-bookie capped quotes so the exchange-calibrated probability engine computes 100..1000 cleanly.
+    if (isLiveNow && bestHomePrice > 0 && bestAwayPrice > 0 && !isExchangeFeed && usedBookie !== 'synthetic-implied') {
+      try {
+        if (!dbMatch && Match.db?.readyState === 1) {
+          dbMatch = await Match.findOne({ matchId });
+        }
+        if (dbMatch && !dbMatch.isTestMatch) {
+          const scoreProviderManager = require('./scoreProviderManager');
+          const hotScore = await scoreProviderManager.getLiveScoreForMatch(dbMatch) ||
+            await scoreProviderManager.getLiveScore(matchId);
+          const mergedScore = hotScore ? { ...(dbMatch.score || {}), ...hotScore } : dbMatch.score;
+          if (mergedScore && (mergedScore.teamA_runs || mergedScore.teamB_runs)) {
+            const probRes = computeLimitedOversWinProb(mergedScore, dbMatch, metadata);
+            const minProb = Math.min(probRes.probA, probRes.probB);
+            const maxQuotePx = Math.max(bestHomePrice, bestAwayPrice);
+            if (minProb <= 0.03 && maxQuotePx < 20) {
+              console.log(
+                `[OddsApiLive] ⚡ Soft bookie (${usedBookie}) capped longshot at ${maxQuotePx} while live score prob=${(minProb * 100).toFixed(2)}% — unlocking full exchange odds (100+ capable)`
+              );
+              bestHomePrice = 0;
+              bestAwayPrice = 0;
+              usedBookie = "";
+              reconciledFromLiveScore = true;
+              dbMatch = { ...dbMatch, score: mergedScore };
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (bestHomePrice > 0 && bestAwayPrice > 0 && usedBookie && usedBookie !== 'synthetic-implied' && isExchangeFeed) {
       this.lastExchangeQuoteAt.set(String(matchId), Date.now());
     }
 
@@ -1114,7 +1194,7 @@ class OddsApiLiveService {
       // Preserve existing DB exchange odds ONLY during natural breaks (Stumps/Innings Break)
       // or when real external exchange quotes were received recently (<45s).
       const isLegacySyntheticBug = dbMatch && dbMatch.backOddsA === 1.6 && dbMatch.backOddsB === 2.4;
-      const hasRealExchangeDbOdds = dbMatch &&
+      const hasRealExchangeDbOdds = !reconciledFromLiveScore && dbMatch &&
         dbMatch.backOddsA > 1 &&
         dbMatch.backOddsB > 1 &&
         dbMatch.bookmaker &&
@@ -1203,13 +1283,20 @@ class OddsApiLiveService {
             let probDraw = 0.30;
 
             if (target > 0) {
-              // 4th innings Test chase
+              // 4th innings Test chase — allow probabilities down to 0.001 (up to 1000 odds on lopsided chases)
               const chasingTotal = battingTeam === 'teamB' ? parsedB.inn2 : parsedA.inn2;
               const chasingWkts = battingTeam === 'teamB' ? (dbMatch.score?.teamB_wickets ?? parsedB.wkts2) : (dbMatch.score?.teamA_wickets ?? parsedA.wkts2);
               const remRuns = Math.max(0, target - chasingTotal);
-              const chaseProb = remRuns <= 0 ? 0.96 : Math.max(0.06, Math.min(0.82, 0.72 - (remRuns / 360) - (chasingWkts * 0.055)));
-              const bowlProb = Math.max(0.08, (1 - chaseProb) * 0.65);
-              probDraw = Math.max(0.10, 1 - chaseProb - bowlProb);
+              const wktsLeft = Math.max(0, 10 - chasingWkts);
+              const chaseProb = remRuns <= 0
+                ? 0.999
+                : (wktsLeft === 0
+                    ? 0.001
+                    : Math.max(0.001, Math.min(0.999, 1 / (1 + Math.exp((remRuns - wktsLeft * 28) / 42)))));
+              const bowlShare = Math.min(0.92, Math.max(0.45, 0.55 + (chasingWkts * 0.04)));
+              const remShare = Math.max(0, 1 - chaseProb);
+              const bowlProb = Math.max(0.001, remShare * bowlShare);
+              probDraw = Math.max(0.001, remShare * (1 - bowlShare));
               if (battingTeam === 'teamB') {
                 probAway = chaseProb;
                 probHome = bowlProb;
@@ -1218,64 +1305,44 @@ class OddsApiLiveService {
                 probAway = bowlProb;
               }
             } else if (parsedA.hasSecond || parsedB.hasSecond) {
-              // 3rd innings (2nd innings of the Test for batting side) — model net lead, wickets in hand & remaining Test time
+              // 3rd innings (2nd innings of the Test for batting side) — smooth logistic lead model up to 1000 odds
               const leadA = p1Runs - p2Runs;
               const activeWkts = battingTeam === 'teamA' ? parsedA.wkts2 : parsedB.wkts2;
-              const effLeadForA = leadA + (battingTeam === 'teamA' ? (10 - activeWkts) * 14 : -(10 - activeWkts) * 14);
+              const effLeadForA = leadA + (battingTeam === 'teamA' ? (10 - activeWkts) * 16 : -(10 - activeWkts) * 16);
               const startMs = dbMatch?.startTime ? new Date(dbMatch.startTime).getTime() : 0;
               const hoursElapsed = startMs > 0 ? Math.max(0, (Date.now() - startMs) / 3600000) : 55;
               const activeOvers = parseFloat(String(dbMatch.score?.overs || '20').replace(/[^0-9.]/g, '')) || 20;
               const activeRuns = battingTeam === 'teamA' ? parsedA.inn2 : parsedB.inn2;
               const activeRpo = activeOvers > 0 ? (activeRuns / activeOvers) : 3.2;
-              // Slow scoring on Day 3+ increases Draw likelihood (~0.58-0.64 -> Draw ~1.56-1.72)
-              const baseDraw = hoursElapsed >= 72 ? 0.45 : (hoursElapsed >= 48 ? 0.625 : 0.48);
-              const rpoAdj = Math.max(-0.08, Math.min(0.08, (3.4 - activeRpo) * 0.04));
-              probDraw = Math.max(0.28, Math.min(0.72, baseDraw + rpoAdj));
+              const baseDraw = hoursElapsed >= 80 ? 0.25 : (hoursElapsed >= 65 ? 0.38 : 0.45);
+              const rpoAdj = Math.max(-0.10, Math.min(0.08, (3.4 - activeRpo) * 0.04));
+              probDraw = Math.max(0.02, Math.min(0.70, baseDraw + rpoAdj));
               const decisiveShare = 1 - probDraw;
-              const homeShare = Math.max(0.18, Math.min(0.79, 0.50 + effLeadForA / 950));
-              probHome = decisiveShare * homeShare;
-              probAway = decisiveShare * (1 - homeShare);
+              const homeShare = 1 / (1 + Math.exp(-effLeadForA / 95));
+              probHome = Math.max(0.001, decisiveShare * homeShare);
+              probAway = Math.max(0.001, decisiveShare * (1 - homeShare));
             } else if (parsedA.inn1 >= 250 && parsedB.inn1 > 0 && battingTeam === 'teamB') {
               const wktsB = dbMatch.score?.teamB_wickets ?? (dbMatch.score?.wickets ?? 1);
-              if (wktsB <= 3 && parsedB.inn1 >= 100) {
-                probHome = 0.16;
-                probAway = 0.40;
-                probDraw = 0.44;
-              } else if (wktsB >= 6) {
-                probHome = 0.55;
-                probAway = 0.20;
-                probDraw = 0.25;
-              } else {
-                probHome = 0.32;
-                probAway = 0.33;
-                probDraw = 0.35;
-              }
+              const deficit = parsedA.inn1 - parsedB.inn1 - (10 - wktsB) * 18;
+              probHome = Math.max(0.001, Math.min(0.995, 1 / (1 + Math.exp(-deficit / 75)) * 0.85));
+              probDraw = Math.max(0.01, Math.min(0.45, (1 - probHome) * 0.55));
+              probAway = Math.max(0.001, 1 - probHome - probDraw);
             } else if (p1Runs > 0 && p2Runs === 0) {
               const wkts = dbMatch.score?.wickets ?? 5;
-              if (wkts >= 8 && p1Runs < 200) {
-                probHome = 0.28;
-                probAway = 0.48;
-                probDraw = 0.24;
-              } else if (p1Runs >= 350 && wkts <= 4) {
-                probHome = 0.58;
-                probAway = 0.18;
-                probDraw = 0.24;
-              } else {
-                probHome = 0.42;
-                probAway = 0.32;
-                probDraw = 0.26;
-              }
+              const strength = p1Runs - (wkts * 22) - 180;
+              probHome = Math.max(0.001, Math.min(0.92, (1 / (1 + Math.exp(-strength / 85))) * 0.78));
+              probDraw = 0.22;
+              probAway = Math.max(0.001, 1 - probHome - probDraw);
             } else {
               probHome = 0.38;
               probAway = 0.37;
               probDraw = 0.25;
             }
 
-            const snapOdd = (p) => Number(Math.max(1.02, Math.min(100, 1 / Math.max(0.01, p))).toFixed(2));
-            homeImpliedOdds = snapOdd(probHome);
-            awayImpliedOdds = snapOdd(probAway);
-            drawBack = snapOdd(probDraw);
-            drawLay = Number((drawBack >= 4 ? drawBack + 0.15 : drawBack + 0.02).toFixed(2));
+            homeImpliedOdds = snapToBetfairTick(1 / Math.max(0.001, probHome));
+            awayImpliedOdds = snapToBetfairTick(1 / Math.max(0.001, probAway));
+            drawBack = snapToBetfairTick(1 / Math.max(0.001, probDraw));
+            drawLay = drawBack >= 1000 ? 1000 : snapToBetfairTick(Math.min(1000, drawBack + tickForPrice(drawBack)));
             drawBackVol = "600K";
             drawLayVol = "250K";
           } else {
@@ -1442,19 +1509,20 @@ class OddsApiLiveService {
       drawLay: isTestMatch ? (drawLadderLay.length > 0 ? drawLadderLay : (drawLay ? [{ price: drawLay, volume: drawLayVol || "100" }] : [])) : [],
     };
 
-    // ─── Calculate Bookmaker Odds (BPExch-compatible tighter spread & fixed depth) ──
-    const toBmBack = (px) => (!px ? null : (px >= 100 ? 101 : Number(px.toFixed(2))));
+    // ─── Calculate Bookmaker Odds (BPExch-compatible tighter spread & full 1.01-1000 range) ──
+    const toBmBack = (px) => (!px ? null : (px >= 100 ? snapToBetfairTick(px) : Number(px.toFixed(2))));
     const toBmLay = (backPx, layPx) => {
       if (!backPx) return null;
-      if (backPx >= 100) return 105;
+      if (backPx >= 1000) return 1000;
+      if (backPx >= 100) return snapToBetfairTick(Math.min(1000, backPx + tickForPrice(backPx)));
       if (backPx <= 1.02) return 1.02;
       const base = layPx ? Math.max(layPx, backPx + 0.01) : (backPx + 0.02);
-      return Number(Math.min(105, base).toFixed(2));
+      return Number(Math.min(1000, base).toFixed(2));
     };
     const bmBackA = toBmBack(teamABack);
     const bmLayA = toBmLay(bmBackA, teamALay);
-    const bmBackB = teamBBack ? (teamBBack >= 100 ? 101 : Number((teamBBack >= 2 ? teamBBack - 0.02 : teamBBack).toFixed(2))) : null;
-    const bmLayB = toBmLay(bmBackB, teamBLay ? (teamBLay >= 2 ? teamBLay + 0.02 : teamBLay + 0.01) : null);
+    const bmBackB = teamBBack ? (teamBBack >= 100 ? snapToBetfairTick(teamBBack) : Number((teamBBack >= 2 ? teamBBack - 0.02 : teamBBack).toFixed(2))) : null;
+    const bmLayB = toBmLay(bmBackB, teamBLay ? (teamBLay >= 100 ? teamBLay : (teamBLay >= 2 ? teamBLay + 0.02 : teamBLay + 0.01)) : null);
     const bmBackDraw = isTestMatch && drawBack ? toBmBack(drawBack) : null;
     const bmLayDraw = isTestMatch && drawBack ? toBmLay(bmBackDraw, drawLay) : null;
 

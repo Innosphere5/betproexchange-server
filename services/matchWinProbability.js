@@ -285,8 +285,9 @@ function computeLimitedOversWinProb(score = {}, match = {}, metadata = {}, nSims
   // 1st Innings: Simulate projected final total & compare against format par score
   const obsRpo = legalBalls > 0 ? (runs * 6) / legalBalls : avgPriorRpo(fmt, 1);
   const prior = avgPriorRpo(fmt, Math.max(1, legalBalls));
+  const collapseAdj = wickets >= 8 && obsRpo < prior * 0.75 ? 0.45 : (wickets >= 7 ? 0.55 : 0.65);
   const lambda = legalBalls > 0
-    ? clamp(((fmt.pseudoBalls * prior + legalBalls * obsRpo) / (fmt.pseudoBalls + legalBalls)) / prior, 0.65, 1.55)
+    ? clamp(((fmt.pseudoBalls * prior + legalBalls * obsRpo) / (fmt.pseudoBalls + legalBalls)) / prior, collapseAdj, 1.70)
     : 1.0;
 
   const cache = [];
@@ -328,12 +329,12 @@ function computeLimitedOversWinProb(score = {}, match = {}, metadata = {}, nSims
   }
 
   const meanFinal = sumFinal / inn1Sims;
-  const variance = Math.max(100, sumSq / inn1Sims - meanFinal * meanFinal);
+  const variance = Math.max(64, sumSq / inn1Sims - meanFinal * meanFinal);
   // Total chase uncertainty combines remaining 1st-innings variance + 2nd-innings chase uncertainty
-  const combinedStd = Math.sqrt(variance + fmt.stdDevFinal * fmt.stdDevFinal);
+  const combinedStd = Math.sqrt(variance + fmt.stdDevFinal * fmt.stdDevFinal * 0.78);
   const z = (meanFinal - fmt.parTotal) / combinedStd;
-  const battingProb = clamp(normalCdf(z), 0.02, 0.98);
-  const bowlingProb = clamp(1 - battingProb, 0.02, 0.98);
+  const battingProb = clamp(normalCdf(z), 0.001, 0.999);
+  const bowlingProb = clamp(1 - battingProb, 0.001, 0.999);
 
   return battingTeam === 'teamB'
     ? { probA: bowlingProb, probB: battingProb, format: fmtKey, projectedTotal: Math.round(meanFinal) }

@@ -155,7 +155,7 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options =
   for (const bet of openBets) {
     const currentMarketOdds = getActiveMarketOdds(match, bet.runner, bet.type, bet.marketType);
     const isLineMarket = String(bet.marketType || '').toLowerCase() === 'betfair_fancy';
-    if (!currentMarketOdds || isNaN(currentMarketOdds) || (isLineMarket ? currentMarketOdds <= 0 : currentMarketOdds <= 1)) {
+    if (!currentMarketOdds || isNaN(currentMarketOdds) || (isLineMarket ? currentMarketOdds <= 0 : (currentMarketOdds <= 1 || currentMarketOdds >= 100 || Number(bet.odds) >= 100))) {
       continue;
     }
 

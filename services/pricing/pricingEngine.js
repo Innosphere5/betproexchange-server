@@ -326,32 +326,19 @@ export function computeMatchOdds(match, options = {}) {
 
   const figMarketName = `${battingTeamName.toUpperCase()} ${figureTargetOver} OVER TOTAL LAST FIGURE`;
   const figOverRes = getOverStats(figureTargetOver);
-  const figBallsLeft = figureTargetOver * 6 - st.legalBalls;
 
-  let figureMarkets = [];
-  if (!figOverRes || !figOverRes.stats || figBallsLeft <= 3) {
-    figureMarkets = [{
-      name: figMarketName,
-      maxBet: 100000,
-      status: 'SUSPENDED',
-      digits: Array.from({ length: 10 }, (_, i) => ({
-        digit: i,
-        odds: 8.85,
-        status: 'SUSPENDED'
-      }))
-    }];
-  } else {
-    const lf = O.lastFigure(figOverRes.stats, { margin: 0.115 });
-    figureMarkets = [{
-      name: figMarketName,
-      maxBet: 100000,
-      status: isLive ? 'OPEN' : 'SUSPENDED',
-      digits: Array.from({ length: 10 }, (_, i) => ({
-        digit: i,
-        odds: lf.odds[i] || 8.85,
-        status: isLive ? 'OPEN' : 'SUSPENDED'
-      }))
-    }];
+  // Universal Figure Market Rule: fixed 8.85 odds across all 10 digits, never suspended while match is active
+  const figureMarkets = [{
+    name: figMarketName,
+    maxBet: 100000,
+    status: 'OPEN',
+    digits: Array.from({ length: 10 }, (_, i) => ({
+      digit: i,
+      odds: 8.85,
+      status: 'OPEN'
+    }))
+  }];
+  if (figOverRes?.stats) {
     statsByMarket.set(figMarketName, { stats: figOverRes.stats, pEarlyEnd: figOverRes.pEarlyEnd });
   }
 

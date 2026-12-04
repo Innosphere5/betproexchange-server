@@ -259,16 +259,35 @@ function evaluateOddsExecution({ betType, marketType, requestedOdds, validOdds =
   const mType = String(marketType || 'match_odds').toLowerCase();
   const mode = String(orderMode || 'MARKET').toUpperCase();
   const reqOdds = Number(requestedOdds);
+  const isLineMarket = mType === 'betfair_fancy';
   const cleanValid = (Array.isArray(validOdds) ? validOdds : []).map(Number).filter((v) => Number.isFinite(v) && v > 0);
 
-  if (!Number.isFinite(reqOdds) || (mType === 'betfair_fancy' ? reqOdds <= 0 : reqOdds <= 1)) {
+  if (!Number.isFinite(reqOdds) || (isLineMarket ? reqOdds <= 0 : reqOdds <= 1)) {
     return { action: 'CANCEL', reason: 'Bet not placed to this market', executionOdds: reqOdds };
+  }
+
+  // Requirement 5: When decimal odds are 100 or more, bet MUST NOT be placed (except run-line fancy markets)
+  if (!isLineMarket && reqOdds >= 100) {
+    return {
+      action: 'CANCEL',
+      reason: 'Bet cannot be placed when odds are 100 or above',
+      executionOdds: reqOdds,
+    };
   }
 
   if (cleanValid.length === 0) {
     return mode === 'OPEN'
       ? { action: 'OPEN', reason: 'Waiting for market odds', executionOdds: reqOdds }
       : { action: 'CANCEL', reason: 'Market odds unavailable — bet cancelled', executionOdds: reqOdds };
+  }
+
+  // Also block MARKET execution if active live market rate is >= 100 on decimal markets
+  if (!isLineMarket && mode === 'MARKET' && cleanValid[0] >= 100) {
+    return {
+      action: 'CANCEL',
+      reason: 'Bet cannot be placed when odds are 100 or above',
+      executionOdds: cleanValid[0],
+    };
   }
 
   const exactMatch = cleanValid.some((v) => Math.abs(v - reqOdds) <= EPS);

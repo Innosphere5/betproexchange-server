@@ -32,6 +32,15 @@ async function findUserByKey(key) {
     user = await User.findById(keyStr).lean();
   }
 
+  // Fallback: check Cache-First user creation buffer before DB commit completes
+  if (!user) {
+    try {
+      const userCreationPipeline = require('./userCreationPipeline');
+      const cached = await userCreationPipeline.getCachedUser(keyStr);
+      if (cached) user = cached;
+    } catch (_) {}
+  }
+
   return user;
 }
 

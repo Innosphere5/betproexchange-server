@@ -85,12 +85,21 @@ function formatRoanuzBallBadge(ball) {
     return runs > 1 ? `${runs}Lb` : 'Lb';
   }
 
-  const isBye = ballType === 'bye' || ballType === 'byes' || /\bb\d+\b|^b$/.test(repr);
-  if (isBye) {
-    return runs > 1 ? `${runs}B` : 'B';
+  // In Roanuz v5, repr "b4" and "b6" denote Boundary 4 / Boundary 6 (not byes!).
+  // Batsman hits must display strictly as numeric "4" / "6" without "B".
+  const batsmanRuns = Number(ball.batsman?.runs ?? 0);
+  const isBoundary = Boolean(ball.batsman?.is_four || ball.batsman?.is_six || /\bb(?:4|6)\b/.test(repr) || batsmanRuns > 0);
+  if (isBoundary) {
+    const cleanRuns = batsmanRuns > 0 ? batsmanRuns : runs;
+    return String(Number.isFinite(cleanRuns) ? cleanRuns : 0);
   }
 
-  if (/^r\d+$/.test(repr)) {
+  const isBye = ballType === 'bye' || ballType === 'byes';
+  if (isBye) {
+    return String(Number.isFinite(runs) ? runs : 0);
+  }
+
+  if (/^[rb]\d+$/.test(repr)) {
     const rVal = ball.team_score?.runs ?? Number(repr.slice(1));
     return String(Number.isFinite(Number(rVal)) ? rVal : 0);
   }
@@ -118,9 +127,20 @@ function formatReprBadge(reprStr) {
   }
   if (hasWicket) return 'W';
   if (str.includes('lb')) return num > 1 ? `${num}Lb` : 'Lb';
-  if (/^b\d*$|\bb\d*\b/.test(str)) return num > 1 ? `${num}B` : 'B';
-  if (/^[re]\d+$/.test(str)) return String(num);
-  return str.replace(/^r/, '') || '0';
+  // Roanuz repr "b4" / "b6" / "b1..3" -> return clean numeric run ("4", "6", etc.), never "4B" / "6B"
+  if (/^[rbe]\d+$/.test(str)) return String(num);
+  if (str === 'bye' || str === 'byes' || str === 'b') return String(num || 0);
+  return str.replace(/^r/, '').replace(/^(\d+)b$/i, '$1') || '0';
+}
+
+/**
+ * Cap over deliveries cleanly at max 6 balls and strip any stray boundary "B" suffix.
+ */
+function normalizeThisOverDisplay(balls = []) {
+  const cleaned = (Array.isArray(balls) ? balls : [])
+    .map(b => String(b ?? '').trim().replace(/^(\d+)B$/i, '$1'))
+    .filter(Boolean);
+  return cleaned.length > 6 ? cleaned.slice(-6) : cleaned;
 }
 
 /**
@@ -286,23 +306,37 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
 
     candidateBbbBalls.sort(compareRoanuzBalls);
 
+    // Deduplicate identical Roanuz ball keys / legal slots before formatting
+    const seenBallKeys = new Set();
+    const dedupedBbbBalls = [];
+    for (const bObj of candidateBbbBalls) {
+      const k = bObj?.key ? `k:${bObj.key}` : (Array.isArray(bObj?.overs) ? `o:${bObj.overs[0]}.${bObj.overs[1]}.${bObj.repr || ''}` : null);
+      if (k) {
+        if (seenBallKeys.has(k)) continue;
+        seenBallKeys.add(k);
+      }
+      dedupedBbbBalls.push(bObj);
+    }
+
     // Match live.recent_overs_repr entry for the exact same active over + previous over
     const reprList = Array.isArray(live.recent_overs_repr) ? live.recent_overs_repr : [];
     const matchingRepr = reprList.find((o) => Number(o?.overnumber) === targetOverZeroIdx);
-    const reprBalls = Array.isArray(matchingRepr?.ball_repr) ? matchingRepr.ball_repr.map(formatReprBadge) : [];
+    const reprBalls = normalizeThisOverDisplay(
+      Array.isArray(matchingRepr?.ball_repr) ? matchingRepr.ball_repr.map(formatReprBadge) : []
+    );
 
     if (targetOverZeroIdx > 0) {
       const prevRepr = reprList.find((o) => Number(o?.overnumber) === targetOverZeroIdx - 1);
       if (Array.isArray(prevRepr?.ball_repr)) {
-        prevOver = prevRepr.ball_repr.map(formatReprBadge);
+        prevOver = normalizeThisOverDisplay(prevRepr.ball_repr.map(formatReprBadge));
       }
     }
 
     // Primary: sorted ballByBall entries for the active over (richer commentary + ball_type + wicket flags).
     // Fallback: live.recent_overs_repr for that same active over when ballByBall is unavailable or lagged behind.
-    if (candidateBbbBalls.length > 0) {
-      thisOver = candidateBbbBalls.map(formatRoanuzBallBadge);
-      const lastBallObj = candidateBbbBalls[candidateBbbBalls.length - 1];
+    if (dedupedBbbBalls.length > 0) {
+      thisOver = normalizeThisOverDisplay(dedupedBbbBalls.map(formatRoanuzBallBadge));
+      const lastBallObj = dedupedBbbBalls[dedupedBbbBalls.length - 1];
       if (lastBallObj) {
         const ovStr = Array.isArray(lastBallObj.overs) ? `${lastBallObj.overs[0]}.${lastBallObj.overs[1]}` : '';
         const rawComment = String(lastBallObj.comment || '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
@@ -1149,5 +1183,6 @@ module.exports = {
   parseRoanuzMatch,
   formatRoanuzBallBadge,
   formatReprBadge,
+  normalizeThisOverDisplay,
   compareRoanuzBalls,
 };

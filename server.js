@@ -527,20 +527,8 @@ function getValidMarketOddsList(matchInDb, runner, betType, marketType) {
     return [];
   }
 
-  // 3. Figure Market
+  // 3. Figure Market (Universal rate 8.85)
   if (mType === 'figure') {
-    if (Array.isArray(matchInDb.figureMarkets)) {
-      const digitMatch = normRunner.match(/digit\s*(\d+)/i);
-      if (digitMatch) {
-        const digitNum = parseInt(digitMatch[1], 10);
-        for (const fig of matchInDb.figureMarkets) {
-          const foundDigit = fig.digits?.find(d => d.digit === digitNum);
-          if (foundDigit && foundDigit.odds) {
-            return [Number(foundDigit.odds)];
-          }
-        }
-      }
-    }
     return [8.85];
   }
 
@@ -622,16 +610,9 @@ function isMarketSuspended(matchInDb, runner, marketType) {
   const mType = (marketType || 'match_odds').toLowerCase();
   const normRunner = String(runner || '').toLowerCase();
 
-  if (mType === 'figure' && Array.isArray(matchInDb.figureMarkets)) {
-    const digitMatch = normRunner.match(/digit\s*(\d+)/i);
-    const digitNum = digitMatch ? parseInt(digitMatch[1], 10) : null;
-    for (const fig of matchInDb.figureMarkets) {
-      if (fig.status === 'SUSPENDED') return true;
-      if (digitNum !== null && fig.digits) {
-        const found = fig.digits.find(d => d.digit === digitNum);
-        if (found && found.status === 'SUSPENDED') return true;
-      }
-    }
+  // Figure Market is universally OPEN at 8.85 and never suspended while match is active
+  if (mType === 'figure') {
+    return false;
   }
 
   if (mType === 'betfair_fancy') {
@@ -687,6 +668,9 @@ app.post('/api/user/bet', auth, async (req, res) => {
     const isLineMarket = resolvedMarketType === 'betfair_fancy';
     if (isNaN(numOdds) || (isLineMarket ? numOdds <= 0 : numOdds <= 1)) {
       return res.status(400).json({ error: 'Bet not placed to this market' });
+    }
+    if (!isLineMarket && numOdds >= 100) {
+      return res.status(400).json({ error: 'Bet cannot be placed when odds are 100 or above', cancelled: true });
     }
 
     // Validate that the match exists in the database from real API feed

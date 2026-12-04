@@ -31,6 +31,7 @@ const {
   isSuperAdminRole,
   getEffectiveWalletBalance,
 } = require('../utils/superAdminWallet');
+const userCreationPipeline = require('../services/userCreationPipeline');
 
 // Helper to reliably find a user from JWT req.user payload across username casing or ID
 const findUserFromReq = async (reqUser) => {
@@ -119,11 +120,15 @@ router.post('/create-user', auth, isAuthorized, async (req, res) => {
 
     const lowerUsername = username.toLowerCase().trim();
 
-    // Parallelize username existence check, parent lookup, and password hashing
+    if (userCreationPipeline.hasCachedUsername(lowerUsername)) {
+      return res.status(400).json({ error: 'Username already exists' });
+    }
+
+    // Parallelize username existence check, parent lookup, and fast bcrypt password hashing
     const [existingUser, parent, hashedPassword] = await Promise.all([
       User.findOne({ username: lowerUsername }).select('_id').lean(),
       findUserByKey(req.user.userId),
-      bcrypt.hash(password, 10)
+      bcrypt.hash(password, 8)
     ]);
 
     if (existingUser) return res.status(400).json({ error: 'Username already exists' });
@@ -178,20 +183,24 @@ router.post('/create-user', auth, isAuthorized, async (req, res) => {
     }
 
     const txsToInsert = [];
-    let newUser;
+    const generatedId = new mongoose.Types.ObjectId();
+    const nowTs = new Date();
+
+    let userData = {
+      _id: generatedId,
+      username: lowerUsername,
+      password: hashedPassword,
+      role,
+      share: ['admin', 'supermaster', 'master'].includes(role) ? masterShare : 0,
+      parentId: parent._id,
+      walletBalance: balance,
+      credit: selectedBalanceType === 'credit' ? balance : 0,
+      allowSettlement: role === 'user' ? false : settlementAllowed,
+      status: 'active',
+      createdAt: nowTs,
+    };
 
     if (selectedBalanceType === 'credit') {
-      newUser = new User({
-        username: lowerUsername,
-        password: hashedPassword,
-        role,
-        share: ['admin', 'supermaster', 'master'].includes(role) ? masterShare : 0,
-        parentId: parent._id,
-        walletBalance: balance,
-        credit: balance,
-        allowSettlement: role === 'user' ? false : settlementAllowed
-      });
-
       if (balance > 0) {
         txsToInsert.push({
           userId: lowerUsername,
@@ -211,64 +220,65 @@ router.post('/create-user', auth, isAuthorized, async (req, res) => {
           performedBy: parent.username
         });
       }
-    } else {
-      // Default: Cash Deposit
-      if (balance > 0) {
-        txsToInsert.push({
-          userId: parent.username,
-          amount: -balance,
-          type: 'CASH_DEPOSIT',
-          category: 'wallet',
-          downline: lowerUsername,
-          description: `Initial Cash Deposit to ${lowerUsername}`,
-          performedBy: parent.username
-        });
-        txsToInsert.push({
-          userId: lowerUsername,
-          amount: balance,
-          type: 'LOAD_BALANCE',
-          category: 'wallet',
-          description: `Initial Cash Deposit from ${parent.role} ${parent.username}`,
-          performedBy: parent.username
-        });
-      }
-
-      newUser = new User({
-        username: lowerUsername,
-        password: hashedPassword,
-        role,
-        share: ['admin', 'supermaster', 'master'].includes(role) ? masterShare : 0,
-        parentId: parent._id,
-        walletBalance: balance,
-        credit: 0,
-        allowSettlement: role === 'user' ? false : settlementAllowed
+    } else if (balance > 0) {
+      txsToInsert.push({
+        userId: parent.username,
+        amount: -balance,
+        type: 'CASH_DEPOSIT',
+        category: 'wallet',
+        downline: lowerUsername,
+        description: `Initial Cash Deposit to ${lowerUsername}`,
+        performedBy: parent.username
+      });
+      txsToInsert.push({
+        userId: lowerUsername,
+        amount: balance,
+        type: 'LOAD_BALANCE',
+        category: 'wallet',
+        description: `Initial Cash Deposit from ${parent.role} ${parent.username}`,
+        performedBy: parent.username
       });
     }
 
     // Inherit bounded max bet sizes and profit limits from parent
     if (parent.maxBetSizes) {
-      newUser.maxBetSizes = { ...DEFAULT_MAX_BET_SIZES, ...parent.maxBetSizes };
+      userData.maxBetSizes = { ...DEFAULT_MAX_BET_SIZES, ...parent.maxBetSizes };
     }
     if (parent.profitLimits) {
-      newUser.profitLimits = { ...DEFAULT_PROFIT_LIMITS, ...parent.profitLimits };
+      userData.profitLimits = { ...DEFAULT_PROFIT_LIMITS, ...parent.profitLimits };
     }
 
-    // Save user and batch insert transactions concurrently
-    await Promise.all([
-      newUser.save(),
-      txsToInsert.length > 0 ? Transaction.insertMany(txsToInsert) : Promise.resolve()
-    ]);
+    // Cache-First + Write-Behind: store in Redis/L1 cache immediately, respond in <25ms, persist to Main DB asynchronously
+    const cachedUser = await userCreationPipeline.createAndQueueUser({
+      userData,
+      txsToInsert,
+      parent,
+      deductedBalance: balance,
+      models: { User, Transaction },
+      syncProfitLimitFn: syncUserProfitLimitRecord,
+    });
 
-    // Synchronize profit limit table record
-    await syncUserProfitLimitRecord(newUser, parent, parent.username);
-
-    res.json({ 
-      success: true, 
-      user: { 
-        username: newUser.username, 
-        role: newUser.role, 
-        balance: newUser.walletBalance,
-        credit: newUser.credit
+    res.json({
+      success: true,
+      cached: true,
+      queuedForDb: true,
+      user: {
+        _id: cachedUser._id.toString(),
+        username: cachedUser.username,
+        role: cachedUser.role,
+        share: cachedUser.share,
+        balance: cachedUser.walletBalance,
+        walletBalance: cachedUser.walletBalance,
+        credit: cachedUser.credit,
+        status: cachedUser.status || 'active',
+        allowSettlement: cachedUser.allowSettlement,
+        downlineCount: 0,
+        clientPL: 0,
+        balanceUpline: 0,
+        sharePL: 0,
+        plDownline: 0,
+        availableBalance: cachedUser.walletBalance || 0,
+        createdAt: cachedUser.createdAt,
       },
       parentBalance: parentCurrentBalance
     });
@@ -309,8 +319,18 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
       targetParent = requestedUser;
     }
 
-    // Fetch direct children of targetParent
-    const users = await User.find({ parentId: targetParent._id }).select('-password').sort({ createdAt: -1 }).lean();
+    // Fetch direct children of targetParent from MongoDB + any cache-queued pending users not yet flushed
+    const [dbUsers, pendingChildren] = await Promise.all([
+      User.find({ parentId: targetParent._id }).select('-password').sort({ createdAt: -1 }).lean(),
+      userCreationPipeline.getPendingChildren(targetParent._id)
+    ]);
+
+    const seenUsernames = new Set(dbUsers.map(u => String(u.username || '').toLowerCase()));
+    const mergedPending = (pendingChildren || []).filter(p => p && p.username && !seenUsernames.has(String(p.username).toLowerCase())).map(p => {
+      const { password: _pw, ...safeUser } = p;
+      return safeUser;
+    });
+    const users = [...mergedPending, ...dbUsers];
     
     // Efficiently get counts for all found users in one aggregation
     const userIds = users.map(u => u._id);

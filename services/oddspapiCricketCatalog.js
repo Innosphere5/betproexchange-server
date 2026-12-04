@@ -334,11 +334,13 @@ function extractRunnerDepthFromQuote(quote, isExchange = true, defaultVol = '100
   }
 
   if (isExchange && quote.meta) {
-    const rawBacks = Array.isArray(quote.meta.availableToBack) ? quote.meta.availableToBack : [];
-    const rawLays = Array.isArray(quote.meta.availableToLay) ? quote.meta.availableToLay : [];
+    const rawBacks = Array.isArray(quote.meta.availableToBack) ? [...quote.meta.availableToBack] : [];
+    const rawLays = Array.isArray(quote.meta.availableToLay) ? [...quote.meta.availableToLay] : [];
 
+    // Sort exchange ladder cleanly: highest price first for Back, lowest price first for Lay
     const backOdds = rawBacks
       .filter((b) => b && Number(b.price) > 0)
+      .sort((a, b) => Number(b.price) - Number(a.price))
       .slice(0, 3)
       .map((b) => ({
         price: Number(b.price),
@@ -347,19 +349,23 @@ function extractRunnerDepthFromQuote(quote, isExchange = true, defaultVol = '100
 
     const layOdds = rawLays
       .filter((l) => l && Number(l.price) > 0)
+      .sort((a, b) => Number(a.price) - Number(b.price))
       .slice(0, 3)
       .map((l) => ({
         price: Number(l.price),
         volume: formatLiquidityVolume(l.size, defaultVol),
       }));
 
-    const bestBack = backOdds[0]?.price || (quote.price ? Number(quote.price) : 0);
+    const fallbackLayExtreme = (backOdds.length === 0 && !quote.price && layOdds[0]?.price >= 100)
+      ? Math.min(1000, layOdds[0].price)
+      : 0;
+    const bestBack = backOdds[0]?.price || (quote.price ? Number(quote.price) : fallbackLayExtreme);
     const bestBackVol =
       backOdds[0]?.volume ||
       (quote.limit !== undefined ? formatLiquidityVolume(quote.limit, defaultVol) : defaultVol);
     const bestLay =
       layOdds[0]?.price ||
-      (bestBack > 0 ? Number((bestBack + 0.02).toFixed(2)) : 0);
+      (bestBack >= 1000 ? 1000 : (bestBack > 0 ? Number(Math.min(1000, bestBack + (bestBack >= 10 ? 2 : 0.02)).toFixed(bestBack >= 10 ? 0 : 2)) : 0));
     const bestLayVol = layOdds[0]?.volume || defaultVol;
 
     if (backOdds.length === 0 && bestBack > 0) {

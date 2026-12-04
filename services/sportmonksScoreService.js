@@ -63,7 +63,7 @@ function formatBallBadge(ball) {
     return sc.runs > 1 ? `${sc.runs}Nb` : 'Nb';
   }
   if (sc.noball_runs > 0) return `${sc.noball_runs}Nb`;
-  if (sc.bye > 0) return `${sc.bye}B`;
+  if (sc.bye > 0) return String(sc.bye);
   if (sc.leg_bye > 0) return `${sc.leg_bye}Lb`;
   if (sc.name && sc.name.toLowerCase().includes('wide')) {
     return sc.runs > 1 ? `${sc.runs}Wd` : 'Wd';
@@ -279,13 +279,13 @@ function parseSportmonksFixture(fixture, matchInDb = null) {
       const ballsInOver = activeBalls
         .filter(b => Math.floor(Number(b.ball) || 0) === currentOverIndex)
         .sort((a, b) => (Number(a.ball) - Number(b.ball)) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
-      thisOver = ballsInOver.map(formatBallBadge);
+      thisOver = ballsInOver.map(formatBallBadge).slice(-6);
 
       if (currentOverIndex > 0) {
         const prevBallsInOver = activeBalls
           .filter(b => Math.floor(Number(b.ball) || 0) === currentOverIndex - 1)
           .sort((a, b) => (Number(a.ball) - Number(b.ball)) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
-        prevOver = prevBallsInOver.map(formatBallBadge);
+        prevOver = prevBallsInOver.map(formatBallBadge).slice(-6);
       }
 
       const newestBall = ballsInOver[ballsInOver.length - 1] || latestBallObj;

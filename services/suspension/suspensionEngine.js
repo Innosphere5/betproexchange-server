@@ -270,6 +270,30 @@ export async function evaluateMatch(matchId, options = {}) {
       const marketsList = match[sec.key] || [];
       const updatedList = [];
 
+      // Universal Figure Rule: always 8.85 odds, never suspended while match is active
+      if (sec.type === 'figure') {
+        for (const m of marketsList) {
+          const normalizedDigits = Array.from({ length: 10 }, (_, idx) => ({
+            digit: idx,
+            odds: 8.85,
+            status: 'OPEN',
+          }));
+          const statusChanged = m.status !== 'OPEN' ||
+            (Array.isArray(m.digits) && m.digits.some(d => d.status !== 'OPEN' || Number(d.odds) !== 8.85));
+          if (statusChanged) hasChanges = true;
+          updatedList.push({
+            ...m,
+            status: 'OPEN',
+            reasons: [],
+            topReason: null,
+            manualHold: false,
+            digits: normalizedDigits,
+          });
+        }
+        updatedSections[sec.key] = updatedList;
+        continue;
+      }
+
       for (const m of marketsList) {
         const spec = parseMarketSpec(m, sec.type);
         const mKey = spec.name;

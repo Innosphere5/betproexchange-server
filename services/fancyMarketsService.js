@@ -425,30 +425,48 @@ class FancyMarketsService {
   }
 
   /**
+   * Normalize Figure markets to universal 8.85 rate and OPEN status (never suspended).
+   */
+  normalizeAlwaysOpenFigureMarkets(figureMarkets = []) {
+    return (Array.isArray(figureMarkets) ? figureMarkets : []).map((fig) => ({
+      ...fig,
+      maxBet: fig?.maxBet || 100000,
+      status: 'OPEN',
+      reasons: [],
+      topReason: null,
+      digits: Array.from({ length: 10 }, (_, i) => ({
+        digit: i,
+        odds: 8.85,
+        status: 'OPEN',
+      })),
+    }));
+  }
+
+  /**
    * Extract or assemble Figure (0-9 Digits) markets for live match.
    */
   extractFigureMarkets(normalizedOdds, match, computed = null) {
     if (computed?.figureMarkets && computed.figureMarkets.length > 0) {
-      return computed.figureMarkets;
+      return this.normalizeAlwaysOpenFigureMarkets(computed.figureMarkets);
     }
 
     try {
       const res = (pricingEngine && typeof pricingEngine.computeMatchOdds === 'function') ? pricingEngine.computeMatchOdds(match) : null;
-      if (res?.figureMarkets?.length > 0) return res.figureMarkets;
+      if (res?.figureMarkets?.length > 0) return this.normalizeAlwaysOpenFigureMarkets(res.figureMarkets);
     } catch (e) {}
 
     const teamA = match.teamA || 'Team A';
     const digits = Array.from({ length: 10 }, (_, i) => ({
       digit: i,
       odds: 8.85,
-      status: 'SUSPENDED'
+      status: 'OPEN'
     }));
 
     return [
       {
         name: `${teamA.toUpperCase()} 15 OVER TOTAL LAST FIGURE`,
         maxBet: 100000,
-        status: 'SUSPENDED',
+        status: 'OPEN',
         digits
       }
     ];
@@ -676,13 +694,19 @@ class FancyMarketsService {
       hasChanges = true;
     }
 
-    // 2. Figure Markets (0-9 Digits)
+    // 2. Figure Markets (0-9 Digits) — universal rate 8.85, never suspended
     if (computed?.figureMarkets?.length > 0) {
-      match.figureMarkets = computed.figureMarkets;
+      match.figureMarkets = this.normalizeAlwaysOpenFigureMarkets(computed.figureMarkets);
       hasChanges = true;
     } else if (!match.figureMarkets || match.figureMarkets.length === 0) {
       match.figureMarkets = this.extractFigureMarkets(null, match, computed);
       hasChanges = true;
+    } else {
+      const normalizedFigs = this.normalizeAlwaysOpenFigureMarkets(match.figureMarkets);
+      if (JSON.stringify(normalizedFigs) !== JSON.stringify(match.figureMarkets)) {
+        match.figureMarkets = normalizedFigs;
+        hasChanges = true;
+      }
     }
 
     // 3. Even/Odd Markets
@@ -936,9 +960,11 @@ class FancyMarketsService {
         ? computed.fancyMarkets
         : this.extractFancyMarkets(normalizedOdds, match, computed);
 
-      const figureMarkets = (computed?.figureMarkets?.length > 0)
-        ? computed.figureMarkets
-        : this.extractFigureMarkets(normalizedOdds, match, computed);
+      const figureMarkets = this.normalizeAlwaysOpenFigureMarkets(
+        (computed?.figureMarkets?.length > 0)
+          ? computed.figureMarkets
+          : this.extractFigureMarkets(normalizedOdds, match, computed)
+      );
 
       const evenOddMarkets = (computed?.evenOddMarkets?.length > 0)
         ? computed.evenOddMarkets
