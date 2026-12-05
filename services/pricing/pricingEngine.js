@@ -97,10 +97,10 @@ export function computeMatchOdds(match, options = {}) {
   const matchId = String(match.matchId || match.id || 'match');
   const now = options.now || Date.now();
   const isLive = match.status === 'live' ||
-                 match.inplay === true ||
-                 match.status === 'inplay' ||
-                 match.status === 'started' ||
-                 Boolean(match.score?.overs && match.score.overs !== '0' && match.score.overs !== '0.0' && match.score.overs !== 'Final');
+    match.inplay === true ||
+    match.status === 'inplay' ||
+    match.status === 'started' ||
+    Boolean(match.score?.overs && match.score.overs !== '0' && match.score.overs !== '0.0' && match.score.overs !== 'Final');
 
   // Increment stateSeq
   let stateSeq = (stateSeqMap.get(matchId) || 0) + 1;

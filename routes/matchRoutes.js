@@ -759,20 +759,23 @@ router.get('/:id/bets', async (req, res) => {
             adminExposure['The Draw_bm'] = 0;
         }
 
+        const isOpenStatus = (b) => ['pending', 'unmatched', 'open'].includes(String(b?.status || '').toLowerCase());
+        const matchedOnlyBets = bets.filter(b => !isOpenStatus(b));
+
         const viewerIdentities = new Set(
             [viewerUser?.username, currentUser?.userId].filter(Boolean).map(u => String(u).toLowerCase())
         );
-        const myBets = viewerIdentities.size > 0
-            ? bets.filter(b => b.userId && viewerIdentities.has(String(b.userId).toLowerCase()))
+        const myMatchedBets = viewerIdentities.size > 0
+            ? matchedOnlyBets.filter(b => b.userId && viewerIdentities.has(String(b.userId).toLowerCase()))
             : [];
 
         let userByMarket = {};
         let adminByMarket = {};
 
-        // --- USER EXPOSURE CALCULATION (Feature 1) ---
-        if (myBets.length > 0) {
+        // --- USER EXPOSURE CALCULATION (Feature 1 - Matched bets only, never open/unmatched) ---
+        if (myMatchedBets.length > 0) {
             const userCalc = calculateMatchExposureBooks({
-                betList: myBets,
+                betList: myMatchedBets,
                 teamA,
                 teamB,
                 isTestMatch,
@@ -782,10 +785,10 @@ router.get('/:id/bets', async (req, res) => {
             userByMarket = userCalc.byMarket;
         }
 
-        // --- ADMIN / HIERARCHY EXPOSURE CALCULATION (Only for master/admin viewers) ---
-        if (isAdmin && bets.length > 0) {
+        // --- ADMIN / HIERARCHY EXPOSURE CALCULATION (Only for master/admin viewers, matched bets only) ---
+        if (isAdmin && matchedOnlyBets.length > 0) {
             const adminCalc = calculateMatchExposureBooks({
-                betList: bets,
+                betList: matchedOnlyBets,
                 teamA,
                 teamB,
                 isTestMatch,

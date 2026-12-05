@@ -1,6 +1,7 @@
 const Bet = require('../models/Bet');
 const Match = require('../models/Match');
 const User = require('../models/User');
+const redisCache = require('./upstashRedisCache');
 
 const {
   evaluateOddsExecution,
@@ -34,8 +35,12 @@ function getActiveMarketOdds(matchInDb, runner, betType, marketType) {
 
   const teamAName = String(matchInDb.teamA || '').trim();
   const teamBName = String(matchInDb.teamB || '').trim();
-  const isTeamA = matchesTeamName(normRunner, teamAName);
-  const isTeamB = matchesTeamName(normRunner, teamBName);
+  const teamALower = teamAName.toLowerCase();
+  const teamBLower = teamBName.toLowerCase();
+  const exactA = Boolean(teamALower && normRunner === teamALower);
+  const exactB = Boolean(teamBLower && normRunner === teamBLower);
+  const isTeamA = exactA || (!exactB && matchesTeamName(normRunner, teamAName));
+  const isTeamB = exactB || (!exactA && !isTeamA && matchesTeamName(normRunner, teamBName));
   const isDraw = normRunner === 'the draw' || normRunner === 'draw' || normRunner === 'x';
 
   // 2. Bookmaker
@@ -209,6 +214,14 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options =
       await bet.save();
       matchedCount++;
 
+      if (updatedUser) {
+        redisCache.setUserWallet(updatedUser.username, {
+          balance: updatedUser.walletBalance,
+          credit: updatedUser.credit || 0
+        }, 15000).catch(() => {});
+      }
+      redisCache.invalidateAllDownlineCaches().catch(() => {});
+
       console.log(`[OPEN BET MATCHED] Bet ${bet._id} (${(bet.type || 'back').toUpperCase()}) for user ${bet.userId} matched at odds ${execOdds} (Market: ${currentMarketOdds}, walletCredit: ${adj.walletCredit}) on ${bet.matchName}`);
 
       if (io) {
@@ -259,10 +272,10 @@ async function expireAndRefundOpenBets(matchId, io, reason = 'MATCH_CONCLUDED') 
 
     const user = refundAmount > 0
       ? await User.findOneAndUpdate(
-          { username: bet.userId },
-          { $inc: { walletBalance: refundAmount } },
-          { returnDocument: 'after' }
-        )
+        { username: bet.userId },
+        { $inc: { walletBalance: refundAmount } },
+        { returnDocument: 'after' }
+      )
       : await User.findOne({ username: bet.userId });
 
     bet.status = 'CANCELLED';
@@ -271,6 +284,13 @@ async function expireAndRefundOpenBets(matchId, io, reason = 'MATCH_CONCLUDED') 
     bet.settledAt = new Date();
     await bet.save();
     refundedCount++;
+
+    if (user) {
+      redisCache.setUserWallet(user.username, {
+        balance: user.walletBalance,
+        credit: user.credit || 0
+      }, 15000).catch(() => {});
+    }
 
     console.log(`[OPEN BET GARBAGE REFUND] User ${bet.userId} refunded ${refundAmount} for unmatched open bet on ${bet.matchName} (${reason})`);
 
@@ -294,7 +314,11 @@ async function expireAndRefundOpenBets(matchId, io, reason = 'MATCH_CONCLUDED') 
  * Allows a user to cancel their own open bet before it matches, refunding stake/liability immediately.
  */
 async function cancelUserOpenBet(betId, username, io) {
-  const bet = await Bet.findOne({ _id: betId, userId: username });
+  const safeUsername = String(username || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let bet = await Bet.findOne({ _id: betId, userId: username });
+  if (!bet && safeUsername) {
+    bet = await Bet.findOne({ _id: betId, userId: { $regex: new RegExp(`^${safeUsername}$`, 'i') } });
+  }
   if (!bet) {
     throw new Error('Bet not found');
   }
@@ -304,33 +328,60 @@ async function cancelUserOpenBet(betId, username, io) {
     throw new Error('Only open/unmatched bets can be cancelled');
   }
 
-  const refundAmount = bet.lockedAmount != null
-    ? Math.max(0, Number(bet.lockedAmount))
-    : getStandaloneLiability(bet);
+  // Atomically claim the open bet so concurrent cancel/match requests cannot double-refund
+  const claimedBet = await Bet.findOneAndUpdate(
+    { _id: bet._id, status: { $in: ['OPEN', 'open', 'unmatched'] } },
+    {
+      $set: {
+        status: 'CANCELLED',
+        lockedAmount: 0,
+        result: 'USER_CANCELLED',
+        settledAt: new Date()
+      }
+    },
+    { new: false }
+  );
+
+  if (!claimedBet) {
+    throw new Error('Only open/unmatched bets can be cancelled');
+  }
+
+  const refundAmount = claimedBet.lockedAmount != null
+    ? Math.max(0, Number(claimedBet.lockedAmount))
+    : getStandaloneLiability(claimedBet);
 
   const user = refundAmount > 0
     ? await User.findOneAndUpdate(
-        { username: bet.userId },
-        { $inc: { walletBalance: refundAmount } },
-        { returnDocument: 'after' }
-      )
-    : await User.findOne({ username: bet.userId });
+      { username: claimedBet.userId },
+      { $inc: { walletBalance: refundAmount } },
+      { returnDocument: 'after' }
+    )
+    : await User.findOne({ username: claimedBet.userId });
 
-  bet.status = 'CANCELLED';
-  bet.lockedAmount = 0;
-  bet.result = 'USER_CANCELLED';
-  bet.settledAt = new Date();
-  await bet.save();
+  if (user) {
+    await redisCache.setUserWallet(user.username, {
+      balance: user.walletBalance,
+      credit: user.credit || 0
+    }, 15000).catch(() => {});
+  }
+  redisCache.invalidateAllDownlineCaches().catch(() => {});
 
   console.log(`[USER CANCEL OPEN BET] User ${username} cancelled open bet ${betId}, refunded ${refundAmount}`);
 
   if (io && user) {
     io.emit('wallet_updated', { userId: user.username, balance: user.walletBalance });
+    io.emit('bet_cancelled', {
+      betId: claimedBet._id,
+      matchId: claimedBet.matchId,
+      userId: user.username,
+      reason: 'User cancelled open bet'
+    });
     io.emit('bet_settled', {
-      betId: bet._id,
+      betId: claimedBet._id,
+      matchId: claimedBet.matchId,
       status: 'cancelled',
       message: `Open bet cancelled. ${refundAmount} refunded.`,
-      matchName: bet.matchName
+      matchName: claimedBet.matchName
     });
   }
 

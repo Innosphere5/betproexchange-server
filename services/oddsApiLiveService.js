@@ -993,11 +993,15 @@ class OddsApiLiveService {
             const d0 = extractRunnerDepthFromQuote(q0, true, "100");
             const d1 = extractRunnerDepthFromQuote(q1, true, "100");
             if (d0.back > 1 && d0.back <= 1.15 && (!d1.back || d1.back <= 1)) {
-              const compPx = snapToBetfairTick(1 / Math.max(0.001, 1.015 - 1 / d0.back));
+              const pFav = 1 / d0.back;
+              const compProb = Math.max(0.001, (1 - pFav) * (d0.back <= 1.02 ? 0.25 : 0.65));
+              const compPx = snapToBetfairTick(1 / compProb);
               homeOutcome = q0;
               awayOutcome = { ...q1, price: compPx, meta: { availableToBack: [{ price: compPx, size: 100 }], availableToLay: [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }] } };
             } else if (d1.back > 1 && d1.back <= 1.15 && (!d0.back || d0.back <= 1)) {
-              const compPx = snapToBetfairTick(1 / Math.max(0.001, 1.015 - 1 / d1.back));
+              const pFav = 1 / d1.back;
+              const compProb = Math.max(0.001, (1 - pFav) * (d1.back <= 1.02 ? 0.25 : 0.65));
+              const compPx = snapToBetfairTick(1 / compProb);
               homeOutcome = { ...q0, price: compPx, meta: { availableToBack: [{ price: compPx, size: 100 }], availableToLay: [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }] } };
               awayOutcome = q1;
             }
@@ -1434,7 +1438,7 @@ class OddsApiLiveService {
         needsSwap = this.swapCache.get(matchId);
       } else {
         try {
-          if (!dbMatch) {
+          if (!dbMatch && (Match.db?.readyState === 1 || Object.prototype.hasOwnProperty.call(Match, 'findOne'))) {
             dbMatch = await Match.findOne({ matchId });
           }
           if (dbMatch) {

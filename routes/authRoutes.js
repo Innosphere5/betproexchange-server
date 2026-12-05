@@ -8,6 +8,8 @@ const { getEffectiveWalletBalance, isSuperAdminRole } = require('../utils/superA
 const userCreationPipeline = require('../services/userCreationPipeline');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'a7df1cecb1c78b4b7bab8261102f22ab98715c8877cccacc392786588d189e15';
+const SESSION_TTL_SECONDS = 30 * 60; // 30 minutes absolute session lifetime
+const SESSION_TTL_STR = '30m';
 
 // Register User
 router.post('/register', async (req, res) => {
@@ -32,9 +34,10 @@ router.post('/register', async (req, res) => {
     await user.save();
 
     const payload = { userId: user.username, role: user.role };
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: SESSION_TTL_STR });
+    const expiresAt = Date.now() + SESSION_TTL_SECONDS * 1000;
 
-    res.json({ token, user: { username: user.username, balance: user.walletBalance, role: user.role } });
+    res.json({ token, expiresAt, user: { username: user.username, balance: user.walletBalance, role: user.role } });
   } catch (err) {
     console.error('Registration error:', err);
     res.status(500).json({ error: 'Server error' });
@@ -65,9 +68,10 @@ router.post('/login', async (req, res) => {
     if (!isMatch) return res.status(400).json({ error: 'Invalid credentials' });
 
     const payload = { userId: user.username, role: user.role };
-    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: SESSION_TTL_STR });
+    const expiresAt = Date.now() + SESSION_TTL_SECONDS * 1000;
 
-    res.json({ token, user: { username: user.username, balance: getEffectiveWalletBalance(user), settings: user.settings, role: user.role, share: user.share || 0 } });
+    res.json({ token, expiresAt, user: { username: user.username, balance: getEffectiveWalletBalance(user), settings: user.settings, role: user.role, share: user.share || 0 } });
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ error: 'Server error' });

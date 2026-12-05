@@ -86,6 +86,11 @@ function calculateMatchExposureBooks({
   const fancyBetsByMarket = {};
 
   for (const b of betList) {
+    // Open / unmatched bets MUST NOT appear in Profit/Loss or exposure until matched
+    const statusLower = String(b?.status || '').trim().toLowerCase();
+    if (statusLower === 'open' || statusLower === 'unmatched') {
+      continue;
+    }
     const mType = normalizeBetMarketType(b);
     if (mType === 'match_odds') moBets.push(b);
     else if (mType === 'bookmaker') bmBets.push(b);

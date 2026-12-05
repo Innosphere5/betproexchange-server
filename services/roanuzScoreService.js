@@ -88,18 +88,24 @@ function formatRoanuzBallBadge(ball) {
   // In Roanuz v5, repr "b4" and "b6" denote Boundary 4 / Boundary 6 (not byes!).
   // Batsman hits must display strictly as numeric "4" / "6" without "B".
   const batsmanRuns = Number(ball.batsman?.runs ?? 0);
-  const isBoundary = Boolean(ball.batsman?.is_four || ball.batsman?.is_six || /\bb(?:4|6)\b/.test(repr) || batsmanRuns > 0);
-  if (isBoundary) {
-    const cleanRuns = batsmanRuns > 0 ? batsmanRuns : runs;
+  const isBoundary = Boolean(
+    ballType === 'normal' ||
+    ball.batsman?.is_four ||
+    ball.batsman?.is_six ||
+    /^b(?:4|6)$/.test(repr) ||
+    batsmanRuns > 0
+  );
+  if (isBoundary && ballType !== 'bye' && ballType !== 'byes') {
+    const cleanRuns = batsmanRuns > 0 ? batsmanRuns : ( /^b(?:4|6)$/.test(repr) ? Number(repr.slice(1)) : runs );
     return String(Number.isFinite(cleanRuns) ? cleanRuns : 0);
   }
 
-  const isBye = ballType === 'bye' || ballType === 'byes';
+  const isBye = ballType === 'bye' || ballType === 'byes' || (/^b[0-357-9]*$/.test(repr) && ballType !== 'normal');
   if (isBye) {
-    return String(Number.isFinite(runs) ? runs : 0);
+    return runs > 1 ? `${runs}B` : 'B';
   }
 
-  if (/^[rb]\d+$/.test(repr)) {
+  if (/^r\d+$/.test(repr)) {
     const rVal = ball.team_score?.runs ?? Number(repr.slice(1));
     return String(Number.isFinite(Number(rVal)) ? rVal : 0);
   }
@@ -127,18 +133,19 @@ function formatReprBadge(reprStr) {
   }
   if (hasWicket) return 'W';
   if (str.includes('lb')) return num > 1 ? `${num}Lb` : 'Lb';
-  // Roanuz repr "b4" / "b6" / "b1..3" -> return clean numeric run ("4", "6", etc.), never "4B" / "6B"
-  if (/^[rbe]\d+$/.test(str)) return String(num);
-  if (str === 'bye' || str === 'byes' || str === 'b') return String(num || 0);
-  return str.replace(/^r/, '').replace(/^(\d+)b$/i, '$1') || '0';
+  // Roanuz boundary notation "b4" / "b6" -> plain "4" / "6" (no B suffix on boundaries)
+  if (/^b(?:4|6)$/.test(str)) return String(num);
+  if (/^b\d*$|\bb\d*\b/.test(str)) return num > 1 ? `${num}B` : 'B';
+  if (/^[re]\d+$/.test(str)) return String(num);
+  return str.replace(/^r/, '') || '0';
 }
 
 /**
- * Cap over deliveries cleanly at max 6 balls and strip any stray boundary "B" suffix.
+ * Cap over deliveries cleanly at max 6 balls and strip any boundary "4B"/"6B" suffix.
  */
 function normalizeThisOverDisplay(balls = []) {
   const cleaned = (Array.isArray(balls) ? balls : [])
-    .map(b => String(b ?? '').trim().replace(/^(\d+)B$/i, '$1'))
+    .map(b => String(b ?? '').trim().replace(/^([46])B$/i, '$1'))
     .filter(Boolean);
   return cleaned.length > 6 ? cleaned.slice(-6) : cleaned;
 }

@@ -32,6 +32,7 @@ class UpstashRedisCache {
     this.tcpEnabled = false;
     this.restEnabled = false;
     this.fallbackCache = new Map(); // L1 In-Memory Cache (sub-millisecond)
+    this.downlineCacheKeys = new Set();
 
     // Stats
     this.stats = { hits: 0, misses: 0, sets: 0, errors: 0 };
@@ -316,6 +317,46 @@ class UpstashRedisCache {
 
   async invalidateUserLimits(userId) {
     return this.del(`bpx:user:${userId}:limits`);
+  }
+
+  // ─── Downline Accounts & Balances Cache (Instant Accounts UI) ────────
+
+  async setDownlineAccounts(parentId, data, ttlMs = 300000) {
+    const key = `bpx:downline:accounts:${String(parentId)}`;
+    this.downlineCacheKeys.add(key);
+    return this.set(key, data, ttlMs);
+  }
+
+  async getDownlineAccounts(parentId) {
+    return this.get(`bpx:downline:accounts:${String(parentId)}`);
+  }
+
+  async setDownlineBalances(parentId, data, ttlMs = 15000) {
+    const key = `bpx:downline:balances:${String(parentId)}`;
+    this.downlineCacheKeys.add(key);
+    return this.set(key, data, ttlMs);
+  }
+
+  async getDownlineBalances(parentId) {
+    return this.get(`bpx:downline:balances:${String(parentId)}`);
+  }
+
+  async invalidateDownlineCache(parentId) {
+    if (!parentId) return;
+    const pid = String(parentId);
+    const accKey = `bpx:downline:accounts:${pid}`;
+    const balKey = `bpx:downline:balances:${pid}`;
+    this.downlineCacheKeys.delete(accKey);
+    this.downlineCacheKeys.delete(balKey);
+    await Promise.all([this.del(accKey), this.del(balKey)]);
+  }
+
+  async invalidateAllDownlineCaches() {
+    const keys = Array.from(this.downlineCacheKeys);
+    this.downlineCacheKeys.clear();
+    if (keys.length > 0) {
+      await Promise.all(keys.map((k) => this.del(k)));
+    }
   }
 
   async setFixture(fixtureId, fixtureData, ttlMs = 1000) {

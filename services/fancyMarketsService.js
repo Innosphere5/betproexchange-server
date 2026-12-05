@@ -13,7 +13,7 @@ try {
   // If CommonJS require() of ESM is blocked by this Node runtime, load via async import()
   import('./pricing/pricingEngine.js').then(m => {
     pricingEngine = m.default ? { ...m.default, ...m } : m;
-  }).catch(() => {});
+  }).catch(() => { });
 }
 
 async function getPricingEngine() {
@@ -285,7 +285,7 @@ class FancyMarketsService {
     try {
       const res = (pricingEngine && typeof pricingEngine.computeMatchOdds === 'function') ? pricingEngine.computeMatchOdds(match) : null;
       if (res?.evenOddMarkets?.length > 0) return res.evenOddMarkets;
-    } catch (e) {}
+    } catch (e) { }
 
     return [
       {
@@ -414,7 +414,7 @@ class FancyMarketsService {
     try {
       const res = (pricingEngine && typeof pricingEngine.computeMatchOdds === 'function') ? pricingEngine.computeMatchOdds(match) : null;
       if (res?.fancyMarkets?.length > 0) return res.fancyMarkets;
-    } catch (e) {}
+    } catch (e) { }
 
     return [
       { name: `6 Over Run ${shortA}`, backPrice: null, layPrice: null, status: 'SUSPENDED' },
@@ -453,7 +453,7 @@ class FancyMarketsService {
     try {
       const res = (pricingEngine && typeof pricingEngine.computeMatchOdds === 'function') ? pricingEngine.computeMatchOdds(match) : null;
       if (res?.figureMarkets?.length > 0) return this.normalizeAlwaysOpenFigureMarkets(res.figureMarkets);
-    } catch (e) {}
+    } catch (e) { }
 
     const teamA = match.teamA || 'Team A';
     const digits = Array.from({ length: 10 }, (_, i) => ({
@@ -677,7 +677,7 @@ class FancyMarketsService {
         };
         if (hotScore.format && !match.format) match.format = hotScore.format;
       }
-    } catch (e) {}
+    } catch (e) { }
 
     // Compute calibrated Monte Carlo odds (cached & throttled)
     await getPricingEngine();
@@ -770,7 +770,7 @@ class FancyMarketsService {
           match.marketStatus = 'OPEN';
           hasChanges = true;
         }
-      } catch (e) {}
+      } catch (e) { }
     }
 
     if (isStumpsBreak) {
@@ -883,7 +883,7 @@ class FancyMarketsService {
             }
           }
         );
-      } catch (err) {}
+      } catch (err) { }
     }
 
     // Run suspension engine evaluation with statsMap
@@ -895,7 +895,7 @@ class FancyMarketsService {
           statsMap: computed?.statsByMarket || null
         });
       }
-    } catch (sErr) {}
+    } catch (sErr) { }
 
     return match;
   }
@@ -941,7 +941,7 @@ class FancyMarketsService {
           };
           if (hotScore.format && !match.format) match.format = hotScore.format;
         }
-      } catch (e) {}
+      } catch (e) { }
 
       const isActuallyLive = isLive || match.status === 'live' || match.inplay === true;
 

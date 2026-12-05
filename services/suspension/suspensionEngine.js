@@ -130,7 +130,7 @@ export function buildQuote(marketSpec, market, stateSeq) {
   }
   // fancy2 / line
   if (market.backPrice !== null && market.backPrice !== undefined &&
-      market.layPrice !== null && market.layPrice !== undefined) {
+    market.layPrice !== null && market.layPrice !== undefined) {
     return {
       stateSeq,
       yesLine: Number(market.backPrice),
@@ -143,6 +143,7 @@ export function buildQuote(marketSpec, market, stateSeq) {
 /** Compute worst-case liability from pending bets for a specific market */
 export async function computeMarketExposure(matchId, marketName, marketSpec) {
   try {
+    if (Bet.db?.readyState !== 1) return 0;
     const activeBets = await Bet.find({
       matchId,
       runner: { $regex: new RegExp(`^${marketName}`, 'i') },
@@ -213,10 +214,10 @@ export async function evaluateMatch(matchId, options = {}) {
 
     const now = options.now || Date.now();
     const isLive = match.status === 'live' ||
-                   match.inplay === true ||
-                   match.status === 'inplay' ||
-                   match.status === 'started' ||
-                   Boolean(match.score?.overs && match.score.overs !== '0' && match.score.overs !== '0.0' && match.score.overs !== 'Final');
+      match.inplay === true ||
+      match.status === 'inplay' ||
+      match.status === 'started' ||
+      Boolean(match.score?.overs && match.score.overs !== '0' && match.score.overs !== '0.0' && match.score.overs !== 'Final');
     const effectiveMatchStatus = (match.status === 'completed' || match.status === 'resulted')
       ? 'completed'
       : (isLive ? 'live' : (match.status || 'upcoming'));
@@ -251,8 +252,8 @@ export async function evaluateMatch(matchId, options = {}) {
     const feedLastUpdateMs = options.match
       ? now
       : (match.score?.lastUpdated
-          ? new Date(match.score.lastUpdated).getTime()
-          : (match.lastUpdated ? new Date(match.lastUpdated).getTime() : now));
+        ? new Date(match.score.lastUpdated).getTime()
+        : (match.lastUpdated ? new Date(match.lastUpdated).getTime() : now));
 
     const validatorOk = options.validatorOk !== undefined ? options.validatorOk : true;
 
@@ -390,22 +391,24 @@ export async function evaluateMatch(matchId, options = {}) {
       updatedSections[sec.key] = updatedList;
     }
 
-    // Persist changes and audit rows
+    // Persist changes and audit rows when MongoDB is connected
     if (hasChanges) {
-      await Match.updateOne(
-        { $or: [{ matchId: cleanId }, { matchId: altId }, { roanuzMatchKey: cleanId }, { roanuzMatchKey: altId }] },
-        {
-          $set: {
-            fancyMarkets: updatedSections.fancyMarkets,
-            figureMarkets: updatedSections.figureMarkets,
-            evenOddMarkets: updatedSections.evenOddMarkets,
-          },
-        }
-      );
+      if (Match.db?.readyState === 1) {
+        await Match.updateOne(
+          { $or: [{ matchId: cleanId }, { matchId: altId }, { roanuzMatchKey: cleanId }, { roanuzMatchKey: altId }] },
+          {
+            $set: {
+              fancyMarkets: updatedSections.fancyMarkets,
+              figureMarkets: updatedSections.figureMarkets,
+              evenOddMarkets: updatedSections.evenOddMarkets,
+            },
+          }
+        );
 
-      if (auditRows.length > 0) {
-        // Offload high-volume suspension audit logs to Supabase PostgreSQL instead of bloating MongoDB Atlas
-        supabaseService.archiveSuspensionAudits(auditRows).catch(() => {});
+        if (auditRows.length > 0) {
+          // Offload high-volume suspension audit logs to Supabase PostgreSQL instead of bloating MongoDB Atlas
+          supabaseService.archiveSuspensionAudits(auditRows).catch(() => { });
+        }
       }
 
       // Broadcast changes via Socket.IO

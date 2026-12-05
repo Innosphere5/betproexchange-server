@@ -32,6 +32,8 @@ const {
   getEffectiveWalletBalance,
 } = require('../utils/superAdminWallet');
 const userCreationPipeline = require('../services/userCreationPipeline');
+const redisCache = require('../services/upstashRedisCache');
+const { computeGroupExposure, getExposureGroup } = require('../services/exposureEngine');
 
 // Helper to reliably find a user from JWT req.user payload across username casing or ID
 const findUserFromReq = async (reqUser) => {
@@ -258,6 +260,8 @@ router.post('/create-user', auth, isAuthorized, async (req, res) => {
       syncProfitLimitFn: syncUserProfitLimitRecord,
     });
 
+    await redisCache.invalidateDownlineCache(parent._id);
+
     res.json({
       success: true,
       cached: true,
@@ -319,6 +323,117 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
       targetParent = requestedUser;
     }
 
+    // Fast Cache-First Accounts Mode (instant UI listing without heavy balance/sheet queries)
+    const isFastAccountsOnly = req.query.fast === '1' || req.query.includeBalances === 'false';
+    const targetParentIdStr = targetParent._id.toString();
+
+    // Build parent hierarchy breadcrumbs from targetParent back up to loggedInUser
+    const buildBreadcrumbs = async () => {
+      const crumbs = [];
+      let ancestor = targetParent;
+      while (ancestor) {
+        crumbs.unshift({
+          username: ancestor.username,
+          role: ancestor.role,
+          _id: ancestor._id.toString()
+        });
+        if (ancestor._id.toString() === loggedInUser._id.toString()) break;
+        ancestor = ancestor.parentId ? await User.findById(ancestor.parentId).select('username role _id parentId').lean() : null;
+      }
+      return crumbs;
+    };
+
+    if (isFastAccountsOnly) {
+      const [cachedAccountsPayload, pendingChildren] = await Promise.all([
+        redisCache.getDownlineAccounts(targetParentIdStr),
+        userCreationPipeline.getPendingChildren(targetParent._id)
+      ]);
+
+      if (cachedAccountsPayload) {
+        const seen = new Set((cachedAccountsPayload.users || []).map(u => String(u.username || '').toLowerCase()));
+        const extraPending = (pendingChildren || [])
+          .filter(p => p && p.username && !seen.has(String(p.username).toLowerCase()))
+          .map(p => ({
+            _id: p._id?.toString ? p._id.toString() : p._id,
+            username: p.username,
+            role: p.role,
+            status: p.status || 'active',
+            share: p.share || 0,
+            allowSettlement: p.allowSettlement !== false,
+            downlineCount: 0,
+            createdAt: p.createdAt,
+          }));
+        return res.json({
+          ...cachedAccountsPayload,
+          users: [...extraPending, ...(cachedAccountsPayload.users || [])],
+          fromCache: true,
+        });
+      }
+
+      const [dbUsers, breadcrumbs] = await Promise.all([
+        User.find({ parentId: targetParent._id })
+          .select('_id username role status share allowSettlement parentId createdAt')
+          .sort({ createdAt: -1 })
+          .lean(),
+        buildBreadcrumbs()
+      ]);
+
+      const seenUsernames = new Set(dbUsers.map(u => String(u.username || '').toLowerCase()));
+      const mergedPending = (pendingChildren || [])
+        .filter(p => p && p.username && !seenUsernames.has(String(p.username).toLowerCase()))
+        .map(p => ({
+          _id: p._id?.toString ? p._id.toString() : p._id,
+          username: p.username,
+          role: p.role,
+          status: p.status || 'active',
+          share: p.share || 0,
+          allowSettlement: p.allowSettlement !== false,
+          downlineCount: 0,
+          createdAt: p.createdAt,
+        }));
+      const allUsers = [...mergedPending, ...dbUsers];
+      const userIds = allUsers.map(u => u._id).filter(Boolean);
+      const counts = userIds.length > 0 ? await User.aggregate([
+        { $match: { parentId: { $in: userIds } } },
+        { $group: { _id: "$parentId", count: { $sum: 1 } } }
+      ]) : [];
+      const countMap = {};
+      counts.forEach(c => { countMap[c._id.toString()] = c.count; });
+
+      const fastUsers = allUsers.map(u => ({
+        _id: u._id?.toString ? u._id.toString() : u._id,
+        username: u.username,
+        role: u.role,
+        status: u.status || 'active',
+        share: u.share || 0,
+        allowSettlement: u.allowSettlement !== false,
+        downlineCount: countMap[String(u._id)] || 0,
+        createdAt: u.createdAt,
+      }));
+
+      const fastPayload = {
+        balancesIncluded: false,
+        users: fastUsers,
+        parentInfo: {
+          username: targetParent.username,
+          role: targetParent.role,
+          _id: targetParent._id,
+          share: targetParent.share || 0,
+          credit: 0,
+          creditReceived: 0,
+          walletBalance: 0,
+          clientPL: 0,
+          balanceUpline: 0,
+          sharePL: 0,
+          plDownline: 0,
+          availableBalance: 0,
+        },
+        breadcrumbs,
+      };
+      redisCache.setDownlineAccounts(targetParentIdStr, fastPayload, 300000).catch(() => {});
+      return res.json(fastPayload);
+    }
+
     // Fetch direct children of targetParent from MongoDB + any cache-queued pending users not yet flushed
     const [dbUsers, pendingChildren] = await Promise.all([
       User.find({ parentId: targetParent._id }).select('-password').sort({ createdAt: -1 }).lean(),
@@ -341,6 +456,54 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
 
     const countMap = {};
     counts.forEach(c => countMap[c._id.toString()] = c.count);
+
+    // Compute active exposure for direct bettors in one batched query
+    const bettorUsernames = users.filter(u => u.role === 'user').map(u => u.username);
+    const bettorExposureMap = {};
+    if (bettorUsernames.length > 0) {
+      const activeBets = await Bet.find({
+        userId: { $in: bettorUsernames },
+        status: { $in: ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched'] }
+      }).lean();
+
+      if (activeBets.length > 0) {
+        const activeMatchIds = [...new Set(activeBets.map(b => b.matchId).filter(Boolean))];
+        const matchDocs = activeMatchIds.length > 0
+          ? await Match.find({ matchId: { $in: activeMatchIds } })
+              .select('matchId teamA teamB isTestMatch backOddsDraw bookmakerBackDraw')
+              .lean()
+          : [];
+        const matchMap = {};
+        matchDocs.forEach(m => { matchMap[String(m.matchId)] = m; });
+
+        // Group matched bets by userId -> matchId -> exposureGroup, plus open bet lockedAmount
+        const byUserGroups = {};
+        const openLockedByUser = {};
+        for (const b of activeBets) {
+          const uname = b.userId;
+          const stLower = String(b.status || '').toLowerCase();
+          if (stLower === 'open' || stLower === 'unmatched') {
+            openLockedByUser[uname] = (openLockedByUser[uname] || 0) + Math.max(0, Number(b.lockedAmount || 0));
+          } else {
+            const mDoc = matchMap[String(b.matchId)] || null;
+            const grp = b.exposureGroup || getExposureGroup(b.matchId, b.marketType, b.runner, mDoc);
+            const fullKey = `${b.matchId}::${grp}`;
+            if (!byUserGroups[uname]) byUserGroups[uname] = {};
+            if (!byUserGroups[uname][fullKey]) byUserGroups[uname][fullKey] = { grp, mDoc, bets: [] };
+            byUserGroups[uname][fullKey].bets.push(b);
+          }
+        }
+
+        for (const uname of bettorUsernames) {
+          let totalExp = openLockedByUser[uname] || 0;
+          const userGroups = byUserGroups[uname] || {};
+          for (const entry of Object.values(userGroups)) {
+            totalExp += computeGroupExposure(entry.bets, entry.grp, entry.mDoc);
+          }
+          bettorExposureMap[uname] = Math.round(totalExp * 100) / 100;
+        }
+      }
+    }
 
     // Compute sheets for targetParent in parallel
     const [targetParentBettingSheet, targetParentSettlementSheet] = await Promise.all([
@@ -366,15 +529,20 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
 
     const usersWithCountsAndPL = users.map((u) => {
       if (u.role === 'user') {
-        const bettorClientPL = Math.round(((u.walletBalance || 0) - (u.credit || 0)) * 100) / 100;
+        const activeExp = bettorExposureMap[u.username] || 0;
+        const grossWallet = (u.walletBalance || 0) + activeExp;
+        const bettorClientPL = Math.round((grossWallet - (u.credit || 0)) * 100) / 100;
+        const bettorDisplayBalance = Math.max(0, Math.round((grossWallet - (u.credit || 0)) * 100) / 100);
         return {
           ...u,
           downlineCount: countMap[u._id.toString()] || 0,
+          balance: bettorDisplayBalance,
           clientPL: bettorClientPL,
           balanceUpline: 0,
           sharePL: 0,
           plDownline: 0,
-          availableBalance: u.walletBalance || 0
+          exposure: activeExp > 0 ? -activeExp : 0,
+          availableBalance: Math.round((u.walletBalance || 0) * 100) / 100
         };
       }
 
@@ -391,26 +559,17 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
       return {
         ...u,
         downlineCount: countMap[u._id.toString()] || 0,
+        balance: Math.max(0, Math.round(((u.walletBalance || 0) - (u.credit || 0)) * 100) / 100),
         clientPL: clientPL,
         balanceUpline: settlementAvailableBalance,
         sharePL: clientPL,
         plDownline: clientPL,
+        exposure: 0,
         availableBalance: settlementAvailableBalance
       };
     });
 
-    // Build parent hierarchy breadcrumbs from targetParent back up to loggedInUser
-    const breadcrumbs = [];
-    let ancestor = targetParent;
-    while (ancestor) {
-      breadcrumbs.unshift({
-        username: ancestor.username,
-        role: ancestor.role,
-        _id: ancestor._id.toString()
-      });
-      if (ancestor._id.toString() === loggedInUser._id.toString()) break;
-      ancestor = ancestor.parentId ? await User.findById(ancestor.parentId).select('username role _id parentId').lean() : null;
-    }
+    const breadcrumbs = await buildBreadcrumbs();
 
     // Calculate parent's own Client P/L & Share P/L for the summary row
     let parentClientPL = 0;
@@ -439,12 +598,14 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
 
     // Return object with users list, target parent info and breadcrumbs
     res.json({
+      balancesIncluded: true,
       users: usersWithCountsAndPL,
       parentInfo: {
         username: targetParent.username,
         role: targetParent.role,
         _id: targetParent._id,
         credit: isSuperAdminRole(targetParent) ? 0 : (targetParent.credit || 0),
+        creditReceived: isSuperAdminRole(targetParent) ? 0 : (targetParent.credit || 0),
         walletBalance: getEffectiveWalletBalance(targetParent),
         share: targetParent.share || 0,
         clientPL: parentClientPL,
@@ -547,6 +708,12 @@ router.post('/load-balance', auth, isAuthorized, async (req, res) => {
       });
       await settlementTx.save();
     }
+
+    await Promise.all([
+      redisCache.invalidateDownlineCache(parent._id),
+      redisCache.invalidateUserWallet(target.username),
+      redisCache.invalidateUserWallet(parent.username)
+    ]);
 
     res.json({ success: true, newBalance: target.walletBalance, newCredit: target.credit, parentBalance: parent.walletBalance });
   } catch (err) {
@@ -681,6 +848,12 @@ router.post('/withdraw-balance', auth, isAuthorized, async (req, res) => {
       });
       await settlementTx.save();
     }
+    await Promise.all([
+      redisCache.invalidateDownlineCache(parent._id),
+      redisCache.invalidateUserWallet(target.username),
+      redisCache.invalidateUserWallet(parent.username)
+    ]);
+
     res.json({ success: true, newBalance: target.walletBalance, newCredit: target.credit, parentBalance: parent.walletBalance });
   } catch (err) {
     console.error(err);
@@ -807,6 +980,13 @@ router.post('/settle-account', auth, isAuthorized, async (req, res) => {
           { $inc: { walletBalance: parentWalletInc } },
           { new: true }
         );
+
+    await Promise.all([
+      redisCache.invalidateDownlineCache(directParent._id),
+      redisCache.invalidateDownlineCache(parent._id),
+      redisCache.invalidateUserWallet(target.username),
+      redisCache.invalidateUserWallet(directParent.username)
+    ]);
 
     res.json({
       success: true,
@@ -950,6 +1130,11 @@ router.post('/update-user', auth, isAuthorized, async (req, res) => {
       });
       downlineCount = resApply.count;
     }
+
+    await Promise.all([
+      redisCache.invalidateDownlineCache(target.parentId || parent._id),
+      redisCache.invalidateUserLimits(target.username)
+    ]);
 
     res.json({ 
       success: true, 
@@ -1167,6 +1352,8 @@ router.post('/toggle-status', auth, isAuthorized, async (req, res) => {
       await User.updateMany({ parentId: target._id }, { status: 'inactive' });
     }
 
+    await redisCache.invalidateAllDownlineCaches();
+
     res.json({ success: true, status: target.status });
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
@@ -1200,6 +1387,8 @@ router.delete('/remove-user/:username', auth, isAuthorized, async (req, res) => 
       // In production level, you can't just delete a master without handling the children.
       return res.status(400).json({ error: 'Cannot delete Master with active downline. Delete or reassign downline users first.' });
     }
+
+    await redisCache.invalidateDownlineCache(parent._id);
 
     res.json({ success: true, message: 'User permanently removed' });
   } catch (err) {
@@ -2614,7 +2803,7 @@ router.get('/match-exposure/:matchId', auth, isAuthorized, async (req, res) => {
     if (!parent) return res.status(404).json({ error: 'User not found' });
 
     const allowedUsernames = await getAllDescendantUsernames(parent);
-    let betQuery = { matchId: { $in: matchIdList }, status: { $in: ['MATCHED', 'pending', 'unmatched', 'won', 'lost', 'WIN', 'LOSE'] }, userId: { $in: allowedUsernames } };
+    let betQuery = { matchId: { $in: matchIdList }, status: { $in: ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched', 'won', 'lost', 'WIN', 'LOSE'] }, userId: { $in: allowedUsernames } };
 
     // 3. Get all MATCHED bets for this match
     const bets = await Bet.find(betQuery).lean();
@@ -2669,6 +2858,9 @@ router.get('/match-exposure/:matchId', auth, isAuthorized, async (req, res) => {
     });
 
     bets.forEach(b => {
+        if (['pending', 'unmatched', 'open'].includes(String(b.status || '').toLowerCase())) {
+            return;
+        }
         const { runner, odds, stake, type, userId, marketType } = b;
         const bettorDoc = userMap[userId];
         const netShare = getViewerNetShare(requester, bettorDoc, userMap);
@@ -2742,7 +2934,7 @@ router.get('/match-exposure/:matchId', auth, isAuthorized, async (req, res) => {
             createdAt: b.createdAt
         };
 
-        if (['pending', 'unmatched'].includes(String(b.status).toLowerCase())) {
+        if (['pending', 'unmatched', 'open'].includes(String(b.status).toLowerCase())) {
             openBets.push(item);
         } else {
             matchedBets.push(item);
@@ -2928,6 +3120,8 @@ router.post('/reset-all-accounts', auth, isAuthorized, async (req, res) => {
     await Bet.deleteMany({});
     if (CasinoBet) await CasinoBet.deleteMany({});
     if (TeenPattiBet) await TeenPattiBet.deleteMany({});
+
+    await redisCache.invalidateAllDownlineCaches();
 
     res.json({ 
       success: true, 

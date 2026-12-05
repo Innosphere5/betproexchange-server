@@ -176,7 +176,26 @@ test('Issue 3: Roanuz boundary runs display as "4" and "6" (never "4B"/"6B") and
     },
   };
 
-  const bbbSample = {
+  const bbb6Sample = {
+    data: {
+      over: {
+        index: { innings: 'a_1', over_number: 15 },
+        balls: [
+          { key: '1', overs: [14, 1], repr: 'r1', ball_type: 'normal', batsman: { runs: 1 }, team_score: { runs: 1 } },
+          { key: '2', overs: [14, 2], repr: 'b4', ball_type: 'normal', batsman: { runs: 4, is_four: true }, team_score: { runs: 4 } },
+          { key: '3', overs: [14, 3], repr: 'r0', ball_type: 'normal', batsman: { runs: 0 }, team_score: { runs: 0 } },
+          { key: '4', overs: [14, 4], repr: 'r1', ball_type: 'normal', batsman: { runs: 1 }, team_score: { runs: 1 } },
+          { key: '5', overs: [14, 5], repr: 'b6', ball_type: 'normal', batsman: { runs: 6, is_six: true }, team_score: { runs: 6 } },
+          { key: '6', overs: [14, 6], repr: 'r2', ball_type: 'normal', batsman: { runs: 2 }, team_score: { runs: 2 } },
+        ],
+      },
+    },
+  };
+
+  const parsed6 = parseRoanuzMatch(roanuzSample, bbb6Sample);
+  assert.deepEqual(parsed6.thisOver, ['1', '4', '0', '1', '6', '2']);
+
+  const bbb8Sample = {
     data: {
       over: {
         index: { innings: 'a_1', over_number: 15 },
@@ -194,10 +213,10 @@ test('Issue 3: Roanuz boundary runs display as "4" and "6" (never "4B"/"6B") and
     },
   };
 
-  const parsed = parseRoanuzMatch(roanuzSample, bbbSample);
+  const parsed = parseRoanuzMatch(roanuzSample, bbb8Sample);
   assert.ok(parsed.thisOver.length <= 6, `thisOver must have <= 6 balls, got ${parsed.thisOver.length}`);
   assert.equal(parsed.thisOver.some((b) => /\d+B/i.test(b)), false, 'No ball badge may contain B boundary suffix');
-  assert.ok(parsed.thisOver.includes('4') && parsed.thisOver.includes('6'));
+  assert.ok(parsed.thisOver.includes('6'));
 });
 
 // ── Issue 4: Live Oddspapi Pipeline Reaches 100+ When Heavy Favourite Leads ────
