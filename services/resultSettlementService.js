@@ -11,6 +11,76 @@ const supabaseService = require('./supabaseService');
  * (all required innings completed & official winner/result recorded).
  * Oddspapi frequently flags live matches as statusId=2 ("Finished") mid-innings, during breaks, or at Stumps.
  */
+async function verifyMatchCompletionWithSportmonks(dbMatch, apiMatch) {
+    try {
+        if (process.env.SPORTMONKS_ENABLED === 'false' || String(process.env.SCORE_PROVIDER_MODE || '').toLowerCase().trim() === 'roanuz') {
+            return { known: false, confirmedCompleted: false };
+        }
+        const poolClient = require('./sportmonksPoolClient');
+        if (!poolClient?.slots?.length) {
+            return { known: false, confirmedCompleted: false };
+        }
+        const { parseSportmonksFixture } = require('./sportmonksScoreService');
+        const teamA = dbMatch?.teamA || apiMatch?.participants?.participant1Name || '';
+        const teamB = dbMatch?.teamB || apiMatch?.participants?.participant2Name || '';
+        const norm = (s) => String(s || '').toLowerCase()
+            .replace(/\b(women|w|team|cricket|national|men|xi)\b/g, '')
+            .replace(/[^a-z0-9]/g, '');
+        const nA = norm(teamA);
+        const nB = norm(teamB);
+
+        let fixture = null;
+        if (dbMatch?.sportmonksFixtureId) {
+            fixture = await poolClient.getFixtureById(dbMatch.sportmonksFixtureId).catch(() => null);
+        }
+
+        if (!fixture && nA && nB) {
+            const targetDate = dbMatch?.startTime
+                ? new Date(dbMatch.startTime).toISOString().slice(0, 10)
+                : new Date().toISOString().slice(0, 10);
+            const dayFixtures = await poolClient.getFixturesByDate(targetDate).catch(() => []);
+            if (Array.isArray(dayFixtures)) {
+                fixture = dayFixtures.find((f) => {
+                    const fA = norm(f.localteam?.name);
+                    const fB = norm(f.visitorteam?.name);
+                    return (fA === nA && fB === nB) || (fA === nB && fB === nA);
+                }) || null;
+                if (fixture?.id) {
+                    const detailed = await poolClient.getFixtureById(fixture.id).catch(() => null);
+                    if (detailed) fixture = detailed;
+                }
+            }
+        }
+
+        if (!fixture) {
+            return { known: false, confirmedCompleted: false };
+        }
+
+        const parsed = parseSportmonksFixture(fixture, dbMatch);
+        if (!parsed) {
+            return { known: false, confirmedCompleted: false };
+        }
+
+        const smStatus = String(fixture.status || '').toLowerCase();
+        const isFinished = parsed.status === 'completed';
+        if (!isFinished) {
+            return { known: true, confirmedCompleted: false, sportmonksFixtureId: fixture.id, rzStatus: smStatus, rzPlayStatus: parsed.status };
+        }
+
+        return {
+            known: true,
+            confirmedCompleted: true,
+            sportmonksFixtureId: fixture.id,
+            winningTeam: parsed.winner || 'VOID',
+            rzStatus: smStatus,
+            rzPlayStatus: 'completed',
+        };
+    } catch (err) {
+        console.warn('[ResultSettlement] Sportmonks fallback completion check warning:', err.message);
+        return { known: false, confirmedCompleted: false };
+    }
+}
+
 async function verifyMatchCompletionWithRoanuz(dbMatch, apiMatch, cachedFixturesData = null) {
     try {
         const roanuzClient = require('./roanuzClient');
@@ -57,13 +127,13 @@ async function verifyMatchCompletionWithRoanuz(dbMatch, apiMatch, cachedFixtures
         }
 
         if (!matchKey) {
-            return { known: false, confirmedCompleted: false };
+            return await verifyMatchCompletionWithSportmonks(dbMatch, apiMatch);
         }
 
         const detail = await roanuzClient.getMatch(matchKey).catch(() => null);
         const data = detail?.data;
         if (!data) {
-            return { known: false, confirmedCompleted: false };
+            return await verifyMatchCompletionWithSportmonks(dbMatch, apiMatch);
         }
 
         const rzStatus = String(data.status || '').toLowerCase();
@@ -90,7 +160,7 @@ async function verifyMatchCompletionWithRoanuz(dbMatch, apiMatch, cachedFixtures
         return { known: true, confirmedCompleted: true, roanuzKey: matchKey, winningTeam, rzStatus, rzPlayStatus };
     } catch (err) {
         console.warn('[ResultSettlement] Roanuz completion verification warning:', err.message);
-        return { known: false, confirmedCompleted: false };
+        return await verifyMatchCompletionWithSportmonks(dbMatch, apiMatch);
     }
 }
 

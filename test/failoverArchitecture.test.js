@@ -228,10 +228,89 @@ test('SupabaseService: Automatic failover to Secondary DB when Primary is full /
   assert.equal(fetchedNew.source, 'supabase:secondary');
 });
 
-test('Environment wiring: Roanuz-exclusive mode & Dual Supabase nodes loaded', () => {
+test('ScoreProviderManager crash-safe same-tick failover when Roanuz throws unexpectedly', async () => {
+  const smCache = new Map([
+    ['m_throw', { matchId: 'm_throw', teamA_runs: '188/4', overs: '19.2', status: 'live', lastUpdated: new Date() }]
+  ]);
+  let smSynced = 0;
+
+  const mockRzService = {
+    memoryCache: new Map(),
+    lastSyncOk: true,
+    lastSyncErrorStatus: null,
+    async syncLiveScores() {
+      const err = new Error('Too Many Requests');
+      err.response = { status: 429 };
+      throw err;
+    },
+    async getLiveScore() { return null; },
+    async getLiveScoreForMatch() { return null; },
+  };
+  const mockSmService = {
+    memoryCache: smCache,
+    async syncLiveScores() { smSynced += 1; return 1; },
+    async getLiveScore(id) { return smCache.get(id) || null; },
+    async getLiveScoreForMatch(m) { return smCache.get(m.matchId) || null; },
+  };
+
+  const prevMode = process.env.SCORE_PROVIDER_MODE;
+  process.env.SCORE_PROVIDER_MODE = 'auto';
+  try {
+    const mgr = new ScoreProviderManager({
+      roanuz: mockRzService,
+      roanuzClient: { authBackoffUntil: 0 },
+      sportmonks: mockSmService,
+      poolClient: { slots: [{ label: 'Key-1' }] },
+      MatchModel: { db: { readyState: 0 } },
+    });
+
+    const count = await mgr.syncOnce(null);
+    assert.equal(count, 1);
+    assert.equal(smSynced, 1);
+    assert.equal(mgr.activeProvider, 'sportmonks');
+    assert.equal(mgr.failoverCount, 1);
+
+    const score = await mgr.getLiveScore('m_throw');
+    assert.equal(score.teamA_runs, '188/4');
+  } finally {
+    if (prevMode === undefined) delete process.env.SCORE_PROVIDER_MODE;
+    else process.env.SCORE_PROVIDER_MODE = prevMode;
+  }
+});
+
+test('SportmonksPoolClient returns stale cache immediately (<150ms) when keys are in long cooldown', async () => {
+  const poolClient = require('../services/sportmonksPoolClient');
+  const ep = 'livescores_test_nonblocking';
+  const params = { include: 'runs' };
+  const cacheKey = `${ep}|${JSON.stringify(params)}`;
+  const sentinel = [{ id: 999, note: 'cached_live' }];
+
+  const savedStates = poolClient.slots.map(s => ({ slot: s, coolingUntil: s.coolingUntil }));
+  poolClient.staleCache.set(cacheKey, { data: sentinel, savedAt: Date.now() - 1000 });
+  for (const s of poolClient.slots) {
+    s.coolingUntil = Date.now() + 60000; // simulate 60s 429 cooldown
+  }
+
+  try {
+    const t0 = Date.now();
+    const res = await poolClient.request(ep, params);
+    const elapsed = Date.now() - t0;
+    assert.deepEqual(res, sentinel);
+    assert.ok(elapsed < 150, `Expected non-blocking stale return (<150ms), got ${elapsed}ms`);
+  } finally {
+    poolClient.staleCache.delete(cacheKey);
+    for (const item of savedStates) {
+      item.slot.coolingUntil = item.coolingUntil;
+    }
+  }
+});
+
+test('Environment wiring: Auto Roanuz->Sportmonks failover mode & Dual Supabase nodes loaded', () => {
   const realScoreMgr = require('../services/scoreProviderManager');
-  assert.equal(realScoreMgr._getMode(), 'roanuz', 'ScoreProviderManager must default to Roanuz exclusive mode');
-  assert.equal(realScoreMgr._hasSportmonksKeys(), false, 'Sportmonks must be disabled in Roanuz-only mode');
+  const poolClient = require('../services/sportmonksPoolClient');
+  assert.equal(realScoreMgr._getMode(), 'auto', 'ScoreProviderManager must default to auto failover mode');
+  assert.equal(realScoreMgr._hasSportmonksKeys(), true, 'Sportmonks fallback keys must be enabled and loaded');
+  assert.ok(poolClient.slots.length >= 1, 'SportmonksPoolClient must load at least 1 active API key slot');
   assert.equal(realSupabaseService.nodes.length, 2, 'SupabaseService must load Primary and Secondary DB nodes');
   assert.equal(realSupabaseService.nodes[0].name, 'primary');
   assert.equal(realSupabaseService.nodes[1].name, 'secondary');

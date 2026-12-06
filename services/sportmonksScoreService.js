@@ -526,6 +526,7 @@ class SportmonksScoreService {
    * Schedule a debounced MongoDB write.
    */
   _scheduledDbWrite(matchId, payload) {
+    if (Match.db?.readyState !== 1) return;
     const existing = this.dbWritePending.get(matchId);
     if (existing) {
       existing.payload = { ...existing.payload, ...payload };
@@ -533,12 +534,14 @@ class SportmonksScoreService {
     }
     const timer = setTimeout(async () => {
       this.dbWritePending.delete(matchId);
+      if (Match.db?.readyState !== 1) return;
       try {
         await Match.updateOne({ matchId }, { $set: payload });
       } catch (err) {
         console.error(`[Sportmonks] DB write error for ${matchId}:`, err.message);
       }
     }, this.DB_WRITE_DEBOUNCE_MS);
+    if (typeof timer.unref === 'function') timer.unref();
     this.dbWritePending.set(matchId, { payload, timer });
   }
 
@@ -551,6 +554,7 @@ class SportmonksScoreService {
       clearTimeout(existing.timer);
       this.dbWritePending.delete(matchId);
     }
+    if (Match.db?.readyState !== 1) return;
     await Match.updateOne({ matchId }, { $set: payload });
   }
 
@@ -559,6 +563,7 @@ class SportmonksScoreService {
    * (supports reissued Oddspapi fixtures & cross-provider linking + false-completion reopening).
    */
   async findMatchesInDb(fixture) {
+    if (Match.db?.readyState !== 1) return [];
     const fixtureIdNum = fixture.id;
     const fixtureIdStr = String(fixture.id);
     const seenIds = new Set();
@@ -645,6 +650,7 @@ class SportmonksScoreService {
   /** Check pre-match toss declarations (15s cadence within +-45m of startTime) */
   async _checkPreMatchToss(getTodayFixtures) {
     try {
+      if (Match.db?.readyState !== 1) return;
       const nowMs = Date.now();
       const windowStart = new Date(nowMs - 45 * 60 * 1000);
       const windowEnd = new Date(nowMs + 45 * 60 * 1000);
@@ -820,9 +826,12 @@ class SportmonksScoreService {
       };
 
       // Pre-match toss auto-detection (mirrors Roanuz 15s pre-toss monitor)
-      await this._checkPreMatchToss(getTodayFixtures);
+      const dbReady = Match.db?.readyState === 1;
+      if (dbReady) {
+        await this._checkPreMatchToss(getTodayFixtures);
+      }
 
-      const liveDbMatches = await Match.find({ status: 'live' });
+      const liveDbMatches = dbReady ? await Match.find({ status: 'live' }) : [];
 
       for (const dbM of liveDbMatches) {
         let fId = dbM.sportmonksFixtureId;
@@ -882,26 +891,30 @@ class SportmonksScoreService {
         if (targetMatches.length === 0) {
           const baseParsed = parseSportmonksFixture(fixture, null);
           if (!baseParsed) continue;
-          try {
-            const created = await Match.create({
-              matchId: String(fixture.id),
-              sportmonksFixtureId: fixture.id,
-              teamA: baseParsed.teamA,
-              teamB: baseParsed.teamB,
-              league: baseParsed.league,
-              format: baseParsed.format,
-              isTestMatch: baseParsed.format === 'TEST',
-              startTime: new Date(fixture.starting_at || Date.now()),
-              status: baseParsed.status,
-              sportKey: 'cricket_international',
-              tossMarketStatus: 'CLOSED',
-              lastUpdated: new Date()
-            });
-            targetMatches = [created];
-            console.log(`[Sportmonks] 🏏 Auto-created LIVE match: ${created.teamA} v ${created.teamB} (ID: ${created.matchId})`);
-          } catch (createErr) {
-            const existing = await Match.findOne({ matchId: String(fixture.id) });
-            if (existing) targetMatches = [existing];
+          if (!dbReady) {
+            targetMatches = [null];
+          } else {
+            try {
+              const created = await Match.create({
+                matchId: String(fixture.id),
+                sportmonksFixtureId: fixture.id,
+                teamA: baseParsed.teamA,
+                teamB: baseParsed.teamB,
+                league: baseParsed.league,
+                format: baseParsed.format,
+                isTestMatch: baseParsed.format === 'TEST',
+                startTime: new Date(fixture.starting_at || Date.now()),
+                status: baseParsed.status,
+                sportKey: 'cricket_international',
+                tossMarketStatus: 'CLOSED',
+                lastUpdated: new Date()
+              });
+              targetMatches = [created];
+              console.log(`[Sportmonks] 🏏 Auto-created LIVE match: ${created.teamA} v ${created.teamB} (ID: ${created.matchId})`);
+            } catch (createErr) {
+              const existing = await Match.findOne({ matchId: String(fixture.id) }).catch(() => null);
+              targetMatches = existing ? [existing] : [null];
+            }
           }
         }
 
@@ -1101,11 +1114,17 @@ class SportmonksScoreService {
               try {
                 const fancyMarketsService = require('./fancyMarketsService');
                 fancyMarketsService.handleLiveMatchOdds(matchDbId, this.io);
+                const oddsApiLiveService = require('./oddsApiLiveService');
                 if (
                   parsed.status === 'live' &&
-                  (!matchInDb?.backOddsA || !matchInDb?.backOddsB || matchInDb?.bookmaker === 'synthetic-implied' || (parsed.format === 'TEST' && !matchInDb?.backOddsDraw))
+                  (
+                    !matchInDb?.backOddsA ||
+                    !matchInDb?.backOddsB ||
+                    matchInDb?.bookmaker === 'synthetic-implied' ||
+                    (parsed.format === 'TEST' && !matchInDb?.backOddsDraw) ||
+                    !oddsApiLiveService.hasFreshExchangeQuotes(matchDbId)
+                  )
                 ) {
-                  const oddsApiLiveService = require('./oddsApiLiveService');
                   oddsApiLiveService.syncSyntheticOddsForMatch(matchDbId, this.io).catch(() => {});
                 }
               } catch (_) {}

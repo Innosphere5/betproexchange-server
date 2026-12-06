@@ -895,19 +895,13 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Capture uncaught exceptions to prevent silent crashes
+// Capture uncaught exceptions & unhandled rejections cleanly without crashing the deployment process
 process.on('uncaughtException', (err) => {
-  console.error('💥 UNCAUGHT EXCEPTION:', err);
-  if (!process.env.VERCEL) {
-    process.exit(1);
-  }
+  console.error('💥 UNCAUGHT EXCEPTION (kept server alive):', err?.stack || err?.message || err);
 });
 
 process.on('unhandledRejection', (err) => {
-  console.error('💥 UNHANDLED REJECTION:', err);
-  if (!process.env.VERCEL) {
-    process.exit(1);
-  }
+  console.error('💥 UNHANDLED REJECTION (kept server alive):', err?.stack || err?.message || err);
 });
 
 module.exports = app;

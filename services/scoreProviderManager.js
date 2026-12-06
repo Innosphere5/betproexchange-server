@@ -53,9 +53,9 @@ class ScoreProviderManager {
     if (this._explicitMode) return this._explicitMode;
     if (this._hasInjectedFailoverDeps) return 'auto';
     if (process.env.SPORTMONKS_ENABLED === 'false') return 'roanuz';
-    const mode = String(process.env.SCORE_PROVIDER_MODE || 'roanuz').toLowerCase().trim();
-    if (mode === 'sportmonks' || mode === 'auto') return mode;
-    return 'roanuz';
+    const mode = String(process.env.SCORE_PROVIDER_MODE || 'auto').toLowerCase().trim();
+    if (mode === 'roanuz' || mode === 'sportmonks' || mode === 'auto') return mode;
+    return 'auto';
   }
 
   _initialProvider() {
@@ -70,10 +70,13 @@ class ScoreProviderManager {
   }
 
   _isHardRoanuzFailure(status, errCode = null, errMsg = null) {
-    if (status === 401 || status === 402 || status === 403 || status === 429) return true;
+    if (status === 401 || status === 402 || status === 403 || status === 429 || (status >= 500 && status < 600)) return true;
+    const msg = String(errMsg || this.roanuzClient?.lastErrorMessage || '').toLowerCase();
+    if (msg.includes('429') || msg.includes('rate limit') || msg.includes('too many requests') || msg.includes('quota')) {
+      return true;
+    }
     if (status === 400) {
       const code = String(errCode || this.roanuzClient?.lastErrorCode || '').toUpperCase();
-      const msg = String(errMsg || this.roanuzClient?.lastErrorMessage || '').toLowerCase();
       if (code.startsWith('A-400') || msg.includes('project key') || msg.includes('invalid') || msg.includes('auth')) {
         return true;
       }
@@ -105,6 +108,21 @@ class ScoreProviderManager {
       if (this.MatchModel?.db?.readyState !== 1) return 0;
       return await this.MatchModel.countDocuments({ status: 'live' });
     } catch (_) {
+      return 0;
+    }
+  }
+
+  async _runRoanuzSync(io) {
+    try {
+      const count = await this.roanuz.syncLiveScores(io);
+      return Number(count) || 0;
+    } catch (err) {
+      if (this.roanuz) {
+        this.roanuz.lastSyncOk = false;
+        this.roanuz.lastSyncError = err.message;
+        if (err.response?.status) this.roanuz.lastSyncErrorStatus = err.response.status;
+      }
+      console.error('[ScoreFailover] ⚠️ Roanuz sync threw exception:', err.message);
       return 0;
     }
   }
@@ -146,7 +164,7 @@ class ScoreProviderManager {
         if (this.activeProvider !== 'roanuz') {
           this._switchProvider('roanuz', 'SCORE_PROVIDER_MODE=roanuz');
         }
-        const rzCount = await this.roanuz.syncLiveScores(this.io);
+        const rzCount = await this._runRoanuzSync(this.io);
         if (this.roanuz.lastSyncOk !== false) {
           this.roanuzConsecutiveFailures = 0;
           this.lastRoanuzSuccessAt = now;
@@ -165,7 +183,7 @@ class ScoreProviderManager {
           return await this._runSportmonksSync(this.io);
         }
 
-        const rzCount = await this.roanuz.syncLiveScores(this.io);
+        const rzCount = await this._runRoanuzSync(this.io);
 
         if (this.roanuz.lastSyncOk !== false) {
           this.roanuzConsecutiveFailures = 0;
@@ -225,7 +243,7 @@ class ScoreProviderManager {
 
       if (canProbeRecovery) {
         this.lastRecoveryProbeAt = now;
-        const rzCount = await this.roanuz.syncLiveScores(this.io);
+        const rzCount = await this._runRoanuzSync(this.io);
         if (this.roanuz.lastSyncOk !== false) {
           this.roanuzConsecutiveFailures = 0;
           this.coverageGapCount = 0;
@@ -271,6 +289,7 @@ class ScoreProviderManager {
           scheduleNext(this.pollIntervalIdle);
         }
       }, delayMs);
+      if (typeof this.timer.unref === 'function') this.timer.unref();
     };
 
     this.syncOnce(io)

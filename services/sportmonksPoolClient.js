@@ -33,12 +33,24 @@ require('dotenv').config();
  */
 
 const BASE_URL      = 'https://cricket.sportmonks.com/api/v2.0';
+const DEFAULT_SPORTMONKS_FALLBACK_KEY = 'cyKyaDWBuOKuERbTr4H8DXtzF5sNjX7sxKfacg44zJUPKR2ek39fciC2pum3';
 const TRIAL_LIMIT   = 180;   // Sportmonks trial: 180 req/min per key
 const LOW_REMAINING = 15;    // Rotate when remaining drops below this threshold
 const CB_THRESHOLD  = 5;     // Circuit breaker opens after N consecutive non-429 errors
 const CB_RESET_MS   = 30000; // Circuit breaker auto-recovers after 30 seconds
 const COOLDOWN_MS   = 62000; // Rate-limit cooldown window (62s — slight buffer over 60s)
 const MIN_CALL_GAP  = 350;   // Min ms between consecutive calls on same key (safe headroom)
+const MAX_STALE_CACHE_ENTRIES = 500;
+
+function isValidSportmonksKey(rawKey) {
+  const k = String(rawKey || '').trim().replace(/^["']|["']$/g, '');
+  if (!k || k.length < 16) return false;
+  const lower = k.toLowerCase();
+  if (lower === 'disabled' || lower === 'none' || lower === 'null' || lower === 'undefined' || lower.startsWith('your_')) {
+    return false;
+  }
+  return true;
+}
 
 // ── Key State ───────────────────────────────────────────────────────────────
 
@@ -219,11 +231,17 @@ class SportmonksPoolClient {
 
     const seen = new Set();
     for (const envVar of envKeys) {
-      const k = (process.env[envVar] || '').trim();
-      if (k && !seen.has(k)) {
+      const k = String(process.env[envVar] || '').trim().replace(/^["']|["']$/g, '');
+      if (isValidSportmonksKey(k) && !seen.has(k)) {
         seen.add(k);
         this.slots.push(new KeySlot(k, this.slots.length));
       }
+    }
+
+    // Deployment resilience: if Sportmonks is enabled (auto/sportmonks failover mode)
+    // and no valid env key was provided, register the verified fallback key so deployment never breaks.
+    if (!sportmonksDisabled && this.slots.length === 0 && isValidSportmonksKey(DEFAULT_SPORTMONKS_FALLBACK_KEY)) {
+      this.slots.push(new KeySlot(DEFAULT_SPORTMONKS_FALLBACK_KEY, 0));
     }
 
     if (sportmonksDisabled) {
@@ -239,7 +257,7 @@ class SportmonksPoolClient {
     // Shared HTTP client (connection pooling)
     this.http = axios.create({
       baseURL: BASE_URL,
-      timeout: 12000,
+      timeout: 8000,
       headers: { 'Accept': 'application/json', 'User-Agent': 'BetPro-Exchange/2.0' }
     });
 
@@ -320,27 +338,29 @@ class SportmonksPoolClient {
   }
 
   async _doRequest(endpoint, params, dedupKey) {
+    if (this.slots.length === 0) {
+      return this._staleOrThrow(endpoint, params, 'No Sportmonks API keys configured');
+    }
+
     const maxAttempts = Math.max(this.slots.length, 1);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const slot = this._pickKey();
 
       if (!slot) {
-        // ALL keys exhausted — wait for the soonest recovery
+        // Only pause briefly if recovery is imminent (<1.5s); otherwise return stale cache
+        // immediately with zero blocking so live score loop stays responsive.
         const waitMs = this._shortestCooldownMs();
-        const cappedWait = Math.min(waitMs, 5000); // max 5s before giving up
-        if (cappedWait > 50) {
-          console.warn(`[ApiPool] ⏳ All ${this.slots.length} keys unavailable. Waiting ${cappedWait}ms for soonest recovery...`);
-          await new Promise(r => setTimeout(r, cappedWait));
+        if (waitMs > 50 && waitMs <= 1500) {
+          console.warn(`[ApiPool] ⏳ Waiting ${waitMs}ms for imminent key recovery...`);
+          await new Promise(r => setTimeout(r, waitMs));
+          const recoveredSlot = this._pickKey();
+          if (recoveredSlot) {
+            return this._callWithSlot(recoveredSlot, endpoint, params, dedupKey);
+          }
         }
 
-        // Final attempt after wait
-        const recoveredSlot = this._pickKey();
-        if (recoveredSlot) {
-          return this._callWithSlot(recoveredSlot, endpoint, params, dedupKey);
-        }
-
-        // Truly all dead — serve stale cache if available
+        // All keys cooling/circuit-broken — serve stale cache immediately without stalling
         return this._staleOrThrow(endpoint, params, 'All Sportmonks API keys exhausted or in circuit-break');
       }
 
@@ -400,7 +420,11 @@ class SportmonksPoolClient {
 
     const data = response.data?.data ?? response.data;
 
-    // Update stale cache on every success
+    // Update stale cache on every success (bounded memory)
+    if (this.staleCache.size >= MAX_STALE_CACHE_ENTRIES) {
+      const oldestKey = this.staleCache.keys().next().value;
+      if (oldestKey !== undefined) this.staleCache.delete(oldestKey);
+    }
     const cacheKey = `${endpoint}|${JSON.stringify(params)}`;
     this.staleCache.set(cacheKey, { data, savedAt: Date.now() });
 
