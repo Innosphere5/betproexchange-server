@@ -33,6 +33,8 @@ class UpstashRedisCache {
     this.restEnabled = false;
     this.fallbackCache = new Map(); // L1 In-Memory Cache (sub-millisecond)
     this.downlineCacheKeys = new Set();
+    this.reportCacheKeys = new Set();
+    this.authCacheKeys = new Set();
 
     // Stats
     this.stats = { hits: 0, misses: 0, sets: 0, errors: 0 };
@@ -354,6 +356,58 @@ class UpstashRedisCache {
   async invalidateAllDownlineCaches() {
     const keys = Array.from(this.downlineCacheKeys);
     this.downlineCacheKeys.clear();
+    if (keys.length > 0) {
+      await Promise.all(keys.map((k) => this.del(k)));
+    }
+  }
+
+  // ─── Auth Credential Cache DB (Instant Login <1ms) ────────────────────
+
+  async setAuthUser(username, authData, ttlMs = 24 * 60 * 60 * 1000) {
+    if (!username || !authData) return false;
+    const key = `bpx:auth:user:${String(username).toLowerCase().trim()}`;
+    this.authCacheKeys.add(key);
+    return this.set(key, authData, ttlMs);
+  }
+
+  async getAuthUser(username) {
+    if (!username) return null;
+    const key = `bpx:auth:user:${String(username).toLowerCase().trim()}`;
+    return this.get(key);
+  }
+
+  async invalidateAuthUser(username) {
+    if (!username) return;
+    const key = `bpx:auth:user:${String(username).toLowerCase().trim()}`;
+    this.authCacheKeys.delete(key);
+    return this.del(key);
+  }
+
+  async invalidateAllAuthUsers() {
+    const keys = Array.from(this.authCacheKeys);
+    this.authCacheKeys.clear();
+    if (keys.length > 0) {
+      await Promise.all(keys.map((k) => this.del(k)));
+    }
+  }
+
+  // ─── Final Sheet / Daily Report Cache DB (Instant Report UI) ───────────
+
+  async setReportData(reportKey, data, ttlMs = 5 * 60 * 1000) {
+    if (!reportKey) return false;
+    const key = `bpx:report:${String(reportKey)}`;
+    this.reportCacheKeys.add(key);
+    return this.set(key, data, ttlMs);
+  }
+
+  async getReportData(reportKey) {
+    if (!reportKey) return null;
+    return this.get(`bpx:report:${String(reportKey)}`);
+  }
+
+  async invalidateAllReportCaches() {
+    const keys = Array.from(this.reportCacheKeys);
+    this.reportCacheKeys.clear();
     if (keys.length > 0) {
       await Promise.all(keys.map((k) => this.del(k)));
     }

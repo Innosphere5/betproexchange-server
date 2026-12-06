@@ -6,6 +6,8 @@ const User = require('../models/User');
 const auth = require('../middleware/auth');
 const { getEffectiveWalletBalance, isSuperAdminRole } = require('../utils/superAdminWallet');
 const userCreationPipeline = require('../services/userCreationPipeline');
+const authCacheService = require('../services/authCacheService');
+const reportCacheService = require('../services/reportCacheService');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'a7df1cecb1c78b4b7bab8261102f22ab98715c8877cccacc392786588d189e15';
 const SESSION_TTL_SECONDS = 30 * 60; // 30 minutes absolute session lifetime
@@ -33,6 +35,8 @@ router.post('/register', async (req, res) => {
 
     await user.save();
 
+    authCacheService.cacheUserAuth(user, password).catch(() => {});
+
     const payload = { userId: user.username, role: user.role };
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: SESSION_TTL_STR });
     const expiresAt = Date.now() + SESSION_TTL_SECONDS * 1000;
@@ -44,7 +48,7 @@ router.post('/register', async (req, res) => {
   }
 });
 
-// Login User
+// Login User (Cache-DB-first <1ms credential verification + instant workspace pre-warm)
 router.post('/login', async (req, res) => {
   try {
     const { username, password } = req.body || {};
@@ -52,26 +56,33 @@ router.post('/login', async (req, res) => {
       return res.status(400).json({ error: 'Username and password are required' });
     }
 
-    // Case-insensitive lookup with regex-escaping + cache-first fallback for newly queued accounts
-    const safeUsername = String(username).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    let user = await User.findOne({ username: { $regex: new RegExp(`^${safeUsername}$`, 'i') } });
-    if (!user) {
-      user = await userCreationPipeline.getCachedUser(username);
-    }
-    if (!user) return res.status(400).json({ error: 'Invalid credentials' });
-
-    if (user.status === 'inactive') {
-      return res.status(403).json({ error: 'Account is inactive. Please contact support.' });
+    const authResult = await authCacheService.verifyAndResolveUser(username, password, { User });
+    if (!authResult.ok) {
+      return res.status(authResult.status || 400).json({ error: authResult.error || 'Invalid credentials' });
     }
 
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) return res.status(400).json({ error: 'Invalid credentials' });
-
+    const user = authResult.user;
     const payload = { userId: user.username, role: user.role };
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: SESSION_TTL_STR });
     const expiresAt = Date.now() + SESSION_TTL_SECONDS * 1000;
 
-    res.json({ token, expiresAt, user: { username: user.username, balance: getEffectiveWalletBalance(user), settings: user.settings, role: user.role, share: user.share || 0 } });
+    // Non-blocking background workspace pre-warm so Accounts, Final Sheet & Daily Report are ready immediately
+    setImmediate(() => {
+      reportCacheService.warmAdminWorkspace(user).catch(() => {});
+    });
+
+    res.json({
+      token,
+      expiresAt,
+      cachedAuth: authResult.source !== 'db-warmed',
+      user: {
+        username: user.username,
+        balance: getEffectiveWalletBalance(user),
+        settings: user.settings,
+        role: user.role,
+        share: user.share || 0
+      }
+    });
   } catch (err) {
     console.error('Login error:', err);
     res.status(500).json({ error: 'Server error' });
@@ -115,6 +126,8 @@ router.post('/change-password', auth, async (req, res) => {
     const salt = await bcrypt.genSalt(10);
     user.password = await bcrypt.hash(newPassword, salt);
     await user.save();
+
+    await authCacheService.cacheUserAuth(user, newPassword).catch(() => {});
 
     res.json({ success: true, message: 'Password changed successfully' });
   } catch (err) {

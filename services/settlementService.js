@@ -280,6 +280,14 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
 
         console.log(`[SETTLEMENT] Finished resolving ${activeBets.length} bets (${groupedBets.size} net market group(s)) for matchId: ${matchId}`);
 
+        try {
+            const redisCache = require('./upstashRedisCache');
+            await Promise.all([
+                redisCache.invalidateAllDownlineCaches(),
+                redisCache.invalidateAllReportCaches()
+            ]);
+        } catch (_) {}
+
         if (settledForArchive.length > 0) {
             supabaseService.archiveSettledBets(settledForArchive).catch(() => {});
         }

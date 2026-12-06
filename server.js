@@ -211,6 +211,10 @@ const connectDB = () => {
       require('./models/CasinoRound').syncIndexes().catch(() => {});
       require('./models/TeenPattiHand').syncIndexes().catch(() => {});
 
+      // Pre-warm all user credentials into Auth Cache DB in background for <1ms instant login
+      const authCacheService = require('./services/authCacheService');
+      authCacheService.warmAllUsersAuthCache().catch(() => {});
+
       // Only run polling loops and background jobs when not in a serverless environment (e.g. Vercel)
       if (!process.env.VERCEL) {
         // Initial fetch

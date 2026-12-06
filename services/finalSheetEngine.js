@@ -14,12 +14,13 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false) {
   const uniqueUsernamesFromTxs = [...new Set(txs.map(tx => tx.downline || tx.bettor).filter(Boolean))];
   const allUsernamesToLoad = [...new Set([...uniqueBettorNames, ...uniqueUsernamesFromTxs, currentUser.username])];
 
-  const uniqueUsersInDb = await User.find({ username: { $in: allUsernamesToLoad } }).lean();
+  const USER_PROJECTION = '_id username role share parentId status';
+  const uniqueUsersInDb = await User.find({ username: { $in: allUsernamesToLoad } }).select(USER_PROJECTION).lean();
 
   let allUsersInDb = [];
   let parentsToFetch = [currentUser._id];
   while (parentsToFetch.length > 0) {
-    const children = await User.find({ parentId: { $in: parentsToFetch } }).lean();
+    const children = await User.find({ parentId: { $in: parentsToFetch } }).select(USER_PROJECTION).lean();
     if (!children || children.length === 0) break;
     allUsersInDb.push(...children);
     parentsToFetch = children.map(c => c._id);
@@ -39,7 +40,7 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false) {
     .filter(pid => pid && !userMap[pid.toString()]);
 
   while (missingParentIds.length > 0) {
-    const fetchedAncestors = await User.find({ _id: { $in: missingParentIds } }).lean();
+    const fetchedAncestors = await User.find({ _id: { $in: missingParentIds } }).select(USER_PROJECTION).lean();
     missingParentIds = [];
     fetchedAncestors.forEach(a => {
       if (a) {

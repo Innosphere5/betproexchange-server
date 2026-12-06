@@ -33,6 +33,8 @@ const {
 } = require('../utils/superAdminWallet');
 const userCreationPipeline = require('../services/userCreationPipeline');
 const redisCache = require('../services/upstashRedisCache');
+const authCacheService = require('../services/authCacheService');
+const { getCachedFinalSheet, getCachedDailyReport } = require('../services/reportCacheService');
 const { computeGroupExposure, getExposureGroup } = require('../services/exposureEngine');
 
 // Helper to reliably find a user from JWT req.user payload across username casing or ID
@@ -260,7 +262,11 @@ router.post('/create-user', auth, isAuthorized, async (req, res) => {
       syncProfitLimitFn: syncUserProfitLimitRecord,
     });
 
-    await redisCache.invalidateDownlineCache(parent._id);
+    await Promise.all([
+      redisCache.invalidateDownlineCache(parent._id),
+      redisCache.invalidateAllReportCaches(),
+      authCacheService.cacheUserAuth(cachedUser, password).catch(() => {})
+    ]);
 
     res.json({
       success: true,
@@ -711,6 +717,7 @@ router.post('/load-balance', auth, isAuthorized, async (req, res) => {
 
     await Promise.all([
       redisCache.invalidateDownlineCache(parent._id),
+      redisCache.invalidateAllReportCaches(),
       redisCache.invalidateUserWallet(target.username),
       redisCache.invalidateUserWallet(parent.username)
     ]);
@@ -850,6 +857,7 @@ router.post('/withdraw-balance', auth, isAuthorized, async (req, res) => {
     }
     await Promise.all([
       redisCache.invalidateDownlineCache(parent._id),
+      redisCache.invalidateAllReportCaches(),
       redisCache.invalidateUserWallet(target.username),
       redisCache.invalidateUserWallet(parent.username)
     ]);
@@ -984,6 +992,7 @@ router.post('/settle-account', auth, isAuthorized, async (req, res) => {
     await Promise.all([
       redisCache.invalidateDownlineCache(directParent._id),
       redisCache.invalidateDownlineCache(parent._id),
+      redisCache.invalidateAllReportCaches(),
       redisCache.invalidateUserWallet(target.username),
       redisCache.invalidateUserWallet(directParent.username)
     ]);
@@ -1133,7 +1142,9 @@ router.post('/update-user', auth, isAuthorized, async (req, res) => {
 
     await Promise.all([
       redisCache.invalidateDownlineCache(target.parentId || parent._id),
-      redisCache.invalidateUserLimits(target.username)
+      redisCache.invalidateAllReportCaches(),
+      redisCache.invalidateUserLimits(target.username),
+      authCacheService.invalidateAuthUser(target.username).catch(() => {})
     ]);
 
     res.json({ 
@@ -1352,7 +1363,11 @@ router.post('/toggle-status', auth, isAuthorized, async (req, res) => {
       await User.updateMany({ parentId: target._id }, { status: 'inactive' });
     }
 
-    await redisCache.invalidateAllDownlineCaches();
+    await Promise.all([
+      redisCache.invalidateAllDownlineCaches(),
+      redisCache.invalidateAllReportCaches(),
+      authCacheService.invalidateAllAuthUsers().catch(() => {})
+    ]);
 
     res.json({ success: true, status: target.status });
   } catch (err) {
@@ -1388,7 +1403,11 @@ router.delete('/remove-user/:username', auth, isAuthorized, async (req, res) => 
       return res.status(400).json({ error: 'Cannot delete Master with active downline. Delete or reassign downline users first.' });
     }
 
-    await redisCache.invalidateDownlineCache(parent._id);
+    await Promise.all([
+      redisCache.invalidateDownlineCache(parent._id),
+      redisCache.invalidateAllReportCaches(),
+      authCacheService.invalidateAuthUser(target.username).catch(() => {})
+    ]);
 
     res.json({ success: true, message: 'User permanently removed' });
   } catch (err) {
@@ -1970,17 +1989,21 @@ router.get('/dashboard-stats', auth, isAuthorized, async (req, res) => {
   }
 });
 
-// Get Commission Report
+// Get Commission Report (Cache-DB accelerated)
 router.get('/commission-report', auth, isAuthorized, async (req, res) => {
   try {
-    const parent = await User.findOne({ username: req.user.userId });
+    const cacheKey = `${String(req.user.userId || '').toLowerCase()}:commission-report`;
+    const cached = await redisCache.getReportData(cacheKey).catch(() => null);
+    if (cached) return res.json(cached);
+
+    const parent = await User.findOne({ username: req.user.userId }).select('username').lean();
     if (!parent) return res.status(404).json({ error: 'User not found' });
 
     // Fetch all commission share transactions for this manager
     const commissions = await Transaction.find({ 
       userId: parent.username, 
       type: 'COMMISSION_SHARE' 
-    }).sort({ createdAt: -1 });
+    }).sort({ createdAt: -1 }).lean();
 
     // Group by source (optional, but useful for the UI)
     const groupedCommissions = {};
@@ -2000,6 +2023,7 @@ router.get('/commission-report', auth, isAuthorized, async (req, res) => {
       amount: groupedCommissions[name]
     }));
 
+    redisCache.setReportData(cacheKey, results, 300000).catch(() => {});
     res.json(results);
   } catch (err) {
     console.error("Commission Report Error:", err);
@@ -2007,143 +2031,28 @@ router.get('/commission-report', auth, isAuthorized, async (req, res) => {
   }
 });
 
-// Get Final Sheet (Green/Red/Net Ledger - cumulative running totals or date filtered)
+// Get Final Sheet (Green/Red/Net Ledger - Cache-DB accelerated)
 router.get('/final-sheet', auth, isAuthorized, async (req, res) => {
   try {
-    const { date, month, year, reportType, startDate: sDate, endDate: eDate } = req.query;
     const currentUser = await findUserByKey(req.user.userId);
     if (!currentUser) return res.status(404).json({ error: 'User not found' });
 
-    const PLATFORM_FEE_RATE = 0.015; // 1.5% platform fee
-
-    // 1. Fetch all betting-related share & cash transactions for the current user (Credit limit ops excluded)
-    const types = ['COMMISSION_SHARE', 'PLATFORM_COMMISSION', 'BOOK_SHARE', 'SETTLEMENT', 'CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'LOAD_BALANCE', 'WITHDRAW'];
-
-    const allowedUsernames = await getAllDescendantUsernames(currentUser);
-
-    let query = { 
-      $or: [
-        { userId: { $in: allowedUsernames } },
-        { downline: { $in: allowedUsernames } }
-      ],
-      type: { $in: types }
-    };
-
-
-    if (reportType === 'monthly' && month) {
-      const [y, m] = month.split('-').map(Number);
-      query.createdAt = {
-        $gte: new Date(y, m - 1, 1, 0, 0, 0, 0),
-        $lte: new Date(y, m, 0, 23, 59, 59, 999)
-      };
-    } else if (reportType === 'yearly' && year) {
-      const y = parseInt(year);
-      query.createdAt = {
-        $gte: new Date(y, 0, 1, 0, 0, 0, 0),
-        $lte: new Date(y, 11, 31, 23, 59, 59, 999)
-      };
-    } else if (reportType === 'range' && sDate && eDate) {
-      const [sy, sm, sd] = sDate.split('-').map(Number);
-      const [ey, em, ed] = eDate.split('-').map(Number);
-      query.createdAt = {
-        $gte: new Date(sy, sm - 1, sd, 0, 0, 0, 0),
-        $lte: new Date(ey, em - 1, ed, 23, 59, 59, 999)
-      };
-    } else if (reportType === 'daily' && date) {
-      const [y, m, d] = date.split('-').map(Number);
-      query.createdAt = {
-        $gte: new Date(y, m - 1, d, 0, 0, 0, 0),
-        $lte: new Date(y, m - 1, d, 23, 59, 59, 999)
-      };
-    }
-
-    const txs = await Transaction.find(query).sort({ createdAt: -1 }).lean();
-
-    const finalSheetData = await generateFinalSheet(currentUser, txs);
-
-    const sharesMap = {};
-    const uniqueUsernames = [...new Set(txs.map(tx => tx.downline || tx.bettor).filter(Boolean))];
-    const users = await User.find({ username: { $in: uniqueUsernames } }).select('username role share').lean();
-    users.forEach(u => {
-      sharesMap[u.username] = { role: u.role, share: u.share || 0 };
-    });
-
-    res.json({ ...finalSheetData, sharesMap });
+    const payload = await getCachedFinalSheet(currentUser, req.query);
+    res.json(payload);
   } catch (err) {
     console.error("Final Sheet Error:", err);
     res.status(500).json({ error: 'Server error fetching final sheet' });
   }
 });
 
-// Get Daily/Monthly/Yearly Report (Similar to Final Sheet but filtered by date range)
+// Get Daily/Monthly/Yearly Report (Cache-DB accelerated)
 router.get('/daily-report', auth, isAuthorized, async (req, res) => {
   try {
-    const { date, month, year, reportType = 'daily' } = req.query;
     const currentUser = await findUserByKey(req.user.userId);
     if (!currentUser) return res.status(404).json({ error: 'User not found' });
 
-    const types = ['COMMISSION_SHARE', 'PLATFORM_COMMISSION', 'BOOK_SHARE', 'SETTLEMENT', 'CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'LOAD_BALANCE', 'WITHDRAW'];
-
-    const allowedUsernames = await getAllDescendantUsernames(currentUser);
-
-    let query = { 
-      $or: [
-        { userId: { $in: allowedUsernames } },
-        { downline: { $in: allowedUsernames } }
-      ],
-      type: { $in: types }
-    };
-
-    let startDate, endDate;
-    
-    if (reportType === 'all') {
-      startDate = new Date(0);
-      endDate = new Date(9999, 11, 31, 23, 59, 59, 999);
-    } else if (reportType === 'monthly' && month) {
-      // month is "YYYY-MM"
-      const [y, m] = month.split('-').map(Number);
-      startDate = new Date(y, m - 1, 1, 0, 0, 0, 0);
-      endDate = new Date(y, m, 0, 23, 59, 59, 999); // Last day of month
-    } else if (reportType === 'yearly' && year) {
-      // year is "YYYY"
-      const y = parseInt(year);
-      startDate = new Date(y, 0, 1, 0, 0, 0, 0);
-      endDate = new Date(y, 11, 31, 23, 59, 59, 999);
-    } else if (reportType === 'range' && req.query.startDate && req.query.endDate) {
-      // custom range
-      const [sy, sm, sd] = req.query.startDate.split('-').map(Number);
-      const [ey, em, ed] = req.query.endDate.split('-').map(Number);
-      startDate = new Date(sy, sm - 1, sd, 0, 0, 0, 0);
-      endDate = new Date(ey, em - 1, ed, 23, 59, 59, 999);
-    } else {
-      // default: daily
-      if (date) {
-        // date is "YYYY-MM-DD"
-        const [y, m, d] = date.split('-').map(Number);
-        startDate = new Date(y, m - 1, d, 0, 0, 0, 0);
-        endDate = new Date(y, m - 1, d, 23, 59, 59, 999);
-      } else {
-        startDate = new Date();
-        startDate.setHours(0, 0, 0, 0);
-        endDate = new Date();
-        endDate.setHours(23, 59, 59, 999);
-      }
-    }
-    
-    query.createdAt = { $gte: startDate, $lte: endDate };
-
-    const txs = await Transaction.find(query).sort({ createdAt: -1 }).lean();
-
-    const finalSheetData = await generateFinalSheet(currentUser, txs, true);
-
-    const sharesMap = {};
-    const uniqueUsernames = [...new Set(txs.map(tx => tx.downline || tx.bettor).filter(Boolean))];
-    const users = await User.find({ username: { $in: uniqueUsernames } }).select('username role share').lean();
-    users.forEach(u => {
-      sharesMap[u.username] = { role: u.role, share: u.share || 0 };
-    });
-
-    res.json({ ...finalSheetData, sharesMap });
+    const payload = await getCachedDailyReport(currentUser, req.query);
+    res.json(payload);
   } catch (err) {
     console.error("Report Error:", err);
     res.status(500).json({ error: 'Server error fetching report' });
@@ -2679,6 +2588,8 @@ router.post('/clear-daily-report', auth, async (req, res) => {
       createdAt: { $gte: startOfDay, $lte: endOfDay }
     });
 
+    await redisCache.invalidateAllReportCaches();
+
     res.json({ success: true, message: `Cleared ${result.deletedCount} records for ${date || 'today'}` });
   } catch (err) {
     console.error("Clear Daily Report Error:", err);
@@ -2703,6 +2614,8 @@ router.post('/clear-final-sheet', auth, async (req, res) => {
       ],
       type: { $in: ['COMMISSION_SHARE', 'PLATFORM_COMMISSION', 'BOOK_SHARE', 'SETTLEMENT'] }
     });
+
+    await redisCache.invalidateAllReportCaches();
 
     res.json({ success: true, message: `Cleared ${result.deletedCount} final sheet records` });
   } catch (err) {
@@ -2742,6 +2655,12 @@ router.post('/reset-system', auth, async (req, res) => {
       CasinoRound.deleteMany({}),
       TeenPattiBet.deleteMany({}),
       TeenPattiHand.deleteMany({})
+    ]);
+
+    await Promise.all([
+      redisCache.invalidateAllDownlineCaches(),
+      redisCache.invalidateAllReportCaches(),
+      authCacheService.invalidateAllAuthUsers().catch(() => {})
     ]);
 
     res.json({
@@ -3121,7 +3040,11 @@ router.post('/reset-all-accounts', auth, isAuthorized, async (req, res) => {
     if (CasinoBet) await CasinoBet.deleteMany({});
     if (TeenPattiBet) await TeenPattiBet.deleteMany({});
 
-    await redisCache.invalidateAllDownlineCaches();
+    await Promise.all([
+      redisCache.invalidateAllDownlineCaches(),
+      redisCache.invalidateAllReportCaches(),
+      authCacheService.invalidateAllAuthUsers().catch(() => {})
+    ]);
 
     res.json({ 
       success: true, 
