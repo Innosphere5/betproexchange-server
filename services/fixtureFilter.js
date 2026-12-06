@@ -112,8 +112,8 @@ const DOMESTIC_BLACKLIST_PATTERNS = [
   /\b(u19|u 19|under 19|under 19s|u23|under 23|youth)\b/i,
   // Legends / Veterans / Masters / Exhibition
   /\b(legends|championship of legends|road safety|veterans|masters)\b/i,
-  // Minor local club cricket (excluding T10)
-  /\b(cricket club|club xi)\b/i,
+  // Minor local club cricket (excluding T10) & undecided playoff placeholders
+  /\b(cricket club|club xi|1st place|2nd place|3rd place|4th place|tbd|tba)\b/i,
 ];
 
 function isVirtualOrSimulated(fixture) {
@@ -489,7 +489,7 @@ function hasOddsMarket(fixture) {
   });
 }
 
-function getMatchScheduleWindow(now = new Date(), offsetMinutes) {
+function getMatchScheduleWindow(now = new Date(), offsetMinutes, daysAhead) {
   const nowMs = now instanceof Date ? now.getTime() : Number(now) || Date.now();
   const configuredOffset = Number(
     offsetMinutes !== undefined
@@ -497,6 +497,13 @@ function getMatchScheduleWindow(now = new Date(), offsetMinutes) {
       : (process.env.APP_TIMEZONE_OFFSET_MINUTES ?? 300)
   );
   const tzOffsetMs = (Number.isFinite(configuredOffset) ? configuredOffset : 300) * 60 * 1000;
+
+  const configuredDays = Number(
+    daysAhead !== undefined
+      ? daysAhead
+      : (process.env.MATCH_SCHEDULE_DAYS_AHEAD ?? 14)
+  );
+  const lookaheadDays = Number.isFinite(configuredDays) && configuredDays >= 1 ? Math.floor(configuredDays) : 14;
 
   // Compute local calendar midnight in configured timezone (default PKT UTC+5)
   const localNow = new Date(nowMs + tzOffsetMs);
@@ -508,8 +515,8 @@ function getMatchScheduleWindow(now = new Date(), offsetMinutes) {
   ) - tzOffsetMs;
 
   const windowStartMs = localMidnightUtcMs - 24 * 60 * 60 * 1000; // Start of yesterday 00:00
-  // End of tomorrow 23:59:59.999 (<2 days after today: shows upcoming matches while blocking 2-3+ days out)
-  const windowEndMs = localMidnightUtcMs + 48 * 60 * 60 * 1000 - 1;
+  // Include yesterday, today, and upcoming BPExch fixtures up to 14 days ahead
+  const windowEndMs = localMidnightUtcMs + (lookaheadDays + 1) * 24 * 60 * 60 * 1000 - 1;
 
   return {
     windowStartMs,
@@ -525,6 +532,8 @@ function shouldIncludeFixture(fixture, now = new Date()) {
   if (!isTargetBPExchFixture(fixture)) return false;
 
   const isLive = Boolean(
+    fixture?.hasActiveExchangeMarkets === true ||
+    fixture?.hasSportmonksLiveScore === true ||
     fixture?.status?.live ||
       fixture?.status === "live" ||
       /live|in play|in-play/i.test(

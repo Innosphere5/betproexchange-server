@@ -115,10 +115,20 @@ function normalizeScoresBreakdown(rawScores = {}) {
     }
 
     if (!out["0"]) {
+        let sumP1 = 0;
+        let sumP2 = 0;
+        let latestUpdatedAt = nowIso;
+        for (const [key, val] of Object.entries(out)) {
+            if (Number(key) >= 1 && val) {
+                sumP1 += Number(val.participant1Score || 0);
+                sumP2 += Number(val.participant2Score || 0);
+                if (val.updatedAt) latestUpdatedAt = val.updatedAt;
+            }
+        }
         out["0"] = {
-            participant1Score: 0,
-            participant2Score: 0,
-            updatedAt: nowIso
+            participant1Score: sumP1,
+            participant2Score: sumP2,
+            updatedAt: latestUpdatedAt
         };
     }
 
@@ -561,6 +571,7 @@ function advanceCricketState(state, liveData, oddsHint = {}) {
 module.exports = {
     detectFormat,
     normalizeScoresBreakdown,
+    extractTotalScores,
     getOrInitializeMatchState,
     advanceCricketState,
     extractOddsHint,

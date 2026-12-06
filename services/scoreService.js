@@ -103,8 +103,8 @@ const updateLiveScores = async (io) => {
         // Run orchestrated Roanuz primary + Sportmonks failover live score sync
         await scoreProviderManager.syncOnce(io).catch(() => 0);
 
-        // OddsPapi /fixtures/live — global live feed (may exclude some leagues like WBBL)
-        const response = await getData('fixtures/live');
+        // OddsPapi /fixtures/live — global live feed (graceful fallback if OddsPapi fails/429)
+        const response = await getData('fixtures/live').catch(() => []);
         const globalLiveIds = new Set((Array.isArray(response) ? response : []).map(m => String(m.fixtureId)));
 
         // ── Per-match targeted fetch for live DB matches not in /fixtures/live ──
@@ -138,21 +138,31 @@ const updateLiveScores = async (io) => {
                     try {
                         const oddsRaw = await getFixtureOdds(dbM.matchId);
                         if (oddsRaw) {
+                            const oddsSource = (oddsRaw.odds && typeof oddsRaw.odds === 'object') ? oddsRaw.odds : oddsRaw;
                             // normalizedOdds: keyed by bookie → array of quote objects
                             const normalizedOdds = {};
-                            if (Array.isArray(oddsRaw)) {
-                                for (const q of oddsRaw) {
+                            if (Array.isArray(oddsSource)) {
+                                for (const q of oddsSource) {
+                                    if (!q) continue;
                                     const bk = q.bookmakerName || q.bookmaker || 'unknown';
                                     if (!normalizedOdds[bk]) normalizedOdds[bk] = [];
                                     normalizedOdds[bk].push(q);
                                 }
-                            } else if (typeof oddsRaw === 'object') {
-                                Object.assign(normalizedOdds, oddsRaw);
+                            } else if (typeof oddsSource === 'object') {
+                                for (const [bk, qs] of Object.entries(oddsSource)) {
+                                    if (!qs) continue;
+                                    normalizedOdds[bk] = Array.isArray(qs) ? qs.filter(Boolean) : Object.values(qs).filter(Boolean);
+                                }
                             }
                             const format = require('./cricketEngine').detectFormat(
                                 dbM.league || fixture.tournament?.tournamentName || ''
                             );
                             fixture._oddsHint = extractOddsHint(normalizedOdds, format.maxOvers);
+                            fixture._hasActiveExchangeOdds = Object.entries(normalizedOdds).some(([bk, quotes]) =>
+                                bk.includes('ex') && Array.isArray(quotes) && quotes.some((q) =>
+                                    q && q.active !== false && Number(q.price) > 1.02 && Number(q.price) < 50
+                                )
+                            );
                             if (fixture._oddsHint.actualOvers != null || fixture._oddsHint.actualWickets != null) {
                                 console.log(`[ScoreService] ⚡ OddsHint for ${dbM.teamA} v ${dbM.teamB}: overs=${fixture._oddsHint.actualOvers} wkts=${fixture._oddsHint.actualWickets}`);
                             }
@@ -284,10 +294,22 @@ const updateLiveScores = async (io) => {
                     const { verifyMatchCompletionWithRoanuz } = require('./resultSettlementService');
                     const rzCheck = await verifyMatchCompletionWithRoanuz(matchInDb, liveData);
                     if (rzCheck.known && !rzCheck.confirmedCompleted) {
-                        console.log(`[ScoreService] ⏸️ Match ${matchId} (${matchInDb.teamA} v ${matchInDb.teamB}) still active in Roanuz (${rzCheck.rzStatus}/${rzCheck.rzPlayStatus}) — ignoring Oddspapi Finished.`);
+                        console.log(`[ScoreService] ⏸️ Match ${matchId} (${matchInDb.teamA} v ${matchInDb.teamB}) still active in Roanuz/Sportmonks (${rzCheck.rzStatus}/${rzCheck.rzPlayStatus}) — ignoring Oddspapi Finished.`);
                         isApiConfirmedFinished = false;
                         if (rzCheck.roanuzKey && !matchInDb.roanuzMatchKey) {
                             await Match.updateOne({ matchId }, { $set: { roanuzMatchKey: rzCheck.roanuzKey } }).catch(() => { });
+                        }
+                    } else if (!rzCheck.known) {
+                        const oneSided = (p1Total === 0 && p2Total > 0) || (p2Total === 0 && p1Total > 0);
+                        const minsElapsed = matchInDb?.startTime ? (Date.now() - new Date(matchInDb.startTime).getTime()) / 60000 : 0;
+                        const minWaitMins = /odi|one day|list a/i.test(matchInDb?.league || '') ? 480 : 220;
+                        const hasOpenExchange = Boolean(
+                            liveData._hasActiveExchangeOdds ||
+                            (matchInDb?.backOddsA > 1.02 && matchInDb?.backOddsB > 1.02 && matchInDb?.backOddsA < 20 && matchInDb?.backOddsB < 20)
+                        );
+                        if (hasOpenExchange || (oneSided && minsElapsed >= 0 && minsElapsed < minWaitMins)) {
+                            console.log(`[ScoreService] ⏸️ Match ${matchId} (${matchInDb.teamA} v ${matchInDb.teamB}) appears in innings break/active exchange trading (${p1Total}-${p2Total}, ${minsElapsed.toFixed(0)}m) — keeping LIVE.`);
+                            isApiConfirmedFinished = false;
                         }
                     }
                 } catch (_) { }
@@ -334,9 +356,11 @@ const updateLiveScores = async (io) => {
                 matchInDb.status !== currentStatus
             );
 
+            const scoreLastUpMs = matchInDb.score?.lastUpdated ? new Date(matchInDb.score.lastUpdated).getTime() : 0;
+            const shouldRefreshTimestamp = currentStatus === 'live' && (!scoreLastUpMs || (Date.now() - scoreLastUpMs) > 25000);
             const shouldCloseToss = matchInDb.tossMarketStatus !== 'CLOSED' || matchInDb.tossBackA !== null;
 
-            if (hasChanged || shouldCloseToss || isFinished) {
+            if (hasChanged || shouldCloseToss || isFinished || shouldRefreshTimestamp) {
                 const updatePayload = {
                     status: currentStatus,
                     winner: winner,
@@ -550,6 +574,17 @@ const updateLiveScores = async (io) => {
                             console.log(`[ScoreService] ✅ ${staleMatch.teamA} v ${staleMatch.teamB} confirmed STILL LIVE via targeted lookup.`);
                         } else if (isFinished) {
                             if (staleMatch.roanuzMatchKey || scoreProviderManager.hasCachedScore(staleMatch)) {
+                                continue;
+                            }
+                            const hasOpenExchange = Boolean(
+                                staleMatch.marketStatus === 'OPEN' &&
+                                staleMatch.backOddsA > 1.02 &&
+                                staleMatch.backOddsB > 1.02 &&
+                                staleMatch.backOddsA < 20 &&
+                                staleMatch.backOddsB < 20
+                            );
+                            if (hasOpenExchange) {
+                                console.log(`[ScoreService] ⏸️ ${staleMatch.teamA} v ${staleMatch.teamB} still has open trading odds — skipping Finished flag.`);
                                 continue;
                             }
                             confirmedStaleIds.push(staleMatch.matchId);

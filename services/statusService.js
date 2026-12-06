@@ -17,7 +17,10 @@ function getMatchFormatInfo(leagueName = '') {
     if (l.includes('odi') || l.includes('one day') || l.includes('50 over') || l.includes('league two') || l.includes('world cup')) {
         return { format: 'ODI', maxDurationHours: 10.0, maxOvers: 50 };
     }
-    if (l.includes('test') || l.includes('ranji') || l.includes('shield') || l.includes('trophy')) {
+    if (l.includes('sheffield') || l.includes('county') || l.includes('ranji') || l.includes('quaid') || l.includes('first class') || l.includes('first-class')) {
+        return { format: 'Test', maxDurationHours: 96.0, maxOvers: 360 };
+    }
+    if (l.includes('test') || l.includes('trophy') || l.includes('shield')) {
         return { format: 'Test', maxDurationHours: 120.0, maxOvers: 450 };
     }
     return { format: 'T20', maxDurationHours: 5.0, maxOvers: 20 };
@@ -47,23 +50,37 @@ function evaluateMatchCompletion(match, now) {
 
     const { isTestMatchFormat } = require('./fixtureFilter');
     const formatInfo = (isTestMatchFormat(match) || match.format === 'TEST' || String(teamA_runs).includes('&') || String(teamB_runs).includes('&'))
-        ? { format: 'Test', maxDurationHours: 120.0, maxOvers: 450 }
+        ? (getMatchFormatInfo(match.league).format === 'Test' ? getMatchFormatInfo(match.league) : { format: 'Test', maxDurationHours: 120.0, maxOvers: 450 })
         : getMatchFormatInfo(match.league);
     const startTimeMs = match.startTime ? new Date(match.startTime).getTime() : 0;
     const hoursElapsed = startTimeMs > 0 ? (now.getTime() - startTimeMs) / (1000 * 60 * 60) : 0;
 
-    // Test match guard: 5-day Test matches can span up to 4 innings and 120h.
-    // Never auto-complete on Stumps, 1st innings lead, or Oddspapi day-break flags.
+    // Test match guard: 4-5 day Test/First-Class matches never auto-complete on normal Stumps.
+    // However, if zero score/document updates arrive for >=28h and >=48h have elapsed, treat dead feed as completed.
     if (formatInfo.format === 'Test' || match.isTestMatch || match.format === 'TEST') {
+        const lastScoreUpdateMs = score.lastUpdated ? new Date(score.lastUpdated).getTime() : (match.lastUpdated ? new Date(match.lastUpdated).getTime() : 0);
+        const scoreIdleHours = lastScoreUpdateMs > 0 ? (now.getTime() - lastScoreUpdateMs) / (1000 * 60 * 60) : 999;
         const hasFourInningsOrTarget = Number(score.innings || 1) >= 4 || target > 0;
-        const explicitFinished = (statusText === 'finished' || statusText === 'completed' || oversStr === 'final') && (hasFourInningsOrTarget || hoursElapsed >= 100);
-        if (!explicitFinished && hoursElapsed < 115) {
+        const explicitFinished = (statusText === 'finished' || statusText === 'completed' || oversStr === 'final') && (hasFourInningsOrTarget || hoursElapsed >= 96);
+        const isStaleZombie = scoreIdleHours >= 28 && hoursElapsed >= 48;
+        if (!explicitFinished && !isStaleZombie && hoursElapsed < formatInfo.maxDurationHours) {
             return { isCompleted: false };
+        }
+        if (isStaleZombie && !explicitFinished) {
+            const winner = p1Score > p2Score ? match.teamA : (p2Score > p1Score ? match.teamB : (p1Score > 0 ? 'TIE' : 'VOID'));
+            return { isCompleted: true, winner, reason: 'STALE_TEST_FEED_IDLE' };
         }
     }
 
-    // 1. Explicit API / statusText finished marker
-    if (statusText === 'finished' || statusText === 'ended' || statusText === 'completed' || oversStr === 'final') {
+    // 1. Explicit API / statusText finished marker (skip if active Betfair Exchange markets are still open & trading)
+    const hasOpenExchangeTrading = Boolean(
+        match.marketStatus === 'OPEN' &&
+        match.backOddsA > 1.02 &&
+        match.backOddsB > 1.02 &&
+        match.backOddsA < 20 &&
+        match.backOddsB < 20
+    );
+    if ((statusText === 'finished' || statusText === 'ended' || statusText === 'completed' || oversStr === 'final') && !hasOpenExchangeTrading) {
         const winner = p1Score > p2Score ? match.teamA : (p2Score > p1Score ? match.teamB : (p1Score > 0 ? 'TIE' : 'VOID'));
         return { isCompleted: true, winner, reason: 'STATUS_TEXT_FINISHED' };
     }

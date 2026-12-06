@@ -5,7 +5,7 @@ const { shouldIncludeFixture, getMatchScheduleWindow, isTestMatchFormat } = requ
 const { extractMatchOdds } = require('../services/matchService');
 const { SupabaseService } = require('../services/supabaseService');
 
-test('Schedule window includes yesterday, today, and tomorrow upcoming matches (excludes 2+ days future unless live)', () => {
+test('Schedule window includes yesterday, today, and 14 days upcoming BPExch fixtures (excludes 15+ days future unless live)', () => {
   // Reference time: 2026-11-26 16:00:00Z (= 21:00:00 PKT UTC+5 on 2026-11-26)
   const refNow = new Date('2026-11-26T16:00:00.000Z');
   const { windowStartMs, windowEndMs } = getMatchScheduleWindow(refNow, 300);
@@ -20,26 +20,28 @@ test('Schedule window includes yesterday, today, and tomorrow upcoming matches (
   };
   assert.equal(shouldIncludeFixture(yesterdayMatch, refNow), true);
 
-  // Today / tonight / tomorrow upcoming (<2 days after today, e.g. 2026-11-27 14:30Z) -> included
+  // Tomorrow upcoming -> included
   const tomorrowMatch = {
     ...yesterdayMatch,
     startTime: Math.floor(new Date('2026-11-27T14:30:00.000Z').getTime() / 1000),
   };
   assert.equal(shouldIncludeFixture(tomorrowMatch, refNow), true);
 
-  // 2 days after (2026-11-28) -> excluded
-  const twoDaysLater = {
+  // 10 days after (2026-12-06, e.g. BBL/ILT20/Test series on bpexch.live) -> included
+  const tenDaysLater = {
     ...yesterdayMatch,
-    startTime: Math.floor(new Date('2026-11-28T09:00:00.000Z').getTime() / 1000),
+    tournament: { tournamentName: 'Big Bash League' },
+    participants: { participant1Name: 'Brisbane Heat', participant2Name: 'Sydney Sixers' },
+    startTime: Math.floor(new Date('2026-12-06T08:15:00.000Z').getTime() / 1000),
   };
-  assert.equal(shouldIncludeFixture(twoDaysLater, refNow), false);
+  assert.equal(shouldIncludeFixture(tenDaysLater, refNow), true);
 
-  // 3 days after (2026-11-29) -> excluded
-  const threeDaysLater = {
+  // 16 days after (2026-12-12) -> excluded (beyond 14-day schedule window)
+  const sixteenDaysLater = {
     ...yesterdayMatch,
-    startTime: Math.floor(new Date('2026-11-29T09:00:00.000Z').getTime() / 1000),
+    startTime: Math.floor(new Date('2026-12-12T09:00:00.000Z').getTime() / 1000),
   };
-  assert.equal(shouldIncludeFixture(threeDaysLater, refNow), false);
+  assert.equal(shouldIncludeFixture(sixteenDaysLater, refNow), false);
 
   // Completed / resulted match -> excluded from active feed even if started today
   const completedToday = {
@@ -48,6 +50,14 @@ test('Schedule window includes yesterday, today, and tomorrow upcoming matches (
     winner: 'India',
   };
   assert.equal(shouldIncludeFixture(completedToday, refNow), false);
+
+  // Premature Finished flag with active exchange markets during innings break -> included
+  const inningsBreakActive = {
+    ...yesterdayMatch,
+    status: { live: false, statusName: 'Finished' },
+    hasActiveExchangeMarkets: true,
+  };
+  assert.equal(shouldIncludeFixture(inningsBreakActive, refNow), true);
 
   // Multi-day LIVE Test match that started 3 days ago -> still included while live
   const multiDayLiveTest = {
@@ -58,8 +68,8 @@ test('Schedule window includes yesterday, today, and tomorrow upcoming matches (
   };
   assert.equal(shouldIncludeFixture(multiDayLiveTest, refNow), true);
 
-  // Exact bounds check (< 72h total span: yesterday 00:00 to tomorrow 23:59)
-  assert.equal(windowEndMs - windowStartMs, 72 * 60 * 60 * 1000 - 1);
+  // Exact bounds check (15 * 24h span: yesterday 00:00 to +14d 23:59:59.999)
+  assert.equal(windowEndMs - windowStartMs, 16 * 24 * 60 * 60 * 1000 - 1);
 });
 
 test('The Draw is strictly restricted to Test/First-Class matches (never T10, T20, ODI)', () => {
@@ -151,4 +161,75 @@ test('SupabaseService row builders set 24h expires_at and preserve ledger/bet fi
   });
   assert.equal(ledgerRow.mongo_tx_id, 'tx_xyz');
   assert.equal(ledgerRow.tx_type, 'COMMISSION_SHARE');
+});
+
+test('Sportmonks canonical mapper converts live & upcoming BPExch fixtures seamlessly', () => {
+  const { mapSportmonksFixtureToCanonical } = require('../services/matchService');
+  const futureDate = new Date(Date.now() + 3 * 24 * 3600 * 1000).toISOString();
+
+  const upcomingSm = mapSportmonksFixtureToCanonical({
+    id: 70798,
+    starting_at: futureDate,
+    status: 'NS',
+    live: true,
+    league: { name: 'Big Bash League' },
+    localteam: { id: 1, name: 'Brisbane Heat' },
+    visitorteam: { id: 2, name: 'Sydney Sixers' },
+  });
+  assert.ok(upcomingSm);
+  assert.equal(upcomingSm.sportmonksFixtureId, 70798);
+  assert.equal(upcomingSm.status.live, false, 'NS status must stay upcoming even when Sportmonks live flag is true');
+  assert.equal(upcomingSm.status.statusName, 'Pre-Game');
+  assert.equal(shouldIncludeFixture(upcomingSm, new Date()), true);
+
+  const liveSm = mapSportmonksFixtureToCanonical({
+    id: 71099,
+    starting_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    status: '1st Innings',
+    live: true,
+    type: 'T20I',
+    league: { name: 'Twenty20 International' },
+    localteam_id: 10,
+    visitorteam_id: 20,
+    localteam: { id: 10, name: 'South Africa' },
+    visitorteam: { id: 20, name: 'Bangladesh' },
+    runs: [{ team_id: 10, inning: 1, score: 112, wickets: 2, overs: 12.4 }],
+  });
+  assert.ok(liveSm);
+  assert.equal(liveSm.status.live, true);
+  assert.equal(liveSm.hasSportmonksLiveScore, true);
+  assert.equal(liveSm.sportmonksScore.teamA_runs, '112/2');
+});
+
+test('evaluateMatchCompletion closes stale zombie Test/First-Class live matches with idle feeds >= 28h', () => {
+  const { evaluateMatchCompletion } = require('../services/statusService');
+  const now = new Date('2026-12-06T12:00:00.000Z');
+  const staleShield = {
+    matchId: 'id_nsw_wa',
+    teamA: 'New South Wales Blues',
+    teamB: 'Western Australia',
+    league: 'Sheffield Shield',
+    status: 'live',
+    isTestMatch: true,
+    startTime: new Date('2026-12-02T23:30:00.000Z'),
+    score: {
+      teamA_runs: '0/0',
+      teamB_runs: '0/0',
+      overs: '0.0',
+      lastUpdated: new Date('2026-12-01T19:00:17.000Z'),
+    },
+  };
+  const res = evaluateMatchCompletion(staleShield, now);
+  assert.equal(res.isCompleted, true);
+  assert.equal(res.reason, 'STALE_TEST_FEED_IDLE');
+});
+
+test('cricketEngine normalizeScoresBreakdown aggregates period scores when result key is absent', () => {
+  const { normalizeScoresBreakdown, extractTotalScores } = require('../services/cricketEngine');
+  const breakdown = normalizeScoresBreakdown({
+    p1: { participant1Score: 0, participant2Score: 153 },
+  });
+  const totals = extractTotalScores(breakdown, {});
+  assert.equal(totals.p1Total, 0);
+  assert.equal(totals.p2Total, 153);
 });

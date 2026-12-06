@@ -394,14 +394,22 @@ const processMatchResults = async (io) => {
                         continue;
                     }
                 } else if (!rzCheck.known) {
-                    // Guard for unlinked limited-overs matches where Oddspapi reports only 1st innings / early finish < 90m after start
+                    // Guard for unlinked limited-overs matches where Oddspapi reports 'Finished' during innings breaks or with 1st-innings-only score
                     const startMs = dbMatch?.startTime
                         ? new Date(dbMatch.startTime).getTime()
                         : (apiMatch.startTime ? Number(apiMatch.startTime) * 1000 : 0);
                     const minsElapsed = startMs > 0 ? (Date.now() - startMs) / 60000 : 0;
                     const oneSidedOnly = (p1Score === 0 && p2Score > 0) || (p2Score === 0 && p1Score > 0);
-                    if (oneSidedOnly && minsElapsed >= 0 && minsElapsed < 110) {
-                        console.log(`[ResultSettlement] ⏸️ Match ${matchId} has 1st-innings-only score (${p1Score} - ${p2Score}) ${minsElapsed.toFixed(0)}m after start without Roanuz confirmation. Deferring settlement.`);
+                    const minFullMatchMins = /odi|one day|list a/i.test(dbMatch?.league || apiMatch?.tournament?.tournamentName || '') ? 480 : 220;
+                    const hasOpenExchangeOdds = Boolean(
+                        dbMatch?.marketStatus === 'OPEN' &&
+                        dbMatch?.backOddsA > 1.02 &&
+                        dbMatch?.backOddsB > 1.02 &&
+                        dbMatch?.backOddsA < 20 &&
+                        dbMatch?.backOddsB < 20
+                    );
+                    if (hasOpenExchangeOdds || (oneSidedOnly && minsElapsed >= 0 && minsElapsed < minFullMatchMins)) {
+                        console.log(`[ResultSettlement] ⏸️ Match ${matchId} (${dbMatch?.teamA || ''} v ${dbMatch?.teamB || ''}) is still active (${p1Score} - ${p2Score}, ${minsElapsed.toFixed(0)}m elapsed, openOdds=${hasOpenExchangeOdds}) — skipping premature settlement.`);
                         continue;
                     }
                 }

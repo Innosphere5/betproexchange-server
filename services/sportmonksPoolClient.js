@@ -493,6 +493,19 @@ class SportmonksPoolClient {
   }
 
   /**
+   * Fetch fixtures across a multi-day date window (YYYY-MM-DD .. YYYY-MM-DD) in a single call.
+   * Used as automatic fallback/enrichment when OddsPapi is rate-limited or missing BPExch fixtures.
+   */
+  async getFixturesByDateRange(startDateStr, endDateStr, customIncludes = null) {
+    const include = customIncludes ||
+      'runs,localteam,visitorteam,tosswon,league';
+    return this.request('fixtures', {
+      include,
+      'filter[starts_between]': `${startDateStr},${endDateStr}`
+    });
+  }
+
+  /**
    * Search fixtures by team name using Sportmonks search endpoint.
    * GET /teams/search/{query} → find team IDs, then /fixtures?filter[team_id]=ID
    */

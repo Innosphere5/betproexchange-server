@@ -406,8 +406,9 @@ function parseSportmonksFixture(fixture, matchInDb = null) {
   const isChaseBallsExhausted = detectedFormat !== 'TEST' && target > 0 && remBalls === 0 && remRuns > 0;
 
   const isFinished = isApiFinished || isTargetChased || isAllOutInChase || isChaseBallsExhausted;
+  const isNotStarted = fixtureStatusNorm === 'ns' || fixtureStatusNorm === 'not started';
 
-  const status = isFinished ? 'completed' : 'live';
+  const status = isFinished ? 'completed' : (isNotStarted ? 'upcoming' : 'live');
   const oversDisplay = isFinished ? 'Final' : String(currentOvers);
 
   let winner = null;
@@ -806,15 +807,17 @@ class SportmonksScoreService {
         }
       }
 
+      const yesterdayStr = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const tomorrowStr = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
       const todayStr = new Date().toISOString().slice(0, 10);
       let todayFixtures = null;
       const getTodayFixtures = async () => {
         if (todayFixtures !== null) return todayFixtures;
         try {
-          const cacheKey = `bpx:sportmonks:today:${todayStr}`;
+          const cacheKey = `bpx:sportmonks:window:${todayStr}`;
           const cachedDay = await redisCache.get(cacheKey);
           if (cachedDay) { todayFixtures = cachedDay; return todayFixtures; }
-          const res = await poolClient.getFixturesByDate(todayStr);
+          const res = await poolClient.getFixturesByDateRange(yesterdayStr, tomorrowStr);
           todayFixtures = Array.isArray(res) ? res : [];
           if (todayFixtures.length > 0) {
             await redisCache.set(cacheKey, todayFixtures, 10000);
