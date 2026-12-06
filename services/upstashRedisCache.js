@@ -346,11 +346,15 @@ class UpstashRedisCache {
   async invalidateDownlineCache(parentId) {
     if (!parentId) return;
     const pid = String(parentId);
-    const accKey = `bpx:downline:accounts:${pid}`;
-    const balKey = `bpx:downline:balances:${pid}`;
-    this.downlineCacheKeys.delete(accKey);
-    this.downlineCacheKeys.delete(balKey);
-    await Promise.all([this.del(accKey), this.del(balKey)]);
+    const keysToDelete = [];
+    for (const k of this.downlineCacheKeys) {
+      if (k === `bpx:downline:accounts:${pid}` || k === `bpx:downline:balances:${pid}` || k.includes(`:${pid}`)) {
+        keysToDelete.push(k);
+        this.downlineCacheKeys.delete(k);
+      }
+    }
+    keysToDelete.push(`bpx:downline:accounts:${pid}`, `bpx:downline:balances:${pid}`);
+    await Promise.all([...new Set(keysToDelete)].map((k) => this.del(k)));
   }
 
   async invalidateAllDownlineCaches() {

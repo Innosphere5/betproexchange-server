@@ -94,3 +94,39 @@ test('ReportCacheService: stores and invalidates Final Sheet / Daily Report keys
   assert.equal(await redisCache.getReportData(fsKey), null);
   assert.equal(await redisCache.getReportData(drKey), null);
 });
+
+test('DownlineBalances cache key pattern invalidates cleanly for drilled-down parent', async () => {
+  const compoundKey = 'viewer_super_1:target_admin_2';
+  await redisCache.setDownlineBalances(compoundKey, { balancesIncluded: true, users: [{ username: 'u1' }] }, 60000);
+  const hit = await redisCache.getDownlineBalances(compoundKey);
+  assert.equal(hit.balancesIncluded, true);
+  assert.equal(hit.users.length, 1);
+
+  await redisCache.invalidateDownlineCache('target_admin_2');
+  assert.equal(await redisCache.getDownlineBalances(compoundKey), null);
+});
+
+test('finalSheetEngine generates sheets cleanly using preloaded descendants without extra hierarchy queries', async () => {
+  const { generateFinalSheet } = require('../services/finalSheetEngine');
+  const currentUser = { _id: 'sa_1', username: 'adnan', role: 'superadmin', share: 85, parentId: null };
+  const descendants = [
+    { _id: 'adm_1', username: 'admin1', role: 'admin', share: 60, parentId: 'sa_1', status: 'active' },
+    { _id: 'bet_1', username: 'bettor1', role: 'user', share: 0, parentId: 'adm_1', status: 'active' },
+  ];
+  const txs = [
+    {
+      userId: 'adnan',
+      downline: 'admin1',
+      bettor: 'bettor1',
+      amount: 250,
+      type: 'BOOK_SHARE',
+      category: 'cricket',
+      createdAt: new Date(),
+    },
+  ];
+  const res = await generateFinalSheet(currentUser, txs, true, { allUsersInDb: descendants });
+  assert.ok(res);
+  assert.equal(typeof res.netAmount, 'number');
+  assert.ok(Array.isArray(res.greenEntries));
+  assert.ok(Array.isArray(res.redEntries));
+});

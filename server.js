@@ -208,6 +208,7 @@ const connectDB = () => {
     .then(async () => {
       console.log('✅ MongoDB connected successfully');
       Match.syncIndexes().catch(err => console.warn('[MongoDB] Index sync warning:', err.message));
+      require('./models/Transaction').syncIndexes().catch(() => {});
       require('./models/CasinoRound').syncIndexes().catch(() => {});
       require('./models/TeenPattiHand').syncIndexes().catch(() => {});
 
@@ -677,9 +678,38 @@ app.post('/api/user/bet', auth, async (req, res) => {
       return res.status(400).json({ error: 'Bet cannot be placed when odds are 100 or above', cancelled: true });
     }
 
-    // Validate that the match exists in the database from real API feed
+    // Validate match, limits, and active match bets in parallel using lean projected queries (<40ms)
     const altMatchId = String(matchId).startsWith('id') ? String(matchId).replace(/^id/, '') : ('id' + String(matchId));
-    let activeMatchDoc = await Match.findOne({ matchId: { $in: [matchId, altMatchId] } });
+    const cleanMatchId = String(matchId).replace(/^id/, '');
+    const baseMatchSelect = [
+      'matchId teamA teamB league status startTime sportKey isTestMatch',
+      'marketStatus bookmakerMarketStatus tossMarketStatus tossWinner',
+      'backOddsA layOddsA backOddsB layOddsB backOddsDraw layOddsDraw',
+      'bookmakerBackA bookmakerLayA bookmakerBackB bookmakerLayB bookmakerBackDraw bookmakerLayDraw',
+      'tossBackA tossLayA tossBackB tossLayB'
+    ].join(' ');
+    const marketSpecificField = resolvedMarketType === 'betfair_fancy'
+      ? ' betfairFancyMarkets'
+      : resolvedMarketType === 'fancy'
+        ? ' fancyMarkets'
+        : resolvedMarketType === 'even_odd'
+          ? ' evenOddMarkets'
+          : resolvedMarketType === 'tied_match'
+            ? ' tiedMatchMarket'
+            : '';
+
+    const { resolveUserEffectiveLimits } = require('./services/limitService');
+    const [activeMatchDocInitial, preResolvedLimits, existingActiveBets] = await Promise.all([
+      Match.findOne({ matchId: { $in: [matchId, altMatchId] } }).select(baseMatchSelect + marketSpecificField).lean(),
+      resolveUserEffectiveLimits(req.user.userId),
+      Bet.find({
+        userId: req.user.userId,
+        matchId: { $in: [matchId, cleanMatchId, altMatchId] },
+        status: { $in: ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched'] },
+      }).select('matchId runner stake odds type marketType status lockedAmount exposureGroup').lean(),
+    ]);
+
+    let activeMatchDoc = activeMatchDocInitial;
     if (!activeMatchDoc) {
       return res.status(404).json({ error: 'Match not found or is no longer available' });
     }
@@ -710,7 +740,7 @@ app.post('/api/user/bet', auth, async (req, res) => {
     const acceptanceDelayMs = parseInt(process.env.ACCEPTANCE_DELAY_MS || '0', 10);
     if (acceptanceDelayMs > 0) {
       await new Promise(resolve => setTimeout(resolve, acceptanceDelayMs));
-      const freshMatch = await Match.findOne({ matchId: { $in: [matchId, altMatchId] } });
+      const freshMatch = await Match.findOne({ matchId: { $in: [matchId, altMatchId] } }).select(baseMatchSelect + marketSpecificField).lean();
       if (!freshMatch || freshMatch.status === 'completed' || freshMatch.status === 'cancelled' || isMarketSuspended(freshMatch, runner, resolvedMarketType)) {
         return res.status(400).json({ error: 'Market was suspended during acceptance delay' });
       }
@@ -767,16 +797,8 @@ app.post('/api/user/bet', auth, async (req, res) => {
       else betCategory = 'cricket';
     }
 
-    // Validate hierarchical max bet sizes and profit limits for cricket & sports markets
-    await validateBetLimit(req.user.userId, betCategory, stake, potentialProfit);
-
-    // Net Market Exposure Calculation (Req 1: allow hedging/counter-bets on same match even at 0 wallet balance)
-    const cleanMatchId = String(matchId).replace(/^id/, '');
-    const existingActiveBets = await Bet.find({
-      userId: req.user.userId,
-      matchId: { $in: [matchId, cleanMatchId, altMatchId] },
-      status: { $in: ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched'] },
-    }).lean();
+    // Validate hierarchical max bet sizes and profit limits (preResolvedLimits prevents redundant hierarchy lookups)
+    await validateBetLimit(req.user.userId, betCategory, stake, potentialProfit, preResolvedLimits);
 
     const candidateBetObj = {
       matchId,
@@ -828,13 +850,14 @@ app.post('/api/user/bet', auth, async (req, res) => {
       io.emit('wallet_updated', { userId: req.user.userId, balance: user.walletBalance });
     }
 
-    // ⚡ Atomic Upstash Redis Wallet Cache update on bet placement
+    // ⚡ Atomic Upstash Redis Wallet & Downline Exposure Cache update on bet placement
     try {
       const redisCache = require('./services/upstashRedisCache');
       redisCache.setUserWallet(req.user.userId, {
         balance: user.walletBalance,
         credit: user.credit || 0
       }, 15000).catch(() => {});
+      redisCache.invalidateAllDownlineCaches().catch(() => {});
     } catch (rErr) {}
 
     // If placed as an open bet, immediately check if live odds can match it

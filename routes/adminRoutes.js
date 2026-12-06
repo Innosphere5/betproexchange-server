@@ -332,6 +332,14 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
     // Fast Cache-First Accounts Mode (instant UI listing without heavy balance/sheet queries)
     const isFastAccountsOnly = req.query.fast === '1' || req.query.includeBalances === 'false';
     const targetParentIdStr = targetParent._id.toString();
+    const balCacheKey = `${loggedInUser._id.toString()}:${targetParentIdStr}`;
+
+    if (!isFastAccountsOnly && req.query.refresh !== '1') {
+      const cachedBalances = await redisCache.getDownlineBalances(balCacheKey).catch(() => null);
+      if (cachedBalances) {
+        return res.json({ ...cachedBalances, fromCache: true });
+      }
+    }
 
     // Build parent hierarchy breadcrumbs from targetParent back up to loggedInUser
     const buildBreadcrumbs = async () => {
@@ -511,10 +519,22 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
       }
     }
 
-    // Compute sheets for targetParent in parallel
+    // Compute BOTH betting (isDailyReport=true) and settlement (isDailyReport=false) sheets in ONE DB round-trip
+    const targetDescendants = await getAllDescendants(targetParent._id, '_id username role share parentId status');
+    const targetAllowedUsernames = [targetParent.username, ...targetDescendants.map(d => d.username)];
+    const allSheetTypes = ['COMMISSION_SHARE', 'PLATFORM_COMMISSION', 'BOOK_SHARE', 'SETTLEMENT', 'CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'LOAD_BALANCE', 'WITHDRAW'];
+    const allTargetTxs = await Transaction.find({
+      $or: [
+        { userId: { $in: targetAllowedUsernames } },
+        { downline: { $in: targetAllowedUsernames } }
+      ],
+      type: { $in: allSheetTypes }
+    }).sort({ createdAt: -1 }).lean();
+    const bettingOnlyTxs = allTargetTxs.filter(t => t.type !== 'SETTLEMENT');
+
     const [targetParentBettingSheet, targetParentSettlementSheet] = await Promise.all([
-      getFinalSheetForUser(targetParent, true),
-      getFinalSheetForUser(targetParent, false)
+      generateFinalSheet(targetParent, bettingOnlyTxs, true, { allUsersInDb: targetDescendants }),
+      generateFinalSheet(targetParent, allTargetTxs, false, { allUsersInDb: targetDescendants })
     ]);
 
     const bettingPlMap = extractPlMapFromFinalSheet(targetParentBettingSheet);
@@ -602,8 +622,8 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
       parentAvailableBalance = Math.round((targetParentSettlementSheet.netAmount || 0) * 100) / 100;
     }
 
-    // Return object with users list, target parent info and breadcrumbs
-    res.json({
+    // Return object with users list, target parent info and breadcrumbs (and cache in Redis/L1)
+    const balancesPayload = {
       balancesIncluded: true,
       users: usersWithCountsAndPL,
       parentInfo: {
@@ -621,7 +641,9 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
         availableBalance: parentAvailableBalance
       },
       breadcrumbs
-    });
+    };
+    redisCache.setDownlineBalances(balCacheKey, balancesPayload, 60000).catch(() => {});
+    res.json(balancesPayload);
   } catch (err) {
     console.error("Downline Error:", err);
     res.status(500).json({ error: 'Server error fetching downline' });

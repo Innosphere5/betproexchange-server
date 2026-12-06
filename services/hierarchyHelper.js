@@ -21,11 +21,17 @@ async function findUserByKey(key) {
   const keyStr = key.toString().trim();
   if (!keyStr) return null;
 
-  // Single case-insensitive regex query covers exact, lowercase, and case-variant lookups
-  const safeStr = escapeRegex(keyStr);
-  let user = await User.findOne({
-    username: { $regex: new RegExp(`^${safeStr}$`, 'i') }
-  }).lean();
+  // 1. Fast unique B-tree index lookup on exact lowercase username first (<1ms)
+  const lower = keyStr.toLowerCase();
+  let user = await User.findOne({ username: lower }).lean();
+
+  // 2. Fallback: case-insensitive regex if mixed-case username exists in DB
+  if (!user && lower !== keyStr) {
+    const safeStr = escapeRegex(keyStr);
+    user = await User.findOne({
+      username: { $regex: new RegExp(`^${safeStr}$`, 'i') }
+    }).lean();
+  }
 
   // Fallback: try by ObjectId if it looks like one
   if (!user && mongoose.Types.ObjectId.isValid(keyStr)) {

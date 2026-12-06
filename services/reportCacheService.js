@@ -5,7 +5,7 @@ const Transaction = require('../models/Transaction');
 const redisCache = require('./upstashRedisCache');
 const userCreationPipeline = require('./userCreationPipeline');
 const { generateFinalSheet } = require('./finalSheetEngine');
-const { getAllDescendantUsernames } = require('./hierarchyHelper');
+const { getAllDescendants } = require('./hierarchyHelper');
 
 const REPORT_TYPES = [
   'COMMISSION_SHARE',
@@ -84,13 +84,27 @@ function buildDailyReportDateRange(params = {}) {
   return { startDate, endDate };
 }
 
-async function buildSharesMap(txs) {
+async function buildSharesMap(txs, descendants = []) {
   const sharesMap = {};
+  const byUsername = new Map();
+  for (const d of descendants) {
+    if (d?.username) byUsername.set(d.username, d);
+  }
+  const missingNames = [];
   const uniqueUsernames = [...new Set(txs.map((tx) => tx.downline || tx.bettor).filter(Boolean))];
-  if (uniqueUsernames.length === 0) return sharesMap;
-  const users = await User.find({ username: { $in: uniqueUsernames } }).select('username role share').lean();
-  for (const u of users) {
-    sharesMap[u.username] = { role: u.role, share: u.share || 0 };
+  for (const uname of uniqueUsernames) {
+    const known = byUsername.get(uname);
+    if (known) {
+      sharesMap[uname] = { role: known.role, share: known.share || 0 };
+    } else {
+      missingNames.push(uname);
+    }
+  }
+  if (missingNames.length > 0) {
+    const users = await User.find({ username: { $in: missingNames } }).select('username role share').lean();
+    for (const u of users) {
+      sharesMap[u.username] = { role: u.role, share: u.share || 0 };
+    }
   }
   return sharesMap;
 }
@@ -102,7 +116,8 @@ async function getCachedFinalSheet(currentUser, params = {}, options = {}) {
     if (cached) return { ...cached, fromCache: true };
   }
 
-  const allowedUsernames = await getAllDescendantUsernames(currentUser);
+  const descendants = await getAllDescendants(currentUser._id, '_id username role share parentId status');
+  const allowedUsernames = [currentUser.username, ...descendants.map((d) => d.username)];
   const query = {
     $or: [
       { userId: { $in: allowedUsernames } },
@@ -115,8 +130,8 @@ async function getCachedFinalSheet(currentUser, params = {}, options = {}) {
 
   const txs = await Transaction.find(query).sort({ createdAt: -1 }).lean();
   const [finalSheetData, sharesMap] = await Promise.all([
-    generateFinalSheet(currentUser, txs),
-    buildSharesMap(txs),
+    generateFinalSheet(currentUser, txs, false, { allUsersInDb: descendants }),
+    buildSharesMap(txs, descendants),
   ]);
 
   const payload = { ...finalSheetData, sharesMap };
@@ -132,7 +147,8 @@ async function getCachedDailyReport(currentUser, params = {}, options = {}) {
     if (cached) return { ...cached, fromCache: true };
   }
 
-  const allowedUsernames = await getAllDescendantUsernames(currentUser);
+  const descendants = await getAllDescendants(currentUser._id, '_id username role share parentId status');
+  const allowedUsernames = [currentUser.username, ...descendants.map((d) => d.username)];
   const { startDate, endDate } = buildDailyReportDateRange(effectiveParams);
   const query = {
     $or: [
@@ -145,8 +161,8 @@ async function getCachedDailyReport(currentUser, params = {}, options = {}) {
 
   const txs = await Transaction.find(query).sort({ createdAt: -1 }).lean();
   const [finalSheetData, sharesMap] = await Promise.all([
-    generateFinalSheet(currentUser, txs, true),
-    buildSharesMap(txs),
+    generateFinalSheet(currentUser, txs, true, { allUsersInDb: descendants }),
+    buildSharesMap(txs, descendants),
   ]);
 
   const payload = { ...finalSheetData, sharesMap };

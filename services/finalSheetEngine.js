@@ -7,23 +7,37 @@ const User = require('../models/User');
  * @param {Boolean} isDailyReport - Whether this is for Daily Report (P/L only) or Final Sheet (cumulative with cash).
  * @returns {Object} { viewer, greenEntries, redEntries, totalGreen, totalRed, netAmount, platformFee, masterInfo }
  */
-async function generateFinalSheet(currentUser, txs, isDailyReport = false) {
+async function generateFinalSheet(currentUser, txs, isDailyReport = false, preloaded = null) {
   const PLATFORM_FEE_RATE = 0.015; // 1.5% platform fee
 
-  const uniqueBettorNames = [...new Set(txs.map(tx => tx.bettor).filter(Boolean))];
-  const uniqueUsernamesFromTxs = [...new Set(txs.map(tx => tx.downline || tx.bettor).filter(Boolean))];
-  const allUsernamesToLoad = [...new Set([...uniqueBettorNames, ...uniqueUsernamesFromTxs, currentUser.username])];
-
   const USER_PROJECTION = '_id username role share parentId status';
-  const uniqueUsersInDb = await User.find({ username: { $in: allUsernamesToLoad } }).select(USER_PROJECTION).lean();
+  let allUsersInDb = Array.isArray(preloaded?.allUsersInDb) ? preloaded.allUsersInDb : null;
+  let uniqueUsersInDb = Array.isArray(preloaded?.uniqueUsersInDb) ? preloaded.uniqueUsersInDb : null;
 
-  let allUsersInDb = [];
-  let parentsToFetch = [currentUser._id];
-  while (parentsToFetch.length > 0) {
-    const children = await User.find({ parentId: { $in: parentsToFetch } }).select(USER_PROJECTION).lean();
-    if (!children || children.length === 0) break;
-    allUsersInDb.push(...children);
-    parentsToFetch = children.map(c => c._id);
+  if (!allUsersInDb) {
+    const uniqueBettorNames = [...new Set(txs.map(tx => tx.bettor).filter(Boolean))];
+    const uniqueUsernamesFromTxs = [...new Set(txs.map(tx => tx.downline || tx.bettor).filter(Boolean))];
+    const allUsernamesToLoad = [...new Set([...uniqueBettorNames, ...uniqueUsernamesFromTxs, currentUser.username])];
+
+    uniqueUsersInDb = await User.find({ username: { $in: allUsernamesToLoad } }).select(USER_PROJECTION).lean();
+
+    allUsersInDb = [];
+    let parentsToFetch = [currentUser._id];
+    while (parentsToFetch.length > 0) {
+      const children = await User.find({ parentId: { $in: parentsToFetch } }).select(USER_PROJECTION).lean();
+      if (!children || children.length === 0) break;
+      allUsersInDb.push(...children);
+      parentsToFetch = children.map(c => c._id);
+    }
+  } else if (!uniqueUsersInDb) {
+    const loadedNames = new Set(allUsersInDb.map((u) => u?.username).filter(Boolean));
+    loadedNames.add(currentUser.username);
+    const missingNames = [...new Set(
+      txs.map(tx => tx.downline || tx.bettor).filter(n => n && !loadedNames.has(n))
+    )];
+    uniqueUsersInDb = missingNames.length > 0
+      ? await User.find({ username: { $in: missingNames } }).select(USER_PROJECTION).lean()
+      : [];
   }
 
   const userMap = {};

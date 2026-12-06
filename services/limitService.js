@@ -191,7 +191,7 @@ async function resolveUserEffectiveLimits(userOrKey) {
  * Validates a bet against user and ancestor max bet sizes & profit limits.
  * Throws an Error with a descriptive message if invalid.
  */
-async function validateBetLimit(userOrKey, categoryRaw, stake, potentialProfit = 0) {
+async function validateBetLimit(userOrKey, categoryRaw, stake, potentialProfit = 0, preResolvedLimits = null) {
   const numStake = parseFloat(stake);
   if (isNaN(numStake) || numStake <= 0) {
     throw new Error('Invalid stake amount');
@@ -200,7 +200,7 @@ async function validateBetLimit(userOrKey, categoryRaw, stake, potentialProfit =
   const category = normalizeCategory(categoryRaw);
   const displayName = getCategoryDisplayName(category);
 
-  const { user, bettingAllowed, effectiveMaxBetSizes, effectiveProfitLimits } = await resolveUserEffectiveLimits(userOrKey);
+  const { user, bettingAllowed, effectiveMaxBetSizes, effectiveProfitLimits } = preResolvedLimits || await resolveUserEffectiveLimits(userOrKey);
 
   if (!user) {
     throw new Error('User not found');
