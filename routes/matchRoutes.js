@@ -575,9 +575,10 @@ router.get('/:id/bets', async (req, res) => {
         const altMatchId = String(rawMatchId).startsWith('id') ? String(rawMatchId).replace(/^id/, '') : ('id' + String(rawMatchId));
         const matchIdList = [rawMatchId, altMatchId];
 
-        let match = await Match.findOne({ matchId: { $in: matchIdList } }).lean();
+        const betMatchSelect = 'matchId teamA teamB league status startTime isTestMatch backOddsDraw sportKey';
+        let match = await Match.findOne({ matchId: { $in: matchIdList } }).select(betMatchSelect).lean();
         if (!match && mongoose.Types.ObjectId.isValid(rawMatchId)) {
-            match = await Match.findById(rawMatchId).lean();
+            match = await Match.findById(rawMatchId).select(betMatchSelect).lean();
         }
 
         // Reconstruct fallback match doc from bets if not present in collection

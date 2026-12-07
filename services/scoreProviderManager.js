@@ -53,9 +53,10 @@ class ScoreProviderManager {
     if (this._explicitMode) return this._explicitMode;
     if (this._hasInjectedFailoverDeps) return 'auto';
     if (process.env.SPORTMONKS_ENABLED === 'false') return 'roanuz';
-    const mode = String(process.env.SCORE_PROVIDER_MODE || 'auto').toLowerCase().trim();
+    const defaultMode = process.env.SPORTMONKS_ENABLED === 'true' ? 'auto' : 'roanuz';
+    const mode = String(process.env.SCORE_PROVIDER_MODE || defaultMode).toLowerCase().trim();
     if (mode === 'roanuz' || mode === 'sportmonks' || mode === 'auto') return mode;
-    return 'auto';
+    return defaultMode;
   }
 
   _initialProvider() {
@@ -273,8 +274,9 @@ class ScoreProviderManager {
     this.io = io;
     if (this.isRunning) return;
     this.isRunning = true;
+    const sportmonksLabel = this._hasSportmonksKeys() ? 'Sportmonks ENABLED' : 'Sportmonks DISABLED';
     console.log(
-      `⚡ [ScoreOrchestrator] Live Score Engine started (Primary: Roanuz | Instant Fallback: ${this._hasSportmonksKeys() ? 'Sportmonks ENABLED' : 'Sportmonks unconfigured'})`
+      `⚡ [ScoreOrchestrator] Live Score Engine started (Primary: Roanuz | ${sportmonksLabel})`
     );
 
     const scheduleNext = (delayMs) => {

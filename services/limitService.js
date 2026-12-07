@@ -1,10 +1,11 @@
 const User = require('../models/User');
 const UserProfitLimit = require('../models/UserProfitLimit');
 const hierarchyHelper = require('./hierarchyHelper');
+const redisCache = require('./upstashRedisCache');
 
-// Fast 30-second TTL cache for resolved hierarchical limits to eliminate DB stampedes
+// Fast 60-second TTL cache for resolved hierarchical limits to eliminate DB stampedes
 const limitsCache = new Map();
-const LIMITS_CACHE_TTL = 30000;
+const LIMITS_CACHE_TTL = 60000;
 
 function getCachedLimits(key) {
   const cached = limitsCache.get(key);
@@ -24,8 +25,14 @@ function setCachedLimits(key, data) {
 }
 
 function invalidateLimitCache(key) {
-  if (key) limitsCache.delete(key);
-  else limitsCache.clear();
+  if (key) {
+    const normalized = String(key).toLowerCase().trim();
+    limitsCache.delete(key);
+    limitsCache.delete(normalized);
+    redisCache.invalidateUserLimits(normalized).catch(() => {});
+  } else {
+    limitsCache.clear();
+  }
 }
 
 const DEFAULT_MAX_BET_SIZES = {
@@ -105,10 +112,17 @@ function getCategoryDisplayName(cat) {
  * them by all parent/ancestor limits up the hierarchy chain.
  */
 async function resolveUserEffectiveLimits(userOrKey) {
-  const cacheKey = typeof userOrKey === 'string' ? userOrKey.toLowerCase().trim() : (userOrKey?.username?.toLowerCase() || null);
-  if (cacheKey) {
+  const isStringLookup = typeof userOrKey === 'string' || userOrKey instanceof String;
+  const cacheKey = isStringLookup ? userOrKey.toLowerCase().trim() : (userOrKey?.username?.toLowerCase() || null);
+  if (isStringLookup && cacheKey) {
     const cached = getCachedLimits(cacheKey);
     if (cached) return cached;
+
+    const redisCached = await redisCache.getUserLimits(cacheKey).catch(() => null);
+    if (redisCached && redisCached.user) {
+      setCachedLimits(cacheKey, redisCached);
+      return redisCached;
+    }
   }
 
   let user = null;
@@ -175,13 +189,30 @@ async function resolveUserEffectiveLimits(userOrKey) {
 
   const result = {
     user,
+    parentUsername: ancestors[0]?.username || 'Direct',
     bettingAllowed: chainBettingAllowed,
     effectiveMaxBetSizes: effectiveMax,
     effectiveProfitLimits: effectiveProfit
   };
 
   if (cacheKey) {
-    setCachedLimits(cacheKey, result);
+    const slimUser = {
+      _id: user._id,
+      username: user.username,
+      role: user.role,
+      status: user.status,
+      bettingAllowed: user.bettingAllowed,
+    };
+    const cachePayload = {
+      user: slimUser,
+      parentUsername: ancestors[0]?.username || 'Direct',
+      bettingAllowed: chainBettingAllowed,
+      effectiveMaxBetSizes: effectiveMax,
+      effectiveProfitLimits: effectiveProfit
+    };
+    setCachedLimits(cacheKey, cachePayload);
+    redisCache.setUserLimits(cacheKey, cachePayload, 60000).catch(() => {});
+    return cachePayload;
   }
 
   return result;
@@ -302,6 +333,9 @@ async function applyLimitsToDownline(parentId, { maxBetSizes, profitLimits, upda
 
   const descendantIds = descendants.map(d => d._id);
   await User.updateMany({ _id: { $in: descendantIds } }, { $set: updates });
+  for (const d of descendants) {
+    if (d?.username) invalidateLimitCache(d.username);
+  }
 
   // Keep UserProfitLimit collection synchronized
   if (profitLimits) {

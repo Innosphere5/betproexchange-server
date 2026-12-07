@@ -68,14 +68,12 @@ const TIER1_FRANCHISE_LEAGUES = [
   "ilt20",
   "il t20",
   "international league t20",
-  "international league",
   "bpl",
   "bangladesh premier league",
   "lpl",
   "lanka premier league",
   "acc asia cup",
   "asia cup",
-  "rising stars",
   "major league cricket",
   "mlc",
   "womens premier league",
@@ -83,15 +81,12 @@ const TIER1_FRANCHISE_LEAGUES = [
   // Women's PSL
   "women's psl",
   "wpsl",
-  // Women's IPL / Women's Premier League already above
-  "t20 south africa cup",
-  "south africa cup",
-  "csa",
-  "one-day cup",
-  "sheffield shield",
+  "csa t20 challenge",
   "super smash",
   "vitality blast",
   "t20 blast",
+  "global t20",
+  "nepal premier league",
   // T10 Leagues
   "abu dhabi t10",
   "t10 league",
@@ -102,16 +97,15 @@ const TIER1_FRANCHISE_LEAGUES = [
   "ecs t10",
   "ecl t10",
   "t10 european",
-  "t10",
 ];
 
 const DOMESTIC_BLACKLIST_PATTERNS = [
   // Virtual / SRL / Cyber / Esports
   /\b(srl|simulated|virtual|cyber|esports|electronic)\b/i,
-  // Youth / Under-19 / U23
-  /\b(u19|u 19|under 19|under 19s|u23|under 23|youth)\b/i,
+  // Youth / Under-19 / U23 / U17 / Academy / Practice / Warm-up / Friendly
+  /\b(u19|u 19|under 19|under 19s|u23|under 23|u17|under 17|youth|academy|second xi|2nd xi|warm up|warm-up|practice|friendly)\b/i,
   // Legends / Veterans / Masters / Exhibition
-  /\b(legends|championship of legends|road safety|veterans|masters)\b/i,
+  /\b(legends|championship of legends|road safety|veterans|masters|exhibition|charity|corporate)\b/i,
   // Minor local club cricket (excluding T10) & undecided playoff placeholders
   /\b(cricket club|club xi|1st place|2nd place|3rd place|4th place|tbd|tba)\b/i,
 ];
@@ -221,55 +215,40 @@ function isTargetBPExchFixture(fixture) {
   );
 
   const combined = `${tName} ${p1} ${p2} ${sport}`;
-  const isT10 = /\b(t10|ten10|t-10|10 overs|10-over|ecs|ecl|max 60|max60)\b/i.test(tName) || /\b(t10|ten10)\b/i.test(combined);
-  const isTest = /\b(test|test match|test matches|test series|the ashes|border gavaskar|wtc|world test championship|sheffield shield|county championship|ranji trophy|first class|first-class|4-day|5-day)\b/i.test(tName) || /\b(test match|test series|the ashes|border gavaskar|world test championship)\b/i.test(combined);
+  const isOfficialT10League = /\b(abu dhabi t10|zim afro t10|us masters t10|european cricket series|ecs t10|ecl t10|t10 european|t10 league|max 60|max60)\b/i.test(tName) ||
+    (/\b(t10|ten10|t-10)\b/i.test(tName) && /\b(league|series|championship|cup|trophy|ecl|ecs)\b/i.test(tName));
+  const isImportantTest = /\b(test match|test matches|test series|the ashes|ashes|border gavaskar|wtc|world test championship)\b/i.test(tName) ||
+    /\b(test match|test series|the ashes|border gavaskar|world test championship)\b/i.test(combined) ||
+    (/\btest\b/i.test(tName) && (isNationalTeam(p1) || isNationalTeam(p2)));
 
   // 1. Strict blacklist check (domestic club filter is bypassed for official T10 tournaments)
   for (const pattern of DOMESTIC_BLACKLIST_PATTERNS) {
-    if (isT10 && (pattern.source.includes('cricket club') || pattern.source.includes('masters'))) continue;
+    if (isOfficialT10League && (pattern.source.includes('cricket club') || pattern.source.includes('masters'))) continue;
     if (pattern.test(combined)) {
       return false;
     }
   }
 
-  // Live matches or existing active DB matches that pass the blacklist are always eligible
-  const isLive = Boolean(
-    fixture?.status?.live ||
-      fixture?.status === "live" ||
-      fixture?.inplay === true ||
-      /live|in play|in-play/i.test(
-        normalizeText(
-          fixture?.status?.statusName || fixture?.status?.shortName || "",
-        ),
-      ),
-  );
-  if (isLive) {
-    return true;
-  }
-  if (fixture?.matchId && (fixture?.status === 'live' || fixture?.status === 'upcoming')) {
+  // 2. Official T10 Leagues (Abu Dhabi T10, Zim Afro, ECS, ECL, etc.)
+  if (isOfficialT10League) {
     return true;
   }
 
-  // 2. T10 Match / Tournaments check (Abu Dhabi T10, Zim Afro, ECS, ECL, etc.)
-  if (isT10) {
+  // 3. Important Test Matches (ICC World Test Championship, bilateral Test tours, Ashes, etc.)
+  if (isImportantTest) {
     return true;
   }
 
-  // 3. Test Match check (ICC World Test Championship, bilateral Test tours, Ashes, Sheffield Shield, etc.)
-  if (isTest) {
-    return true;
-  }
-
-  // 4. Tier 1 Franchise Leagues check (IPL, PSL, BBL, etc.)
+  // 4. Tier 1 Franchise / League-Stage T20 Tournaments (IPL, PSL, BBL, SA20, ILT20, etc.)
   for (const league of TIER1_FRANCHISE_LEAGUES) {
     if (tName.includes(league)) {
       return true;
     }
   }
 
-  // 5. International Series / Tournaments
+  // 5. International Series / Tournaments (ODI, T20I, Test, World Cup, Champions Trophy, Asia Cup)
   const isInternationalSeries =
-    /\b(odi series|t20i series|t20 series|test series|test match|world cup|asia cup|champions trophy|icc|international|bilateral|tri series|tour of|the ashes|border gavaskar|world test championship|wtc)\b/i.test(
+    /\b(odi series|odi|one day international|t20i series|t20i|t20 series|test series|test match|world cup|t20 world cup|asia cup|champions trophy|icc|international|bilateral|tri series|tour of|the ashes|border gavaskar|world test championship|wtc|cwc)\b/i.test(
       tName,
     );
 
@@ -290,6 +269,13 @@ function isTargetBPExchFixture(fixture) {
 
   // Both are national teams in an official ICC / international series (e.g. CWC League Two)
   if (isInternationalSeries && p1IsNat && p2IsNat) {
+    return true;
+  }
+
+  // Official ICC / League-stage tournament involving T20/ODI/Test format (excluding minor club/regional games)
+  const fmt = getMatchFormat(fixture);
+  const isLeagueStageOrMajorEvent = /\b(league stage|group stage|super 8|super four|super 4|qualifier|eliminator|semi final|semifinal|final|premier league|super league)\b/i.test(tName);
+  if (isLeagueStageOrMajorEvent && (fmt === 'T20' || fmt === 'ODI' || fmt === 'TEST')) {
     return true;
   }
 
@@ -501,9 +487,9 @@ function getMatchScheduleWindow(now = new Date(), offsetMinutes, daysAhead) {
   const configuredDays = Number(
     daysAhead !== undefined
       ? daysAhead
-      : (process.env.MATCH_SCHEDULE_DAYS_AHEAD ?? 14)
+      : (process.env.MATCH_SCHEDULE_DAYS_AHEAD ?? 1)
   );
-  const lookaheadDays = Number.isFinite(configuredDays) && configuredDays >= 1 ? Math.floor(configuredDays) : 14;
+  const lookaheadDays = Number.isFinite(configuredDays) && configuredDays >= 0 ? Math.floor(configuredDays) : 1;
 
   // Compute local calendar midnight in configured timezone (default PKT UTC+5)
   const localNow = new Date(nowMs + tzOffsetMs);
@@ -514,8 +500,8 @@ function getMatchScheduleWindow(now = new Date(), offsetMinutes, daysAhead) {
     0, 0, 0, 0
   ) - tzOffsetMs;
 
-  const windowStartMs = localMidnightUtcMs - 24 * 60 * 60 * 1000; // Start of yesterday 00:00
-  // Include yesterday, today, and upcoming BPExch fixtures up to 14 days ahead
+  // Strictly today (00:00:00.000) through tomorrow (23:59:59.999) when lookaheadDays=1
+  const windowStartMs = localMidnightUtcMs;
   const windowEndMs = localMidnightUtcMs + (lookaheadDays + 1) * 24 * 60 * 60 * 1000 - 1;
 
   return {
@@ -560,7 +546,7 @@ function shouldIncludeFixture(fixture, now = new Date()) {
   const startTimeMs = getFixtureStartTimeMs(fixture);
 
   if (startTimeMs !== null) {
-    // Only allow yesterday + today scheduled matches (unless match is actively LIVE)
+    // Strictly allow today + tomorrow scheduled matches (live matches remain visible)
     const { windowStartMs, windowEndMs } = getMatchScheduleWindow(now);
     const isWithinWindow =
       startTimeMs >= windowStartMs &&

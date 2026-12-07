@@ -321,6 +321,32 @@ class UpstashRedisCache {
     return this.del(`bpx:user:${userId}:limits`);
   }
 
+  getUserMatchBets(userId, matchId) {
+    if (!userId || !matchId) return null;
+    const cleanMatch = String(matchId).trim().replace(/^id/i, '');
+    const key = `bpx:umb:${String(userId).toLowerCase().trim()}:${cleanMatch}`;
+    const entry = this.fallbackCache.get(key);
+    if (entry && Date.now() < entry.expiresAt) {
+      this.stats.hits++;
+      return entry.data;
+    }
+    this.fallbackCache.delete(key);
+    return null;
+  }
+
+  setUserMatchBets(userId, matchId, bets, ttlMs = 15000) {
+    if (!userId || !matchId || !Array.isArray(bets)) return;
+    const cleanMatch = String(matchId).trim().replace(/^id/i, '');
+    const key = `bpx:umb:${String(userId).toLowerCase().trim()}:${cleanMatch}`;
+    this.fallbackCache.set(key, { data: bets, expiresAt: Date.now() + ttlMs });
+  }
+
+  invalidateUserMatchBets(userId, matchId) {
+    if (!userId || !matchId) return;
+    const cleanMatch = String(matchId).trim().replace(/^id/i, '');
+    this.fallbackCache.delete(`bpx:umb:${String(userId).toLowerCase().trim()}:${cleanMatch}`);
+  }
+
   // ─── Downline Accounts & Balances Cache (Instant Accounts UI) ────────
 
   async setDownlineAccounts(parentId, data, ttlMs = 300000) {

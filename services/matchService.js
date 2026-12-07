@@ -280,7 +280,7 @@ function mapSportmonksFixtureToCanonical(smFix) {
  */
 async function fetchSportmonksFallbackFixtures(windowStartDate, windowEndDate) {
   try {
-    if (process.env.SPORTMONKS_ENABLED === "false" || String(process.env.SCORE_PROVIDER_MODE || "").toLowerCase().trim() === "roanuz") {
+    if (process.env.SPORTMONKS_ENABLED !== "true" || String(process.env.SCORE_PROVIDER_MODE || "roanuz").toLowerCase().trim() === "roanuz") {
       return [];
     }
     const poolClient = require("./sportmonksPoolClient");
@@ -664,7 +664,7 @@ const fetchUpcomingMatches = async (io) => {
       }
     }
 
-    // 7. Prune inactive matches outside the yesterday..+14d schedule window (preserve completed matches for 24h TTL)
+    // 7. Prune inactive/unimportant matches outside the today..tomorrow schedule window (preserve completed matches for 24h TTL)
     const staleLiveTime = new Date(Date.now() - 12 * 60 * 60 * 1000);
     const staleTestLiveTime = new Date(Date.now() - 120 * 60 * 60 * 1000);
     const staleTestScoreTime = new Date(Date.now() - 28 * 60 * 60 * 1000);
@@ -673,8 +673,7 @@ const fetchUpcomingMatches = async (io) => {
     const deleteResult = await Match.deleteMany({
       matchId: { $nin: activeIds },
       $or: [
-        { status: "upcoming", startTime: { $lt: windowStartDate } },
-        { status: "upcoming", startTime: { $gt: windowEndDate } },
+        { status: "upcoming" },
         { status: "completed", completedAt: { $lt: oneDayAgo } },
         { status: "completed", completedAt: null, lastUpdated: { $lt: oneDayAgo } },
         { status: "live", isTestMatch: { $ne: true }, format: { $ne: "TEST" }, startTime: { $lt: staleLiveTime } },

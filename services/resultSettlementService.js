@@ -13,7 +13,7 @@ const supabaseService = require('./supabaseService');
  */
 async function verifyMatchCompletionWithSportmonks(dbMatch, apiMatch) {
     try {
-        if (process.env.SPORTMONKS_ENABLED === 'false' || String(process.env.SCORE_PROVIDER_MODE || '').toLowerCase().trim() === 'roanuz') {
+        if (process.env.SPORTMONKS_ENABLED !== 'true' || String(process.env.SCORE_PROVIDER_MODE || 'roanuz').toLowerCase().trim() === 'roanuz') {
             return { known: false, confirmedCompleted: false };
         }
         const poolClient = require('./sportmonksPoolClient');

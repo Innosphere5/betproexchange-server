@@ -305,12 +305,13 @@ test('SportmonksPoolClient returns stale cache immediately (<150ms) when keys ar
   }
 });
 
-test('Environment wiring: Auto Roanuz->Sportmonks failover mode & Dual Supabase nodes loaded', () => {
+test('Environment wiring: Roanuz primary mode enabled, Sportmonks disabled & Dual Supabase nodes loaded', () => {
   const realScoreMgr = require('../services/scoreProviderManager');
   const poolClient = require('../services/sportmonksPoolClient');
-  assert.equal(realScoreMgr._getMode(), 'auto', 'ScoreProviderManager must default to auto failover mode');
-  assert.equal(realScoreMgr._hasSportmonksKeys(), true, 'Sportmonks fallback keys must be enabled and loaded');
-  assert.ok(poolClient.slots.length >= 1, 'SportmonksPoolClient must load at least 1 active API key slot');
+  assert.equal(realScoreMgr._getMode(), 'roanuz', 'ScoreProviderManager must run in Roanuz primary mode');
+  assert.equal(realScoreMgr.activeProvider, 'roanuz', 'Active provider must be roanuz');
+  assert.equal(realScoreMgr._hasSportmonksKeys(), false, 'Sportmonks must be disabled');
+  assert.equal(poolClient.slots.length, 0, 'SportmonksPoolClient must not load active slots when disabled');
   assert.equal(realSupabaseService.nodes.length, 2, 'SupabaseService must load Primary and Secondary DB nodes');
   assert.equal(realSupabaseService.nodes[0].name, 'primary');
   assert.equal(realSupabaseService.nodes[1].name, 'secondary');

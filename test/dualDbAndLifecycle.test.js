@@ -5,12 +5,12 @@ const { shouldIncludeFixture, getMatchScheduleWindow, isTestMatchFormat } = requ
 const { extractMatchOdds } = require('../services/matchService');
 const { SupabaseService } = require('../services/supabaseService');
 
-test('Schedule window includes yesterday, today, and 14 days upcoming BPExch fixtures (excludes 15+ days future unless live)', () => {
+test('Schedule window includes strictly today and tomorrow upcoming BPExch fixtures (excludes yesterday and 2+ days future unless live)', () => {
   // Reference time: 2026-11-26 16:00:00Z (= 21:00:00 PKT UTC+5 on 2026-11-26)
   const refNow = new Date('2026-11-26T16:00:00.000Z');
   const { windowStartMs, windowEndMs } = getMatchScheduleWindow(refNow, 300);
 
-  // Yesterday local PKT (2026-11-25 14:00 PKT = 09:00Z) -> included
+  // Yesterday local PKT (2026-11-25 14:00 PKT = 09:00Z) non-live -> excluded
   const yesterdayMatch = {
     sport: { sportName: 'Cricket' },
     tournament: { tournamentName: 'ODI Series' },
@@ -18,7 +18,14 @@ test('Schedule window includes yesterday, today, and 14 days upcoming BPExch fix
     startTime: Math.floor(new Date('2026-11-25T09:00:00.000Z').getTime() / 1000),
     status: { live: false, statusName: 'Pre-Game' },
   };
-  assert.equal(shouldIncludeFixture(yesterdayMatch, refNow), true);
+  assert.equal(shouldIncludeFixture(yesterdayMatch, refNow), false);
+
+  // Today upcoming -> included
+  const todayMatch = {
+    ...yesterdayMatch,
+    startTime: Math.floor(new Date('2026-11-26T17:00:00.000Z').getTime() / 1000),
+  };
+  assert.equal(shouldIncludeFixture(todayMatch, refNow), true);
 
   // Tomorrow upcoming -> included
   const tomorrowMatch = {
@@ -27,21 +34,14 @@ test('Schedule window includes yesterday, today, and 14 days upcoming BPExch fix
   };
   assert.equal(shouldIncludeFixture(tomorrowMatch, refNow), true);
 
-  // 10 days after (2026-12-06, e.g. BBL/ILT20/Test series on bpexch.live) -> included
-  const tenDaysLater = {
+  // 2+ days after (2026-11-28 local PKT) -> excluded
+  const twoDaysLater = {
     ...yesterdayMatch,
     tournament: { tournamentName: 'Big Bash League' },
     participants: { participant1Name: 'Brisbane Heat', participant2Name: 'Sydney Sixers' },
-    startTime: Math.floor(new Date('2026-12-06T08:15:00.000Z').getTime() / 1000),
+    startTime: Math.floor(new Date('2026-11-28T08:15:00.000Z').getTime() / 1000),
   };
-  assert.equal(shouldIncludeFixture(tenDaysLater, refNow), true);
-
-  // 16 days after (2026-12-12) -> excluded (beyond 14-day schedule window)
-  const sixteenDaysLater = {
-    ...yesterdayMatch,
-    startTime: Math.floor(new Date('2026-12-12T09:00:00.000Z').getTime() / 1000),
-  };
-  assert.equal(shouldIncludeFixture(sixteenDaysLater, refNow), false);
+  assert.equal(shouldIncludeFixture(twoDaysLater, refNow), false);
 
   // Completed / resulted match -> excluded from active feed even if started today
   const completedToday = {
@@ -51,9 +51,9 @@ test('Schedule window includes yesterday, today, and 14 days upcoming BPExch fix
   };
   assert.equal(shouldIncludeFixture(completedToday, refNow), false);
 
-  // Premature Finished flag with active exchange markets during innings break -> included
+  // Premature Finished flag with active exchange markets during innings break today -> included
   const inningsBreakActive = {
-    ...yesterdayMatch,
+    ...todayMatch,
     status: { live: false, statusName: 'Finished' },
     hasActiveExchangeMarkets: true,
   };
@@ -68,8 +68,8 @@ test('Schedule window includes yesterday, today, and 14 days upcoming BPExch fix
   };
   assert.equal(shouldIncludeFixture(multiDayLiveTest, refNow), true);
 
-  // Exact bounds check (15 * 24h span: yesterday 00:00 to +14d 23:59:59.999)
-  assert.equal(windowEndMs - windowStartMs, 16 * 24 * 60 * 60 * 1000 - 1);
+  // Exact bounds check (2 * 24h span: today 00:00 to tomorrow 23:59:59.999)
+  assert.equal(windowEndMs - windowStartMs, 2 * 24 * 60 * 60 * 1000 - 1);
 });
 
 test('The Draw is strictly restricted to Test/First-Class matches (never T10, T20, ODI)', () => {
@@ -163,9 +163,9 @@ test('SupabaseService row builders set 24h expires_at and preserve ledger/bet fi
   assert.equal(ledgerRow.tx_type, 'COMMISSION_SHARE');
 });
 
-test('Sportmonks canonical mapper converts live & upcoming BPExch fixtures seamlessly', () => {
+test('Sportmonks canonical mapper converts live & tomorrow BPExch fixtures seamlessly', () => {
   const { mapSportmonksFixtureToCanonical } = require('../services/matchService');
-  const futureDate = new Date(Date.now() + 3 * 24 * 3600 * 1000).toISOString();
+  const futureDate = new Date(Date.now() + 20 * 3600 * 1000).toISOString();
 
   const upcomingSm = mapSportmonksFixtureToCanonical({
     id: 70798,

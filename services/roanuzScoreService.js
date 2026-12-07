@@ -603,7 +603,7 @@ class RoanuzScoreService {
       const statusScope = isActivelyLiveInRoanuz ? ['live', 'upcoming', 'completed'] : ['live', 'upcoming'];
       const candidates = await Match.find({
         status: { $in: statusScope }
-      }).lean();
+      }).select('matchId teamA teamB startTime status isTestMatch roanuzMatchKey marketStatus').lean();
 
       for (const cand of candidates) {
         if (seenIds.has(cand.matchId)) continue;
@@ -773,7 +773,22 @@ class RoanuzScoreService {
           // Find all matching DB docs (handles reissued fixtures) or create if none
           let targetMatches = await this.findMatchesInDb(matchData);
           if (targetMatches.length === 0) {
-            // Auto-create live match if not in DB so it's instantly bettable & visible
+            const { isTargetBPExchFixture } = require('./fixtureFilter');
+            const candidateFixture = {
+              sport: { sportName: 'Cricket' },
+              tournament: { tournamentName: matchData.tournament?.name || 'Cricket' },
+              participants: {
+                participant1Name: matchData.teams?.a?.name || '',
+                participant2Name: matchData.teams?.b?.name || '',
+              },
+              format: matchData.format || '',
+              status: { live: true, statusName: 'InPlay' },
+              startTime: matchData.start_at ? Number(matchData.start_at) : Math.floor(Date.now() / 1000),
+            };
+            if (!isTargetBPExchFixture(candidateFixture)) {
+              continue;
+            }
+            // Auto-create live important match if not in DB so it's instantly bettable & visible
             const newMatchId = String(matchData.key);
             const teamA = matchData.teams?.a?.name || 'Team A';
             const teamB = matchData.teams?.b?.name || 'Team B';
@@ -1157,7 +1172,7 @@ class RoanuzScoreService {
         const siblings = await Match.find({
           matchId: { $ne: match.matchId },
           status: { $in: ['live', 'completed'] },
-        }).lean();
+        }).select('matchId teamA teamB startTime status score').lean();
         const targetStartMs = match.startTime ? new Date(match.startTime).getTime() : null;
         for (const sib of siblings) {
           const sA = normalizeTeamName(sib.teamA);

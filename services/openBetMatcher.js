@@ -213,6 +213,7 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options =
       bet.exposureGroup = adj.exposureGroup;
       await bet.save();
       matchedCount++;
+      redisCache.invalidateUserMatchBets(bet.userId, bet.matchId);
 
       if (updatedUser) {
         redisCache.setUserWallet(updatedUser.username, {
@@ -284,6 +285,7 @@ async function expireAndRefundOpenBets(matchId, io, reason = 'MATCH_CONCLUDED') 
     bet.settledAt = new Date();
     await bet.save();
     refundedCount++;
+    redisCache.invalidateUserMatchBets(bet.userId, bet.matchId);
 
     if (user) {
       redisCache.setUserWallet(user.username, {
@@ -359,6 +361,7 @@ async function cancelUserOpenBet(betId, username, io) {
     : await User.findOne({ username: claimedBet.userId });
 
   if (user) {
+    redisCache.invalidateUserMatchBets(claimedBet.userId, claimedBet.matchId);
     await redisCache.setUserWallet(user.username, {
       balance: user.walletBalance,
       credit: user.credit || 0

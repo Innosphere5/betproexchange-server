@@ -216,8 +216,8 @@ class SportmonksPoolClient {
     this.rrIndex = 0;  // round-robin pointer
 
     const sportmonksDisabled =
-      process.env.SPORTMONKS_ENABLED === 'false' ||
-      String(process.env.SCORE_PROVIDER_MODE || '').toLowerCase().trim() === 'roanuz';
+      process.env.SPORTMONKS_ENABLED !== 'true' ||
+      String(process.env.SCORE_PROVIDER_MODE || 'roanuz').toLowerCase().trim() === 'roanuz';
 
     // Load all API keys from environment unless explicitly disabled
     const envKeys = sportmonksDisabled ? [] : [

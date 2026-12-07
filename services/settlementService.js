@@ -224,6 +224,7 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
             if (updatedUser) {
                 try {
                     const redisCache = require('./upstashRedisCache');
+                    redisCache.invalidateUserMatchBets(updatedUser.username, matchId);
                     redisCache.setUserWallet(updatedUser.username, {
                         balance: updatedUser.walletBalance,
                         credit: updatedUser.credit || 0

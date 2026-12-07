@@ -208,6 +208,8 @@ const connectDB = () => {
     .then(async () => {
       console.log('✅ MongoDB connected successfully');
       Match.syncIndexes().catch(err => console.warn('[MongoDB] Index sync warning:', err.message));
+      Bet.syncIndexes().catch(() => {});
+      User.syncIndexes().catch(() => {});
       require('./models/Transaction').syncIndexes().catch(() => {});
       require('./models/CasinoRound').syncIndexes().catch(() => {});
       require('./models/TeenPattiHand').syncIndexes().catch(() => {});
@@ -594,16 +596,33 @@ function getValidMarketOddsList(matchInDb, runner, betType, marketType) {
     return [];
   }
 
-  // 7. Match Odds (standard)
+  // 7. Match Odds (standard + multi-level ladder depth)
+  const collectLadder = (topVal, depthList) => {
+    const prices = [];
+    if (topVal != null && Number(topVal) > 0) prices.push(Number(topVal));
+    if (Array.isArray(depthList)) {
+      for (const d of depthList) {
+        const p = Number(d?.price);
+        if (Number.isFinite(p) && p > 0 && !prices.some(x => Math.abs(x - p) < 0.001)) {
+          prices.push(p);
+        }
+      }
+    }
+    return prices;
+  };
+
   if (isTeamA) {
-    const val = type === 'back' ? matchInDb.backOddsA : matchInDb.layOddsA;
-    return val ? [Number(val)] : [];
+    return type === 'back'
+      ? collectLadder(matchInDb.backOddsA, matchInDb.matchOddsDepth?.teamABack)
+      : collectLadder(matchInDb.layOddsA, matchInDb.matchOddsDepth?.teamALay);
   } else if (isTeamB) {
-    const val = type === 'back' ? matchInDb.backOddsB : matchInDb.layOddsB;
-    return val ? [Number(val)] : [];
+    return type === 'back'
+      ? collectLadder(matchInDb.backOddsB, matchInDb.matchOddsDepth?.teamBBack)
+      : collectLadder(matchInDb.layOddsB, matchInDb.matchOddsDepth?.teamBLay);
   } else if (isDraw) {
-    const val = type === 'back' ? matchInDb.backOddsDraw : matchInDb.layOddsDraw;
-    return val ? [Number(val)] : [];
+    return type === 'back'
+      ? collectLadder(matchInDb.backOddsDraw, matchInDb.matchOddsDepth?.drawBack)
+      : collectLadder(matchInDb.layOddsDraw, matchInDb.matchOddsDepth?.drawLay);
   }
 
   return [];
@@ -684,7 +703,7 @@ app.post('/api/user/bet', auth, async (req, res) => {
     const baseMatchSelect = [
       'matchId teamA teamB league status startTime sportKey isTestMatch',
       'marketStatus bookmakerMarketStatus tossMarketStatus tossWinner',
-      'backOddsA layOddsA backOddsB layOddsB backOddsDraw layOddsDraw',
+      'backOddsA layOddsA backOddsB layOddsB backOddsDraw layOddsDraw matchOddsDepth',
       'bookmakerBackA bookmakerLayA bookmakerBackB bookmakerLayB bookmakerBackDraw bookmakerLayDraw',
       'tossBackA tossLayA tossBackB tossLayB'
     ].join(' ');
@@ -698,15 +717,19 @@ app.post('/api/user/bet', auth, async (req, res) => {
             ? ' tiedMatchMarket'
             : '';
 
+    const redisCache = require('./services/upstashRedisCache');
     const { resolveUserEffectiveLimits } = require('./services/limitService');
+    const cachedUserMatchBets = redisCache.getUserMatchBets(req.user.userId, cleanMatchId);
     const [activeMatchDocInitial, preResolvedLimits, existingActiveBets] = await Promise.all([
       Match.findOne({ matchId: { $in: [matchId, altMatchId] } }).select(baseMatchSelect + marketSpecificField).lean(),
       resolveUserEffectiveLimits(req.user.userId),
-      Bet.find({
-        userId: req.user.userId,
-        matchId: { $in: [matchId, cleanMatchId, altMatchId] },
-        status: { $in: ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched'] },
-      }).select('matchId runner stake odds type marketType status lockedAmount exposureGroup').lean(),
+      cachedUserMatchBets !== null
+        ? Promise.resolve(cachedUserMatchBets)
+        : Bet.find({
+            userId: req.user.userId,
+            matchId: { $in: [matchId, cleanMatchId, altMatchId] },
+            status: { $in: ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched'] },
+          }).select('matchId runner stake odds type marketType status lockedAmount exposureGroup').lean(),
     ]);
 
     let activeMatchDoc = activeMatchDocInitial;
@@ -822,10 +845,17 @@ app.post('/api/user/bet', auth, async (req, res) => {
     const user = await User.findOneAndUpdate(
       userQuery,
       { $inc: { walletBalance: -exposureResult.walletDelta } },
-      { returnDocument: 'after' }
-    );
+      { returnDocument: 'after', projection: { walletBalance: 1, credit: 1, username: 1 } }
+    ).lean();
 
-    if (!user) return res.status(400).json({ error: 'Insufficient balance for bet liability' });
+    if (!user) {
+      const balDoc = await User.findOne({ username: req.user.userId }).select('walletBalance').lean();
+      const avail = balDoc ? Math.floor(Number(balDoc.walletBalance || 0)) : 0;
+      const reqBal = Math.round(exposureResult.requiredBalance || 0);
+      return res.status(400).json({
+        error: `Insufficient balance for bet liability (Required: ${reqBal.toLocaleString()}, Available: ${avail.toLocaleString()})`
+      });
+    }
 
     const newBet = new Bet({
       userId: req.user.userId,
@@ -845,8 +875,43 @@ app.post('/api/user/bet', auth, async (req, res) => {
     });
     await newBet.save();
 
+    const { calculateMatchExposureBooks, normalizeBetMarketType } = require('./services/matchBetsHelper');
+    const savedBetObj = newBet.toObject ? newBet.toObject() : newBet;
+    const allUserMatchBets = [...existingActiveBets, savedBetObj];
+    redisCache.setUserMatchBets(req.user.userId, cleanMatchId, allUserMatchBets, 15000);
+    const isTestMatch = Boolean(activeMatchDoc.isTestMatch || activeMatchDoc.backOddsDraw != null);
+    const userExposureBook = calculateMatchExposureBooks({
+      betList: allUserMatchBets,
+      teamA: activeMatchDoc.teamA,
+      teamB: activeMatchDoc.teamB,
+      isTestMatch,
+      isAdminPerspective: false,
+    });
+    const formattedBet = {
+      id: newBet._id.toString(),
+      runner: newBet.runner,
+      price: newBet.odds,
+      size: newBet.stake,
+      stake: newBet.stake,
+      sharePercent: null,
+      parentStake: newBet.stake,
+      better: newBet.userId,
+      master: preResolvedLimits?.parentUsername || 'Direct',
+      type: newBet.type || 'back',
+      marketType: normalizeBetMarketType(savedBetObj),
+      isLive: Boolean(newBet.isLive),
+      status: newBet.status,
+      createdAt: newBet.createdAt,
+    };
+
     if (io) {
-      io.emit('bet_placed', { matchId, bet: newBet, isOpenBet });
+      io.emit('bet_placed', {
+        matchId,
+        bet: newBet,
+        formattedBet,
+        isOpenBet,
+        userId: req.user.userId,
+      });
       io.emit('wallet_updated', { userId: req.user.userId, balance: user.walletBalance });
     }
 
@@ -870,9 +935,14 @@ app.post('/api/user/bet', auth, async (req, res) => {
       success: true,
       balance: user.walletBalance,
       bet: newBet,
+      formattedBet,
       isOpenBet,
       walletDelta: exposureResult.walletDelta,
       releasedExposure: releasedAmount,
+      exposure: userExposureBook.expMap,
+      userExposure: userExposureBook.expMap,
+      tossExposure: userExposureBook.byMarket?.toss || {},
+      exposureByMarket: userExposureBook.byMarket,
       message: isOpenBet
         ? `Open bet placed @ ${finalOdds}. It will be matched when market odds reach this rate, or refunded if match concludes.`
         : (releasedAmount > 0
