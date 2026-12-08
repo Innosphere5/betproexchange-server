@@ -307,6 +307,7 @@ router.get('/:id', async (req, res) => {
         }
 
         const response = match.toObject ? match.toObject() : match;
+        redisCache.setBetMatch(response.matchId || lookupId, response, 1000);
         if (hotScore) {
             response.score = {
                 ...(response.score || {}),
@@ -662,6 +663,27 @@ router.get('/:id/bets', async (req, res) => {
         const rawBets = await Bet.find(betQuery).sort({ createdAt: -1 }).lean();
         const allowedLowerSet = new Set(viewerScope.allowedUsernames.map(u => String(u).toLowerCase()));
         const bets = rawBets.filter(b => b.userId && allowedLowerSet.has(String(b.userId).toLowerCase()));
+
+        // Pre-warm caller's active match bets in L1 so next POST /api/user/bet skips Bet.find
+        if (currentUser?.userId) {
+            const selfLower = String(currentUser.userId).toLowerCase();
+            const activeSelfBets = bets
+                .filter(b => String(b.userId).toLowerCase() === selfLower && ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched'].includes(String(b.status || '')))
+                .map(b => ({
+                    _id: b._id,
+                    matchId: b.matchId,
+                    runner: b.runner,
+                    stake: b.stake,
+                    odds: b.odds,
+                    type: b.type,
+                    marketType: b.marketType,
+                    status: b.status,
+                    lockedAmount: b.lockedAmount,
+                    exposureGroup: b.exposureGroup,
+                }));
+            const redisCache = require('../services/upstashRedisCache');
+            redisCache.setUserMatchBets(currentUser.userId, rawMatchId, activeSelfBets, 15000);
+        }
 
         // 3. Resolve user details and master/parent usernames
         const userIds = [...new Set(bets.map(b => b.userId).filter(Boolean))];

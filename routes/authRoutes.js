@@ -66,9 +66,10 @@ router.post('/login', async (req, res) => {
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: SESSION_TTL_STR });
     const expiresAt = Date.now() + SESSION_TTL_SECONDS * 1000;
 
-    // Non-blocking background workspace pre-warm so Accounts, Final Sheet & Daily Report are ready immediately
+    // Non-blocking background workspace pre-warm so Accounts, Final Sheet, Daily Report & Bet Limits are ready immediately
     setImmediate(() => {
       reportCacheService.warmAdminWorkspace(user).catch(() => {});
+      require('../services/limitService').resolveUserEffectiveLimits(user.username).catch(() => {});
     });
 
     res.json({

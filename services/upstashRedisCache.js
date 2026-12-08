@@ -347,6 +347,30 @@ class UpstashRedisCache {
     this.fallbackCache.delete(`bpx:umb:${String(userId).toLowerCase().trim()}:${cleanMatch}`);
   }
 
+  getBetMatch(matchId) {
+    if (!matchId) return null;
+    const cleanMatch = String(matchId).trim().replace(/^id/i, '');
+    const entry = this.fallbackCache.get(`bpx:betmatch:${cleanMatch}`);
+    if (entry && Date.now() < entry.expiresAt) {
+      this.stats.hits++;
+      return entry.data;
+    }
+    this.fallbackCache.delete(`bpx:betmatch:${cleanMatch}`);
+    return null;
+  }
+
+  setBetMatch(matchId, matchDoc, ttlMs = 1000) {
+    if (!matchId || !matchDoc) return;
+    const cleanMatch = String(matchId).trim().replace(/^id/i, '');
+    this.fallbackCache.set(`bpx:betmatch:${cleanMatch}`, { data: matchDoc, expiresAt: Date.now() + ttlMs });
+  }
+
+  invalidateBetMatch(matchId) {
+    if (!matchId) return;
+    const cleanMatch = String(matchId).trim().replace(/^id/i, '');
+    this.fallbackCache.delete(`bpx:betmatch:${cleanMatch}`);
+  }
+
   // ─── Downline Accounts & Balances Cache (Instant Accounts UI) ────────
 
   async setDownlineAccounts(parentId, data, ttlMs = 300000) {

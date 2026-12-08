@@ -142,3 +142,15 @@ test('L1 user-match-bets cache stores, reads, and invalidates in 0ms', () => {
   redisCache.invalidateUserMatchBets('neha', 'id2702394576');
   assert.equal(redisCache.getUserMatchBets('neha', '2702394576'), null);
 });
+
+test('L1 bet-match cache stores, reads, and invalidates in 0ms', () => {
+  const sampleMatch = { matchId: 'id2702394576', teamA: 'Kuwait', teamB: 'Jersey', marketStatus: 'OPEN', layOddsA: 7 };
+  redisCache.setBetMatch('id2702394576', sampleMatch, 1000);
+  const hit = redisCache.getBetMatch('2702394576');
+  assert.ok(hit);
+  assert.equal(hit.teamA, 'Kuwait');
+  assert.equal(hit.layOddsA, 7);
+
+  redisCache.invalidateBetMatch('2702394576');
+  assert.equal(redisCache.getBetMatch('id2702394576'), null);
+});

@@ -719,9 +719,12 @@ app.post('/api/user/bet', auth, async (req, res) => {
 
     const redisCache = require('./services/upstashRedisCache');
     const { resolveUserEffectiveLimits } = require('./services/limitService');
+    const cachedBetMatch = redisCache.getBetMatch(cleanMatchId);
     const cachedUserMatchBets = redisCache.getUserMatchBets(req.user.userId, cleanMatchId);
     const [activeMatchDocInitial, preResolvedLimits, existingActiveBets] = await Promise.all([
-      Match.findOne({ matchId: { $in: [matchId, altMatchId] } }).select(baseMatchSelect + marketSpecificField).lean(),
+      cachedBetMatch !== null
+        ? Promise.resolve(cachedBetMatch)
+        : Match.findOne({ matchId: { $in: [matchId, altMatchId] } }).select(baseMatchSelect + marketSpecificField).lean(),
       resolveUserEffectiveLimits(req.user.userId),
       cachedUserMatchBets !== null
         ? Promise.resolve(cachedUserMatchBets)
@@ -731,6 +734,10 @@ app.post('/api/user/bet', auth, async (req, res) => {
             status: { $in: ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched'] },
           }).select('matchId runner stake odds type marketType status lockedAmount exposureGroup').lean(),
     ]);
+
+    if (cachedBetMatch === null && activeMatchDocInitial) {
+      redisCache.setBetMatch(cleanMatchId, activeMatchDocInitial, 1000);
+    }
 
     let activeMatchDoc = activeMatchDocInitial;
     if (!activeMatchDoc) {

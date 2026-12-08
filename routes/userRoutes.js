@@ -23,6 +23,9 @@ router.get('/wallet', auth, async (req, res) => {
       });
     }
 
+    // Pre-warm effective bet limits in L1/Redis so subsequent bet placement skips ancestor DB lookups
+    resolveUserEffectiveLimits(userId).catch(() => {});
+
     // ⚡ Fast Redis Cache Read (sub-5ms)
     const cachedWallet = await redisCache.getUserWallet(userId);
     if (cachedWallet) {
