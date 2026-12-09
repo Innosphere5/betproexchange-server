@@ -154,3 +154,42 @@ test('L1 bet-match cache stores, reads, and invalidates in 0ms', () => {
   redisCache.invalidateBetMatch('2702394576');
   assert.equal(redisCache.getBetMatch('id2702394576'), null);
 });
+
+test('SupabaseService backs off gracefully on Database connection error without spamming', async () => {
+  const { SupabaseService } = require('../services/supabaseService');
+  let calls = 0;
+  const makeDownClient = () => ({
+    from() {
+      calls += 1;
+      const chain = {
+        delete() { return chain; },
+        in() { return chain; },
+        select() { return Promise.resolve({ data: null, error: { code: 'PGRST000', message: 'Database connection error.' } }); },
+        limit() { return Promise.resolve({ data: null, error: { code: 'PGRST000', message: 'Database connection error.' } }); },
+      };
+      return chain;
+    },
+  });
+
+  const svc = new SupabaseService({
+    nodes: [
+      { name: 'primary', url: 'https://p.supabase.co', client: makeDownClient() },
+      { name: 'secondary', url: 'https://s.supabase.co', client: makeDownClient() },
+    ],
+  });
+
+  const r1 = await svc.deleteMatchResultsByIds(['m1']);
+  assert.equal(r1.deletedCount, 0);
+  assert.equal(calls, 2);
+
+  // Second call during cooldown must skip without hammering the down DBs
+  const r2 = await svc.deleteMatchResultsByIds(['m1']);
+  assert.equal(r2.deletedCount, 0);
+  assert.equal(r2.skipped, true);
+  assert.equal(calls, 2);
+
+  const health = await svc.healthCheck();
+  assert.equal(health.reachable, false);
+  assert.equal(health.nodes[0].reachable, false);
+  assert.equal(health.nodes[1].reachable, false);
+});

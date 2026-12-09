@@ -133,6 +133,24 @@ class SupabaseService {
     );
   }
 
+  _isDatabaseConnectionError(error) {
+    if (!error) return false;
+    const code = String(error.code || '').toUpperCase();
+    const msg = `${error.message || ''} ${error.details || ''} ${error.hint || ''}`.toLowerCase();
+    return (
+      code === 'PGRST000' ||
+      code === 'PGRST001' ||
+      code === 'PGRST002' ||
+      msg.includes('database connection error') ||
+      msg.includes('could not query the database for the schema cache') ||
+      msg.includes('econnrefused') ||
+      msg.includes('connection refused') ||
+      msg.includes('fetch failed') ||
+      msg.includes('enotfound') ||
+      msg.includes('etimedout')
+    );
+  }
+
   /**
    * Detect storage full, quota exhausted, rate limits, paused project, or max connection limits.
    */
@@ -189,11 +207,6 @@ class SupabaseService {
     }
     result.push(...readyOthers);
 
-    // If all nodes are in cooldown, try any client whose schema isn't missing as last resort
-    if (result.length === 0) {
-      const nonSchemaBlocked = this.nodes.filter((n) => n.client && now >= n.schemaMissingUntil);
-      return nonSchemaBlocked.length > 0 ? nonSchemaBlocked : this.nodes.filter((n) => n.client);
-    }
     return result;
   }
 
@@ -230,16 +243,25 @@ class SupabaseService {
         );
       }
     } else if (this._isLimitOrCapacityError(error)) {
+      const wasDegraded = Date.now() < node.degradedUntil;
       node.degradedUntil = Date.now() + LIMIT_COOLDOWN_MS;
       const errMsg = String(error.message || '').toLowerCase();
       node.degradedIsCapacityOnly = !errMsg.includes('paused') && Number(error.status) !== 429;
       node.degradedReason = error.message || 'Quota/storage limit reached';
-      console.warn(`[Supabase:${node.name}] 🔴 Capacity/Limit hit during ${op} (${node.degradedReason}). Failing over!`);
+      if (!wasDegraded) {
+        console.warn(`[Supabase:${node.name}] 🔴 Capacity/Limit hit during ${op} (${node.degradedReason}). Failing over!`);
+      }
     } else {
-      node.degradedUntil = Date.now() + TRANSIENT_COOLDOWN_MS;
+      const wasDegraded = Date.now() < node.degradedUntil;
+      const backoffMs = this._isDatabaseConnectionError(error)
+        ? Math.min(5 * 60 * 1000, TRANSIENT_COOLDOWN_MS * Math.pow(2, Math.min(4, node.consecutiveFailures - 1)))
+        : TRANSIENT_COOLDOWN_MS;
+      node.degradedUntil = Date.now() + backoffMs;
       node.degradedIsCapacityOnly = false;
       node.degradedReason = error.message || String(error);
-      console.warn(`[Supabase:${node.name}] ⚠️ ${op} error:`, node.degradedReason);
+      if (!wasDegraded || node.consecutiveFailures === 1) {
+        console.warn(`[Supabase:${node.name}] ⚠️ ${op} error: ${node.degradedReason} (backing off ${Math.round(backoffMs / 1000)}s)`);
+      }
     }
 
     // Automatically promote another healthy node if this was the active node
@@ -659,12 +681,7 @@ class SupabaseService {
           notice: 'Run supabase/migrations/001_betpro_dual_db.sql in Supabase SQL Editor',
         };
       }
-      const errMsg = String(error.message || '').toLowerCase();
-      const isNetworkErr =
-        errMsg.includes('fetch failed') ||
-        errMsg.includes('enotfound') ||
-        errMsg.includes('econnrefused') ||
-        errMsg.includes('etimedout');
+      const isNetworkErr = this._isDatabaseConnectionError(error);
       return {
         name: node.name,
         url: node.url,
