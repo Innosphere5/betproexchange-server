@@ -25,6 +25,7 @@ const ENGINE_CONFIG = {
   staleMs: 45000,
   freshStreakToReopen: 1,
   pEarlyEndMax: 0.65,
+  endZoneBalls: { line: 1, fancy2: 1, evenodd: 2, lastfigure: 1 },
 };
 
 import Match from '../../models/Match.js';

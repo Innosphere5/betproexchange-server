@@ -59,11 +59,13 @@ test('computeMatchOdds computes calibrated odds for live match', () => {
   const openFancy = res.fancyMarkets.filter(f => f.status === 'OPEN');
   assert.ok(openFancy.length > 0, 'Must have active OPEN fancy markets for future overs');
 
-  // Verify spread: yesLine >= noLine and rates are valid numbers
+  // Verify spread/same-line: backPrice >= layPrice and valid fancy rates (100/100 or 5-step 75..125)
   for (const f of openFancy) {
     assert.ok(f.backPrice >= f.layPrice, `${f.name}: back ${f.backPrice} should be >= lay ${f.layPrice}`);
-    assert.equal(f.backVol, '100');
-    assert.equal(f.layVol, '100');
+    const rB = Number(f.backVol);
+    const rL = Number(f.layVol);
+    assert.ok(rB >= 70 && rB <= 130 && rB % 5 === 0, `${f.name}: backVol ${f.backVol} invalid`);
+    assert.ok(rL >= 70 && rL <= 130 && rL % 5 === 0, `${f.name}: layVol ${f.layVol} invalid`);
   }
 
   // Check Figure market (universal rate 8.85, always OPEN)

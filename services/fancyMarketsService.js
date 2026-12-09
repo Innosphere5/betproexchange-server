@@ -56,13 +56,39 @@ class FancyMarketsService {
   }
 
   /**
-   * Cached & throttled calibrated Monte Carlo odds computation (recomputes when score changes or >=5s)
+   * Look up live Oddspapi quotes cached in oddsApiLiveService (if active) so score updates
+   * and ensureMatchMarkets never lose real Betfair Exchange Fancy / Tied Match quotes.
    */
-  getCalibratedOdds(match) {
+  _getCachedNormalizedOdds(match) {
+    if (!match) return null;
+    try {
+      const oddsApiLiveService = require('./oddsApiLiveService');
+      if (typeof oddsApiLiveService?.getCachedEventQuotesForMatch === 'function') {
+        return oddsApiLiveService.getCachedEventQuotesForMatch(
+          match.matchId,
+          match.roanuzMatchKey,
+          match.oddsApiEventId
+        );
+      }
+    } catch (_) { }
+    return null;
+  }
+
+  /**
+   * Cached & throttled calibrated Monte Carlo odds computation (recomputes when score or Betfair anchor changes or >=5s)
+   */
+  getCalibratedOdds(match, options = {}) {
     if (!match || !pricingEngine || !pricingEngine.computeMatchOdds) return null;
     const matchId = String(match.matchId || match._id || 'match');
     const now = Date.now();
-    const scoreKey = `${match.status}_${match.score?.overs}_${match.score?.runs}_${match.score?.wickets}_${match.score?.battingTeam}`;
+    const bfList = Array.isArray(options.betfairFancyMarkets)
+      ? options.betfairFancyMarkets
+      : (Array.isArray(match.betfairFancyMarkets) ? match.betfairFancyMarkets : []);
+    const bfAnchorSig = bfList
+      .filter(b => b && b.status !== 'SUSPENDED')
+      .map(b => `${b.innings || 1}:${b.overN}:${b.backOdds?.[0]?.price || ''}:${b.layOdds?.[0]?.price || ''}`)
+      .join('|');
+    const scoreKey = `${match.status}_${match.score?.overs}_${match.score?.runs}_${match.score?.wickets}_${match.score?.battingTeam}_${bfAnchorSig}`;
 
     const cached = this.computedOddsCache.get(matchId);
     if (cached && cached.scoreKey === scoreKey && (now - cached.time < 5000)) {
@@ -70,7 +96,9 @@ class FancyMarketsService {
     }
 
     try {
-      const computed = pricingEngine.computeMatchOdds(match);
+      const computed = pricingEngine.computeMatchOdds(match, {
+        betfairFancyMarkets: bfList
+      });
       this.computedOddsCache.set(matchId, { scoreKey, time: now, computed });
       return computed;
     } catch (calcErr) {
@@ -115,10 +143,17 @@ class FancyMarketsService {
 
   /**
    * Format available back/lay depth arrays from OddsPapi meta quotes
+   * (sorted best-first: Back descending, Lay ascending).
    */
-  formatDepthSlots(available) {
+  formatDepthSlots(available, sortSide = null) {
     if (!Array.isArray(available)) return [];
-    return available.slice(0, 3).map(slot => ({
+    const list = available.filter(slot => slot && Number(slot.price) > 0);
+    if (sortSide === 'back') {
+      list.sort((a, b) => Number(b.price) - Number(a.price));
+    } else if (sortSide === 'lay') {
+      list.sort((a, b) => Number(a.price) - Number(b.price));
+    }
+    return list.slice(0, 3).map(slot => ({
       price: Number(slot.price),
       volume: this.formatVolume(slot.size)
     }));
@@ -141,33 +176,59 @@ class FancyMarketsService {
       };
     }
 
-    for (const [bkKey, outcomes] of Object.entries(normalizedOdds)) {
-      if (!outcomes || typeof outcomes !== 'object') continue;
+    const bkEntries = Object.entries(normalizedOdds).filter(
+      ([, outcomes]) => outcomes && typeof outcomes === 'object'
+    );
+    // Prioritize Betfair Exchange / exchange feeds over soft books
+    bkEntries.sort(([a], [b]) => {
+      const la = a.toLowerCase();
+      const lb = b.toLowerCase();
+      const exA = la.includes('betfair') || la.includes('ex') ? 1 : 0;
+      const exB = lb.includes('betfair') || lb.includes('ex') ? 1 : 0;
+      return exB - exA;
+    });
+
+    for (const [bkKey, outcomes] of bkEntries) {
       const quotes = Array.isArray(outcomes) ? outcomes : Object.values(outcomes);
 
       // 1. Dedicated Tied Match Market (MarketId 276 or 274)
-      const tiedQuotes = quotes.filter(q => q && (q.marketId === 276 || q.marketId === 274 || String(q.marketType).includes('tied-match')));
+      const tiedQuotes = quotes.filter(q => q && (Number(q.marketId) === 276 || Number(q.marketId) === 274 || String(q.marketType || q.marketName || '').toLowerCase().includes('tied')));
       if (tiedQuotes.length > 0) {
-        const yesQuote = tiedQuotes.find(q => q.outcomeId === 276 || q.outcomeName === '1' || q.outcomeName === 'Yes') || tiedQuotes[0];
-        const noQuote = tiedQuotes.find(q => q.outcomeId === 277 || q.outcomeName === '2' || q.outcomeName === 'No');
+        const normName = (q) => String(q?.outcomeName || q?.name || '').trim().toLowerCase();
+        const yesQuote = tiedQuotes.find(q => Number(q.outcomeId) === 276 || ['1', 'yes', 'tie'].includes(normName(q))) || tiedQuotes[0];
+        const noQuote = tiedQuotes.find(q => Number(q.outcomeId) === 277 || ['2', 'no'].includes(normName(q)));
 
-        const yesBack = yesQuote?.meta?.availableToBack?.length > 0
-          ? this.formatDepthSlots(yesQuote.meta.availableToBack)
-          : (yesQuote?.price ? [{ price: Number(yesQuote.price), volume: this.formatVolume(yesQuote.limit) }] : []);
+        let yesBack = yesQuote?.meta?.availableToBack?.length > 0
+          ? this.formatDepthSlots(yesQuote.meta.availableToBack, 'back')
+          : (Number(yesQuote?.price) > 0 ? [{ price: Number(yesQuote.price), volume: this.formatVolume(yesQuote.limit) }] : []);
 
-        const yesLay = yesQuote?.meta?.availableToLay?.length > 0
-          ? this.formatDepthSlots(yesQuote.meta.availableToLay)
+        let yesLay = yesQuote?.meta?.availableToLay?.length > 0
+          ? this.formatDepthSlots(yesQuote.meta.availableToLay, 'lay')
           : (yesBack.length > 0 ? [{ price: Number((yesBack[0].price * 1.05).toFixed(1)), volume: '100' }] : []);
 
-        const noBack = noQuote?.meta?.availableToBack?.length > 0
-          ? this.formatDepthSlots(noQuote.meta.availableToBack)
-          : (noQuote?.price ? [{ price: Number(noQuote.price), volume: this.formatVolume(noQuote.limit) }] : []);
+        let noBack = noQuote?.meta?.availableToBack?.length > 0
+          ? this.formatDepthSlots(noQuote.meta.availableToBack, 'back')
+          : (Number(noQuote?.price) > 0 ? [{ price: Number(noQuote.price), volume: this.formatVolume(noQuote.limit) }] : []);
 
-        const noLay = noQuote?.meta?.availableToLay?.length > 0
-          ? this.formatDepthSlots(noQuote.meta.availableToLay)
-          : (noBack.length > 0 ? [{ price: Number((noBack[0].price * 1.02).toFixed(2)), volume: '100' }] : []);
+        let noLay = noQuote?.meta?.availableToLay?.length > 0
+          ? this.formatDepthSlots(noQuote.meta.availableToLay, 'lay')
+          : (noBack.length > 0 ? [{ price: Number(Math.max(1.01, noBack[0].price * 1.01).toFixed(2)), volume: '100' }] : []);
 
-        const isMarketOpen = (yesQuote && yesQuote.active !== false && yesQuote.price > 0) || (noQuote && noQuote.active !== false);
+        // Fill complementary No runner from Yes exchange quotes if No depth was omitted
+        if (noBack.length === 0 && yesLay.length > 0 && yesLay[0].price > 1.05) {
+          const pNo = 1 / (1 - 1 / yesLay[0].price);
+          noBack = [{ price: Number(Math.max(1.01, Math.min(1.05, pNo)).toFixed(2)), volume: '1.5M' }];
+        }
+        if (noLay.length === 0 && yesBack.length > 0 && yesBack[0].price > 1.05) {
+          const pNoLay = 1 / (1 - 1 / yesBack[0].price);
+          noLay = [{ price: Number(Math.max(1.02, Math.min(1.10, pNoLay)).toFixed(2)), volume: '1.5M' }];
+        }
+
+        const yesHasQuotes = yesQuote && yesQuote.active !== false && yesQuote.marketActive !== false &&
+          (Number(yesQuote.price) > 0 || yesBack.length > 0 || yesLay.length > 0);
+        const noHasQuotes = noQuote && noQuote.active !== false && noQuote.marketActive !== false &&
+          (Number(noQuote.price) > 0 || noBack.length > 0 || noLay.length > 0);
+        const isMarketOpen = Boolean(yesHasQuotes || noHasQuotes);
 
         return {
           name: 'TIED MATCH',
@@ -189,15 +250,15 @@ class FancyMarketsService {
       }
 
       // 2. Fallback to 1X2 Market (MarketId 273), where Outcome 274 is Tie ("X")
-      const x2Quotes = quotes.filter(q => q && (q.marketId === 273 || q.marketType === '1x2'));
-      const tieOutcome = x2Quotes.find(q => q.outcomeId === 274 || q.outcomeName === 'X');
-      if (tieOutcome && tieOutcome.price > 0) {
+      const x2Quotes = quotes.filter(q => q && (Number(q.marketId) === 273 || q.marketType === '1x2'));
+      const tieOutcome = x2Quotes.find(q => Number(q.outcomeId) === 274 || String(q.outcomeName || '').trim().toLowerCase() === 'x');
+      if (tieOutcome && (Number(tieOutcome.price) > 0 || tieOutcome.meta?.availableToBack?.length > 0)) {
         const yesBack = tieOutcome.meta?.availableToBack?.length > 0
-          ? this.formatDepthSlots(tieOutcome.meta.availableToBack)
+          ? this.formatDepthSlots(tieOutcome.meta.availableToBack, 'back')
           : [{ price: Number(tieOutcome.price), volume: this.formatVolume(tieOutcome.limit) }];
 
         const yesLay = tieOutcome.meta?.availableToLay?.length > 0
-          ? this.formatDepthSlots(tieOutcome.meta.availableToLay)
+          ? this.formatDepthSlots(tieOutcome.meta.availableToLay, 'lay')
           : [];
 
         return {
@@ -212,7 +273,7 @@ class FancyMarketsService {
             },
             {
               name: 'No',
-              backOdds: [],
+              backOdds: [{ price: 1.01, volume: '1.5M' }],
               layOdds: [{ price: 1.02, volume: '1.5M' }]
             }
           ]
@@ -605,11 +666,12 @@ class FancyMarketsService {
       } else {
         // Case B: Direct Betfair Exchange LINE quote with `meta.availableToBack` / `meta.availableToLay`
         const primary = sourceQuotes[0];
-        const rawBack = Array.isArray(primary?.meta?.availableToBack) ? primary.meta.availableToBack : [];
-        const rawLay = Array.isArray(primary?.meta?.availableToLay) ? primary.meta.availableToLay : [];
+        const rawBack = Array.isArray(primary?.meta?.availableToBack) ? [...primary.meta.availableToBack] : [];
+        const rawLay = Array.isArray(primary?.meta?.availableToLay) ? [...primary.meta.availableToLay] : [];
 
         backOdds = rawBack
           .filter((b) => b && Number(b.price) >= 1)
+          .sort((a, b) => Number(a.price) - Number(b.price))
           .slice(0, 3)
           .map((b) => ({
             price: Number(b.price),
@@ -618,6 +680,7 @@ class FancyMarketsService {
 
         layOdds = rawLay
           .filter((l) => l && Number(l.price) >= 1)
+          .sort((a, b) => Number(b.price) - Number(a.price))
           .slice(0, 3)
           .map((l) => ({
             price: Number(l.price),
@@ -679,18 +742,30 @@ class FancyMarketsService {
       }
     } catch (e) { }
 
-    // Compute calibrated Monte Carlo odds (cached & throttled)
+    // Resolve cached Oddspapi quotes if available so Betfair Fancy / Tied Match stay fresh
+    const cachedOdds = this._getCachedNormalizedOdds(match);
+    const extractedBf = cachedOdds ? this.extractBetfairFancyMarkets(cachedOdds, match) : [];
+    const activeBfFancy = extractedBf.length > 0
+      ? extractedBf
+      : (Array.isArray(match.betfairFancyMarkets) ? match.betfairFancyMarkets : []);
+
+    // Compute calibrated Monte Carlo odds anchored to live Betfair Fancy lines when available
     await getPricingEngine();
-    const computed = this.getCalibratedOdds(match);
+    const computed = this.getCalibratedOdds(match, { betfairFancyMarkets: activeBfFancy });
 
     let hasChanges = false;
+
+    if (extractedBf.length > 0 && JSON.stringify(extractedBf) !== JSON.stringify(match.betfairFancyMarkets)) {
+      match.betfairFancyMarkets = extractedBf;
+      hasChanges = true;
+    }
 
     // 1. Fancy Markets
     if (computed?.fancyMarkets?.length > 0) {
       match.fancyMarkets = computed.fancyMarkets;
       hasChanges = true;
     } else if (!match.fancyMarkets || match.fancyMarkets.length === 0) {
-      match.fancyMarkets = this.extractFancyMarkets(null, match, computed);
+      match.fancyMarkets = this.extractFancyMarkets(cachedOdds, match, computed);
       hasChanges = true;
     }
 
@@ -699,7 +774,7 @@ class FancyMarketsService {
       match.figureMarkets = this.normalizeAlwaysOpenFigureMarkets(computed.figureMarkets);
       hasChanges = true;
     } else if (!match.figureMarkets || match.figureMarkets.length === 0) {
-      match.figureMarkets = this.extractFigureMarkets(null, match, computed);
+      match.figureMarkets = this.extractFigureMarkets(cachedOdds, match, computed);
       hasChanges = true;
     } else {
       const normalizedFigs = this.normalizeAlwaysOpenFigureMarkets(match.figureMarkets);
@@ -714,7 +789,7 @@ class FancyMarketsService {
       match.evenOddMarkets = computed.evenOddMarkets;
       hasChanges = true;
     } else if (!match.evenOddMarkets || match.evenOddMarkets.length === 0) {
-      match.evenOddMarkets = this.extractEvenOddMarkets(null, match, computed);
+      match.evenOddMarkets = this.extractEvenOddMarkets(cachedOdds, match, computed);
       hasChanges = true;
     }
 
@@ -724,6 +799,12 @@ class FancyMarketsService {
     if (isTestFmt) {
       if (match.tiedMatchMarket) {
         match.tiedMatchMarket = null;
+        hasChanges = true;
+      }
+    } else if (cachedOdds) {
+      const freshTied = this.extractTiedMatch(cachedOdds);
+      if (freshTied.status === 'OPEN' || !match.tiedMatchMarket) {
+        match.tiedMatchMarket = freshTied;
         hasChanges = true;
       }
     } else if (!match.tiedMatchMarket) {
@@ -851,6 +932,7 @@ class FancyMarketsService {
               fancyMarkets: match.fancyMarkets,
               figureMarkets: match.figureMarkets,
               evenOddMarkets: match.evenOddMarkets,
+              betfairFancyMarkets: match.betfairFancyMarkets || [],
               tiedMatchMarket: match.tiedMatchMarket,
               backOddsA: match.backOddsA,
               layOddsA: match.layOddsA,
@@ -945,35 +1027,55 @@ class FancyMarketsService {
 
       const isActuallyLive = isLive || match.status === 'live' || match.inplay === true;
 
+      const effectiveOdds = normalizedOdds || this._getCachedNormalizedOdds(match);
+
       // 1. Tied Match (Others) is ONLY for T10, T20, ODI matches (Test matches use The Draw in Match Odds)
       const { isTestMatchFormat } = require('./fixtureFilter');
       const isTestFmt = isTestMatchFormat(match);
-      const tiedMatchMarket = isTestFmt ? null : this.extractTiedMatch(normalizedOdds);
+      let tiedMatchMarket = match.tiedMatchMarket || null;
+      if (isTestFmt) {
+        tiedMatchMarket = null;
+      } else if (effectiveOdds) {
+        const extractedTied = this.extractTiedMatch(effectiveOdds);
+        const hasExplicitTiedSource = Object.values(effectiveOdds).some((outcomes) => {
+          const list = Array.isArray(outcomes) ? outcomes : Object.values(outcomes || {});
+          return list.some((q) => q && (Number(q.marketId) === 276 || Number(q.marketId) === 274 || String(q.marketType || q.marketName || '').toLowerCase().includes('tied')));
+        });
+        // Never wipe a live OPEN tiedMatchMarket with SUSPENDED just because a partial quote snapshot lacked 276
+        if (extractedTied.status === 'OPEN' || !tiedMatchMarket || hasExplicitTiedSource) {
+          tiedMatchMarket = extractedTied;
+        }
+      } else if (!tiedMatchMarket) {
+        tiedMatchMarket = this.extractTiedMatch(null);
+      }
 
-      // 2. Compute calculated odds via pricingEngine (cached & throttled)
-      const computed = this.getCalibratedOdds(match);
+      // 2. Extract real Betfair Fancy first, then compute calibrated Fancy 2 anchored to Betfair lines
+      const extractedBf = effectiveOdds ? this.extractBetfairFancyMarkets(effectiveOdds, match) : [];
+      const betfairFancyMarkets = extractedBf.length > 0
+        ? extractedBf
+        : (Array.isArray(match.betfairFancyMarkets) ? match.betfairFancyMarkets : []);
 
-      // 3. Assemble markets
-      const betfairFancyMarkets = this.extractBetfairFancyMarkets(normalizedOdds, match);
+      await getPricingEngine();
+      const computed = this.getCalibratedOdds(match, { betfairFancyMarkets });
 
       const fancyMarkets = (computed?.fancyMarkets?.length > 0)
         ? computed.fancyMarkets
-        : this.extractFancyMarkets(normalizedOdds, match, computed);
+        : this.extractFancyMarkets(effectiveOdds, match, computed);
 
       const figureMarkets = this.normalizeAlwaysOpenFigureMarkets(
         (computed?.figureMarkets?.length > 0)
           ? computed.figureMarkets
-          : this.extractFigureMarkets(normalizedOdds, match, computed)
+          : this.extractFigureMarkets(effectiveOdds, match, computed)
       );
 
       const evenOddMarkets = (computed?.evenOddMarkets?.length > 0)
         ? computed.evenOddMarkets
-        : this.extractEvenOddMarkets(normalizedOdds, match, computed);
+        : this.extractEvenOddMarkets(effectiveOdds, match, computed);
 
       // Update match document in cache/memory
       match.tiedMatchMarket = tiedMatchMarket;
-      if (betfairFancyMarkets.length > 0 || (match.betfairFancyMarkets && match.betfairFancyMarkets.length > 0 && normalizedOdds)) {
-        match.betfairFancyMarkets = betfairFancyMarkets;
+      if (extractedBf.length > 0 || (match.betfairFancyMarkets && match.betfairFancyMarkets.length > 0 && normalizedOdds)) {
+        match.betfairFancyMarkets = extractedBf;
       }
       match.evenOddMarkets = evenOddMarkets;
       match.fancyMarkets = fancyMarkets;

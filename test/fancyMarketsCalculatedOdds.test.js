@@ -129,3 +129,50 @@ test('extractEvenOddMarkets falls back to pricingEngine when normalizedOdds is n
   }
 });
 
+test('pricingEngine anchors Fancy 2 to Betfair Fancy line, opens current over at x.3, and emits Over Run Only', () => {
+  const swMatch = {
+    matchId: 'sw_parity_test',
+    teamA: 'Sharjah Warriors',
+    teamB: 'Abu Dhabi Knight Riders',
+    league: 'ILT20',
+    status: 'live',
+    format: 't20',
+    score: {
+      teamA_runs: '147/3',
+      teamB_runs: '0/0',
+      overs: '16.3',
+      wickets: 3,
+      battingTeam: 'teamA',
+      battingTeamName: 'Sharjah Warriors',
+      bowlingTeamName: 'Abu Dhabi Knight Riders',
+      innings: 1,
+    }
+  };
+
+  const bfMarkets = [
+    {
+      innings: 1,
+      overN: 20,
+      line: 186.5,
+      backOdds: [{ price: 187, volume: '12.9M' }, { price: 188, volume: '19.1M' }],
+      layOdds: [{ price: 186, volume: '18.7M' }, { price: 185, volume: '3.9M' }],
+      status: 'OPEN',
+    }
+  ];
+
+  const computed = pricingEngine.computeMatchOdds(swMatch, { betfairFancyMarkets: bfMarkets });
+  const over20 = computed.fancyMarkets.find(f => f.name === '20 Over Run SW');
+  const over17 = computed.fancyMarkets.find(f => f.name === '17 Over Run SW');
+  const over18Only = computed.fancyMarkets.find(f => f.name === '18 Over Run Only SW');
+
+  assert.ok(over20, '20 Over Run SW must be present');
+  assert.equal(over20.status, 'OPEN');
+  assert.equal(over20.backPrice, 187);
+  assert.equal(over20.layPrice, 187);
+  assert.ok(Number(over20.backVol) <= 100 && Number(over20.layVol) >= 100, `Expected bpexch-style rates, got ${over20.backVol}/${over20.layVol}`);
+
+  assert.ok(over17 && over17.status === 'OPEN', '17 Over Run SW must remain OPEN with 3 balls left');
+  assert.ok(over18Only && over18Only.status === 'OPEN', '18 Over Run Only SW single-over fancy must be emitted OPEN');
+  assert.ok(over18Only.backPrice >= over18Only.layPrice);
+});
+

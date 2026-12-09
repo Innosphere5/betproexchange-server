@@ -228,3 +228,88 @@ test('OddsApiLiveService propagates live event odds to ALL linked sibling matche
     oddsApiLive.writeQueue.delete(siblingId);
   }
 });
+
+test('extractTiedMatch sorts ladder best-first and stays OPEN when meta depth is present', () => {
+  const tied = fancyMarketsService.extractTiedMatch({
+    pinnacle: {
+      q1: { marketId: 271, outcomeId: 271, price: 1.5, active: true },
+    },
+    'betfair-ex': {
+      qYes: {
+        marketId: 276,
+        outcomeId: 276,
+        outcomeName: 'Yes',
+        price: 0,
+        active: true,
+        meta: {
+          availableToBack: [{ price: 50, size: 128900 }, { price: 60, size: 3400 }, { price: 55, size: 9000 }],
+          availableToLay: [{ price: 75, size: 45000 }, { price: 65, size: 27000 }, { price: 70, size: 14800 }],
+        },
+      },
+      qNo: {
+        marketId: 276,
+        outcomeId: 277,
+        outcomeName: 'No',
+        price: 0,
+        active: true,
+        meta: {
+          availableToBack: [{ price: 1.01, size: 11300000 }],
+          availableToLay: [{ price: 1.04, size: 4100000 }, { price: 1.02, size: 7000000 }, { price: 1.03, size: 20300000 }],
+        },
+      },
+    },
+  });
+
+  assert.equal(tied.status, 'OPEN');
+  assert.deepEqual(tied.runners[0].backOdds.map(o => o.price), [60, 55, 50]);
+  assert.deepEqual(tied.runners[0].layOdds.map(o => o.price), [65, 70, 75]);
+  assert.deepEqual(tied.runners[1].backOdds.map(o => o.price), [1.01]);
+  assert.deepEqual(tied.runners[1].layOdds.map(o => o.price), [1.02, 1.03, 1.04]);
+});
+
+test('processLiveMarkets preserves OPEN tiedMatchMarket and reads cached Oddspapi quotes on score updates', async () => {
+  const Match = require('../models/Match');
+  const oddsApiLive = require('../services/oddsApiLiveService');
+  const matchId = 'id_test_score_preserves_tied';
+  const eventId = 'ev_test_score_preserves_tied';
+
+  const origFindOne = Match.findOne;
+  const origUpdateOne = Match.updateOne;
+  const matchDoc = {
+    matchId,
+    teamA: 'Sharjah Warriors',
+    teamB: 'Abu Dhabi Knight Riders',
+    league: 'ILT20',
+    status: 'live',
+    inplay: true,
+    format: 't20',
+    score: { teamA_runs: '147/3', overs: '16.3', wickets: 3, battingTeam: 'teamA', battingTeamName: 'Sharjah Warriors' },
+    tiedMatchMarket: { name: 'TIED MATCH', maxBet: 500000, status: 'OPEN', runners: [{ name: 'Yes', backOdds: [{ price: 60, volume: '3.4K' }], layOdds: [] }, { name: 'No', backOdds: [{ price: 1.01, volume: '11.3M' }], layOdds: [] }] },
+  };
+
+  Match.findOne = async () => matchDoc;
+  Match.updateOne = async () => ({ acknowledged: true });
+  oddsApiLive.eventToMatchId.set(eventId, matchId);
+  oddsApiLive.eventQuotes.set(eventId, {
+    'betfair-ex': {
+      qYes: { marketId: 276, outcomeId: 276, outcomeName: 'Yes', active: true, meta: { availableToBack: [{ price: 60, size: 3400 }], availableToLay: [{ price: 65, size: 27000 }] } },
+      qNo: { marketId: 276, outcomeId: 277, outcomeName: 'No', active: true, meta: { availableToBack: [{ price: 1.01, size: 11300000 }], availableToLay: [{ price: 1.02, size: 7000000 }] } },
+      qLine: { marketId: 2721992, outcomeId: 2721992, handicap: 186.5, price: 1.94, active: true, limit: 12900000 },
+    },
+  });
+
+  try {
+    await fancyMarketsService.processLiveMarkets({ matchId, normalizedOdds: null, io: null, isLive: true });
+    assert.equal(matchDoc.tiedMatchMarket.status, 'OPEN');
+    assert.ok(Array.isArray(matchDoc.betfairFancyMarkets) && matchDoc.betfairFancyMarkets.length === 1);
+    assert.equal(matchDoc.betfairFancyMarkets[0].name, '1st Innings 20 Overs Line');
+    assert.equal(matchDoc.betfairFancyMarkets[0].backOdds[0].price, 187);
+  } finally {
+    Match.findOne = origFindOne;
+    Match.updateOne = origUpdateOne;
+    oddsApiLive.eventToMatchId.delete(eventId);
+    oddsApiLive.eventQuotes.delete(eventId);
+    fancyMarketsService.matchCache.delete(matchId);
+    fancyMarketsService.computedOddsCache.delete(matchId);
+  }
+});

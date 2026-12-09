@@ -108,7 +108,13 @@ export function computeMatchOdds(match, options = {}) {
   stateSeqMap.set(matchId, stateSeq);
 
   const formatKey = detectFormat(match);
-  const fmt = O.FORMATS[formatKey] || O.FORMATS.T20;
+  const LIVE_FORMATS = {
+    T20:  { maxBalls: 120, pseudoBalls: 24, phases: [{ from: 0, rpo: 7.7, wkt: 0.044 }, { from: 36, rpo: 7.8, wkt: 0.048 }, { from: 96, rpo: 11.4, wkt: 0.068 }] },
+    ODI:  { maxBalls: 300, pseudoBalls: 54, phases: [{ from: 0, rpo: 5.5, wkt: 0.020 }, { from: 60, rpo: 5.4, wkt: 0.024 }, { from: 240, rpo: 8.6, wkt: 0.045 }] },
+    TEST: O.FORMATS.TEST,
+  };
+  const fmt = LIVE_FORMATS[formatKey] || LIVE_FORMATS.T20;
+  const maxOvers = formatKey === 'ODI' ? 50 : (formatKey === 'TEST' ? 100 : 20);
 
   // Active batting state
   const sc = match.score || {};
@@ -126,6 +132,7 @@ export function computeMatchOdds(match, options = {}) {
   const legalBalls = parseLegalBalls(sc.overs);
   const target = (sc.target && Number(sc.target) > 0) ? Number(sc.target) : null;
   const currentOver = Math.floor(legalBalls / 6);
+  const curInnings = Number(sc.innings) || ((battingTeamKey === 'teamB' && parseRuns(sc.teamA_runs) > 0) ? 2 : 1);
 
   const st = {
     runs: Math.max(0, runs),
@@ -134,8 +141,50 @@ export function computeMatchOdds(match, options = {}) {
     target: target
   };
 
-  const lambda = O.liveLambda(fmt, st);
+  let lambda = O.liveLambda(fmt, st);
   const baseSeed = (stateSeq * 10007 + legalBalls * 31 + runs * 17) & 0x7fffffff;
+
+  // Optional Betfair Exchange market anchoring: when real Betfair Fancy quotes exist for
+  // an active over/innings line, solve the implied scoring multiplier so Fancy 2 stays in lockstep.
+  const bfList = Array.isArray(options.betfairFancyMarkets) ? options.betfairFancyMarkets : [];
+  let primaryAnchor = null;
+  for (const bf of bfList) {
+    if (!bf || bf.status === 'SUSPENDED') continue;
+    if (bf.innings && bf.innings !== curInnings) continue;
+    const rawOv = Number(bf.overN);
+    const resolvedOv = (rawOv === 0 && formatKey !== 'TEST') ? maxOvers : rawOv;
+    if (!Number.isFinite(resolvedOv) || resolvedOv <= 0 || resolvedOv * 6 <= st.legalBalls) continue;
+    const bPx = Number(bf.backOdds?.[0]?.price);
+    const lPx = Number(bf.layOdds?.[0]?.price);
+    // When Betfair displays Back=187 / Lay=186, Fancy 2 same-line trades at 187 (90/110),
+    // which corresponds to p(X >= 187) ~= 0.525 (distribution mean slightly above 187).
+    const center = (Number.isFinite(bPx) && Number.isFinite(lPx))
+      ? Math.max(bPx, lPx) + 0.15
+      : (Number.isFinite(bPx) ? bPx + 0.15 : (Number.isFinite(lPx) ? lPx + 0.15 : Number(bf.line)));
+    if (Number.isFinite(center) && center > st.runs) {
+      if (!primaryAnchor || resolvedOv >= primaryAnchor.overN) {
+        primaryAnchor = { overN: resolvedOv, center };
+      }
+    }
+  }
+
+  if (primaryAnchor && isLive) {
+    let lo = 0.65;
+    let hi = 1.65;
+    for (let iter = 0; iter < 6; iter++) {
+      const mid = (lo + hi) / 2;
+      const probeSim = O.simulate(st, fmt, { kind: 'runsAtOver', overN: primaryAnchor.overN }, {
+        nSims: 1200,
+        seed: (baseSeed + primaryAnchor.overN * 97) | 0,
+        lambda: mid
+      });
+      const probeStats = O.distStats(probeSim.samples);
+      if (!probeStats) break;
+      if (probeStats.mean < primaryAnchor.center) lo = mid;
+      else hi = mid;
+    }
+    lambda = O.clamp((lo + hi) / 2, 0.65, 1.65);
+  }
 
   // Simulation cache per target over (memoized across markets)
   const simCache = new Map();
@@ -159,20 +208,21 @@ export function computeMatchOdds(match, options = {}) {
     ? [10, 15, 20, 25, 30, 35, 40, 45, 50]
     : (formatKey === 'TEST' ? [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] : [6, 7, 8, 10, 15, 20]);
 
-  const maxOvers = formatKey === 'ODI' ? 50 : (formatKey === 'TEST' ? 100 : 20);
-
-  // Upcoming overs for Fancy 2
+  // Upcoming overs for Fancy 2 (exclude stale overs already finished >= 1 over ago)
   const relevantOvers = [];
-  // Include existing configured milestone overs
   for (const mo of milestoneOvers) {
     if (mo > currentOver) relevantOvers.push(mo);
-    else if (mo >= currentOver - 2 && !relevantOvers.includes(mo)) relevantOvers.push(mo);
   }
   // Add next consecutive over if in-play
   if (isLive && currentOver + 1 <= maxOvers && !relevantOvers.includes(currentOver + 1)) {
     relevantOvers.push(currentOver + 1);
   }
-  relevantOvers.sort((a, b) => a - b);
+  // Order full innings milestone first (like 20 Over Run on bpexch.live), then ascending active overs
+  relevantOvers.sort((a, b) => {
+    if (a === maxOvers && b !== maxOvers) return -1;
+    if (b === maxOvers && a !== maxOvers) return 1;
+    return a - b;
+  });
 
   // 1. Build Fancy 2 markets
   const fancyMarkets = [];
@@ -195,8 +245,8 @@ export function computeMatchOdds(match, options = {}) {
         status: 'SUSPENDED',
         maxBet: 2000000
       });
-    } else if (ballsLeft <= 3) {
-      // End Zone (last 3 balls)
+    } else if (ballsLeft <= 1) {
+      // End Zone (final legal ball of target over)
       fancyMarkets.push({
         name: label,
         overN: ov,
@@ -208,19 +258,81 @@ export function computeMatchOdds(match, options = {}) {
         maxBet: 2000000
       });
     } else {
-      // Active open quote
-      const spread = O.fancySpread(overRes.stats, { margin: 0.02 });
-      fancyMarkets.push({
-        name: label,
-        overN: ov,
-        backPrice: spread.yesLine,
-        backVol: '100',
-        layPrice: spread.noLine,
-        layVol: '100',
-        status: isLive ? 'OPEN' : 'SUSPENDED',
-        maxBet: 2000000
-      });
+      // Active open quote: use bpexch-style same-line (e.g. 187/187 at 90/110) when horizon >= 12 balls
+      // and distribution yields a standard YES<=100 / NO>=100 quote in [80..120]; otherwise spread mode (152/151 at 100/100).
+      let sameLine = null;
+      if (ballsLeft >= 12) {
+        let bestSl = null;
+        let bestDist = Infinity;
+        for (let L = Math.max(1, Math.floor(overRes.stats.quantile(0.25))); L <= Math.ceil(overRes.stats.quantile(0.75)); L++) {
+          const r = O.rateForLine(overRes.stats, L, { margin: 0.005, step: 5, rounding: 'nearest' });
+          if (r.rateYes >= 80 && r.rateYes <= 100 && r.rateNo >= 100 && r.rateNo <= 125 && r.rateNo > r.rateYes) {
+            const dist = Math.abs(r.p - 0.525);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestSl = { line: L, rateYes: r.rateYes, rateNo: r.rateNo };
+            }
+          }
+        }
+        sameLine = bestSl || O.fancySameLine(overRes.stats, { fancyMargin: 0.005, rateMin: 80, rateMax: 120, rateStep: 5, rateRounding: 'nearest' });
+      }
+
+      if (sameLine) {
+        fancyMarkets.push({
+          name: label,
+          overN: ov,
+          backPrice: sameLine.line,
+          backVol: String(sameLine.rateYes),
+          layPrice: sameLine.line,
+          layVol: String(sameLine.rateNo),
+          status: isLive ? 'OPEN' : 'SUSPENDED',
+          maxBet: 2000000
+        });
+      } else {
+        const spread = O.fancySpread(overRes.stats, { margin: 0.02 });
+        fancyMarkets.push({
+          name: label,
+          overN: ov,
+          backPrice: spread.yesLine,
+          backVol: '100',
+          layPrice: spread.noLine,
+          layVol: '100',
+          status: isLive ? 'OPEN' : 'SUSPENDED',
+          maxBet: 2000000
+        });
+      }
       statsByMarket.set(label, { stats: overRes.stats, pEarlyEnd: overRes.pEarlyEnd });
+    }
+  }
+
+  // Next untouched single-over runs market: "<N> Over Run Only <TEAM>" (e.g. "18 Over Run Only SW" -> 12/11)
+  if (isLive && formatKey !== 'TEST') {
+    const singleOv = (st.legalBalls % 6 === 0) ? currentOver + 1 : currentOver + 2;
+    if (singleOv <= maxOvers && (singleOv - 1) * 6 >= st.legalBalls) {
+      const singleLabel = `${singleOv} Over Run Only ${shortBatting}`;
+      try {
+        const singleSim = O.simulate(st, fmt, { kind: 'runsInOver', overN: singleOv }, {
+          nSims: 8000,
+          seed: (baseSeed + singleOv * 193) | 0,
+          lambda
+        });
+        const singleStats = O.distStats(singleSim.samples);
+        if (singleStats) {
+          const singleSpread = O.fancySpread(singleStats, { margin: 0.02 });
+          fancyMarkets.push({
+            name: singleLabel,
+            overN: singleOv,
+            isSingleOver: true,
+            backPrice: singleSpread.yesLine,
+            backVol: '100',
+            layPrice: singleSpread.noLine,
+            layVol: '100',
+            status: 'OPEN',
+            maxBet: 2000000
+          });
+          statsByMarket.set(singleLabel, { stats: singleStats, pEarlyEnd: singleSim.pEarlyEnd });
+        }
+      } catch (e) { }
     }
   }
 

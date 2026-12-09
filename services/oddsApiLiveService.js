@@ -1963,7 +1963,8 @@ class OddsApiLiveService {
         });
 
         const fancyMarketsService = require('./fancyMarketsService');
-        fancyMarketsService.handleLiveMatchOdds(matchId, this.io);
+        const cachedQuotes = this.eventQuotes?.get(eventId) || null;
+        fancyMarketsService.handleLiveMatchOdds(matchId, this.io, cachedQuotes);
       }
     } catch (err) {
       console.error('[OddsApiLive] ❌ handleScoreUpdate error:', err.message);
@@ -2221,6 +2222,23 @@ class OddsApiLiveService {
     }
     for (const [eventId, mId] of this.eventToMatchId.entries()) {
       if (String(mId) === target) return eventId;
+    }
+    return null;
+  }
+
+  /**
+   * Return latest cached normalized Oddspapi quotes for a match if available.
+   */
+  getCachedEventQuotesForMatch(matchId, roanuzMatchKey = null, explicitEventId = null) {
+    const candidates = [explicitEventId, matchId, roanuzMatchKey].filter(Boolean);
+    for (const c of candidates) {
+      const direct = this.eventQuotes?.get(String(c));
+      if (direct && Object.keys(direct).length > 0) return direct;
+      const mappedEventId = this.findEventIdForMatchId(c);
+      if (mappedEventId) {
+        const mapped = this.eventQuotes?.get(mappedEventId);
+        if (mapped && Object.keys(mapped).length > 0) return mapped;
+      }
     }
     return null;
   }
