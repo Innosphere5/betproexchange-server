@@ -161,8 +161,8 @@ export function resolveEffectiveBattingState(match = {}) {
 }
 
 /**
- * Pick bpexch.live-style same-line Fancy quote (e.g. 187/187 at 90/110 or 7/7 at 90/110)
- * where Back rate <= 100 and Lay rate >= 100 on 5-point increments.
+ * Pick bpexch.live-style same-line Fancy quote (e.g. 187/187 at 90/110 or 22/22 at 90/110)
+ * strictly ensuring Back rate <= 100 and Lay rate >= 100 on 5-point increments (never inverted 110/90).
  */
 function pickBpexchSameLine(stats) {
   if (!stats) return null;
@@ -180,7 +180,7 @@ function pickBpexchSameLine(stats) {
       }
     }
   }
-  return bestSl || O.fancySameLine(stats, { fancyMargin: 0.005, rateMin: 80, rateMax: 120, rateStep: 5, rateRounding: 'nearest' });
+  return bestSl;
 }
 
 /**
@@ -219,8 +219,25 @@ export function computeMatchOdds(match, options = {}) {
   stateSeqMap.set(matchId, stateSeq);
 
   const LIVE_FORMATS = {
-    T20:  { maxBalls: 120, pseudoBalls: 24, phases: [{ from: 0, rpo: 7.7, wkt: 0.044 }, { from: 36, rpo: 7.8, wkt: 0.048 }, { from: 96, rpo: 11.4, wkt: 0.068 }] },
-    ODI:  { maxBalls: 300, pseudoBalls: 54, phases: [{ from: 0, rpo: 5.5, wkt: 0.020 }, { from: 60, rpo: 5.4, wkt: 0.024 }, { from: 240, rpo: 8.6, wkt: 0.045 }] },
+    T20: {
+      maxBalls: 120,
+      pseudoBalls: 30,
+      phases: [
+        { from: 0, rpo: 6.5, wkt: 0.044 },
+        { from: 6, rpo: 8.8, wkt: 0.044 },
+        { from: 36, rpo: 8.6, wkt: 0.044 },
+        { from: 96, rpo: 11.4, wkt: 0.068 }
+      ]
+    },
+    ODI: {
+      maxBalls: 300,
+      pseudoBalls: 54,
+      phases: [
+        { from: 0, rpo: 5.5, wkt: 0.020 },
+        { from: 60, rpo: 5.5, wkt: 0.024 },
+        { from: 240, rpo: 8.6, wkt: 0.045 }
+      ]
+    },
     TEST: O.FORMATS.TEST,
   };
   const fmt = LIVE_FORMATS[formatKey] || LIVE_FORMATS.T20;
@@ -234,6 +251,13 @@ export function computeMatchOdds(match, options = {}) {
   };
 
   let lambda = O.liveLambda(fmt, st);
+  // In limited-overs 2nd innings, anchor initial tempo to target/pitch par before sufficient balls are bowled
+  if (formatKey !== 'TEST' && curInnings >= 2 && target > 0) {
+    const parTarget = formatKey === 'ODI' ? 280 : 168;
+    const targetScale = O.clamp(target / parTarget, 0.85, 1.25);
+    const wPrior = fmt.pseudoBalls / (fmt.pseudoBalls + st.legalBalls);
+    lambda = O.clamp(wPrior * (lambda * targetScale) + (1 - wPrior) * lambda, 0.70, 1.50);
+  }
   const baseSeed = (stateSeq * 10007 + legalBalls * 31 + runs * 17) & 0x7fffffff;
 
   // Optional Betfair Exchange market anchoring: when real Betfair Fancy quotes exist for
@@ -355,9 +379,9 @@ export function computeMatchOdds(match, options = {}) {
         maxBet: 2000000
       });
     } else {
-      // Active open quote: use bpexch-style same-line (e.g. 187/187 at 90/110 or 7/7 at 90/110) when horizon >= 12 balls
-      // or opening over 1 (ballsLeft >= 5); otherwise spread mode (55/53 or 152/151 at 100/100).
-      const useSameLine = (ballsLeft >= 12) || (ov === 1 && ballsLeft >= 5);
+      // Active open quote: bpexch-style same-line (90/110) on full innings (e.g. 20 Over Run);
+      // intermediate session overs (1, 6, 10, 15, 17, etc.) use spread mode (100/100, e.g. 7/6, 55/53).
+      const useSameLine = (ov === maxOvers && ballsLeft >= 18);
       const sameLine = useSameLine ? pickBpexchSameLine(overRes.stats) : null;
 
       if (sameLine) {
@@ -457,10 +481,11 @@ export function computeMatchOdds(match, options = {}) {
       });
     } else {
       try {
+        const wktLambda = formatKey === 'TEST' ? lambda : lambda * (1 + Math.min(Math.max(wItem.n - 1, 0), 3) * 0.032);
         const wktSim = O.simulate(st, fmt, { kind: 'runsAtWicket', n: wItem.n }, {
           nSims: 8000,
           seed: (baseSeed + wItem.n * 1013) | 0,
-          lambda
+          lambda: wktLambda
         });
         const wktStats = O.distStats(wktSim.samples);
         if (!wktStats) {

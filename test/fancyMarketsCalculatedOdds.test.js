@@ -218,6 +218,8 @@ test('pricingEngine & suspensionEngine transition cleanly to 2nd innings batting
   assert.ok(over1Only && over1Only.status === 'OPEN', '1 Over Run Only ADKR must be OPEN');
   assert.ok(wkt1 && wkt1.status === 'OPEN', 'Fall of 1st Wkt ADKR must be OPEN');
   assert.ok(wkt4 && wkt4.status === 'OPEN', 'Fall of 4th Wkt ADKR must be OPEN');
+  assert.ok(Number(over1.backVol) <= 100 && Number(over1.layVol) >= 100, `1 Over Run rates must not invert: ${over1.backVol}/${over1.layVol}`);
+  assert.ok(over6.backPrice >= 50 && over6.layPrice <= 58, `6 Over Run ADKR chasing 178 should project ~53-55, got ${over6.backPrice}/${over6.layPrice}`);
   assert.ok(computed.figureMarkets[0].name.includes('ABU DHABI KNIGHT RIDERS'), 'Figure market must switch to ADKR');
 
   // Verify suspensionEngine also sees ADKR legalBalls=0 & innings=2 (not stuck AWAITING_SETTLEMENT)
