@@ -88,6 +88,102 @@ export function getShortTeamCode(teamName) {
 }
 
 /**
+ * Resolve canonical active batting state (handling limited-overs innings break / start of 2nd innings
+ * when feed briefly holds 1st-innings overs=20.0 or teamA until ball 0.1 of 2nd innings is bowled).
+ */
+export function resolveEffectiveBattingState(match = {}) {
+  const formatKey = detectFormat(match);
+  const maxBalls = formatKey === 'ODI' ? 300 : (formatKey === 'TEST' ? Infinity : 120);
+  const maxOvers = formatKey === 'ODI' ? 50 : (formatKey === 'TEST' ? 100 : 20);
+  const sc = match.score || {};
+
+  const teamARuns = parseRuns(sc.teamA_runs);
+  const teamBRuns = parseRuns(sc.teamB_runs);
+  let battingTeamKey = sc.battingTeam || (sc.teamB_runs && sc.teamB_runs !== '0/0' && sc.teamB_runs !== '0' ? 'teamB' : 'teamA');
+  let rawLegalBalls = parseLegalBalls(sc.overs);
+  const target = (sc.target && Number(sc.target) > 0) ? Number(sc.target) : null;
+  const rawInnings = Number(sc.innings) || 0;
+  const isBreakOrInnings2 = formatKey !== 'TEST' && (
+    rawInnings >= 2 ||
+    target !== null ||
+    /innings\s*break/i.test(String(sc.statusText || '')) ||
+    (rawLegalBalls >= maxBalls && ((teamARuns > 0 && teamBRuns === 0) || (teamBRuns > 0 && teamARuns === 0)))
+  );
+
+  if (isBreakOrInnings2) {
+    if (battingTeamKey === 'teamA' && teamARuns > 0 && (rawLegalBalls >= maxBalls || (target && teamARuns + 1 === target) || teamBRuns === 0)) {
+      // Only flip when 1st innings of teamA actually ended (target set, innings break, or max overs done)
+      if (rawLegalBalls >= maxBalls || (target && teamARuns + 1 === target && teamBRuns === 0) || /innings\s*break/i.test(String(sc.statusText || ''))) {
+        battingTeamKey = 'teamB';
+        if (teamBRuns === 0 && rawLegalBalls >= maxBalls) rawLegalBalls = 0;
+      }
+    } else if (battingTeamKey === 'teamB' && teamBRuns > 0 && (rawLegalBalls >= maxBalls || (target && teamBRuns + 1 === target && teamARuns === 0))) {
+      if (rawLegalBalls >= maxBalls || (target && teamBRuns + 1 === target && teamARuns === 0) || /innings\s*break/i.test(String(sc.statusText || ''))) {
+        battingTeamKey = 'teamA';
+        if (teamARuns === 0 && rawLegalBalls >= maxBalls) rawLegalBalls = 0;
+      }
+    }
+  }
+
+  const isTeamABatting = battingTeamKey === 'teamA';
+  const battingTeamName = (sc.battingTeamName && battingTeamKey === sc.battingTeam)
+    ? sc.battingTeamName
+    : ((isTeamABatting ? match.teamA : match.teamB) || 'Batting Team');
+  const bowlingTeamName = (sc.bowlingTeamName && battingTeamKey === sc.battingTeam)
+    ? sc.bowlingTeamName
+    : ((isTeamABatting ? match.teamB : match.teamA) || 'Bowling Team');
+
+  const rawRunsStr = isTeamABatting ? (sc.teamA_runs || sc.runs) : (sc.teamB_runs || sc.runs);
+  const runs = parseRuns(rawRunsStr);
+  const wickets = (typeof sc.wickets === 'number' && battingTeamKey === sc.battingTeam)
+    ? sc.wickets
+    : (isTeamABatting
+      ? (sc.teamA_wickets ?? (String(sc.teamA_runs || '').includes('/') ? parseInt(String(sc.teamA_runs).split('/')[1], 10) || 0 : 0))
+      : (sc.teamB_wickets ?? (String(sc.teamB_runs || '').includes('/') ? parseInt(String(sc.teamB_runs).split('/')[1], 10) || 0 : 0)));
+  const legalBalls = Math.min(maxBalls, Math.max(0, rawLegalBalls));
+  const curInnings = rawInnings >= 2 ? rawInnings : (isBreakOrInnings2 ? 2 : 1);
+
+  return {
+    formatKey,
+    maxOvers,
+    maxBalls,
+    battingTeamKey,
+    battingTeamName,
+    bowlingTeamName,
+    shortBatting: getShortTeamCode(battingTeamName),
+    shortBowling: getShortTeamCode(bowlingTeamName),
+    runs: Math.max(0, runs),
+    wickets: Math.min(10, Math.max(0, wickets)),
+    legalBalls,
+    target,
+    curInnings,
+  };
+}
+
+/**
+ * Pick bpexch.live-style same-line Fancy quote (e.g. 187/187 at 90/110 or 7/7 at 90/110)
+ * where Back rate <= 100 and Lay rate >= 100 on 5-point increments.
+ */
+function pickBpexchSameLine(stats) {
+  if (!stats) return null;
+  let bestSl = null;
+  let bestDist = Infinity;
+  const loL = Math.max(1, Math.floor(stats.quantile(0.25)));
+  const hiL = Math.max(loL, Math.ceil(stats.quantile(0.75)));
+  for (let L = loL; L <= hiL; L++) {
+    const r = O.rateForLine(stats, L, { margin: 0.005, step: 5, rounding: 'nearest' });
+    if (r.rateYes >= 80 && r.rateYes <= 100 && r.rateNo >= 100 && r.rateNo <= 125 && r.rateNo > r.rateYes) {
+      const dist = Math.abs(r.p - 0.525);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestSl = { line: L, rateYes: r.rateYes, rateNo: r.rateNo };
+      }
+    }
+  }
+  return bestSl || O.fancySameLine(stats, { fancyMargin: 0.005, rateMin: 80, rateMax: 120, rateStep: 5, rateRounding: 'nearest' });
+}
+
+/**
  * Compute calibrated Monte Carlo odds for Fancy 2, Figure, and Even/Odd markets.
  * Recompute on every state change and every 5s.
  */
@@ -96,6 +192,21 @@ export function computeMatchOdds(match, options = {}) {
 
   const matchId = String(match.matchId || match.id || 'match');
   const now = options.now || Date.now();
+  const eff = resolveEffectiveBattingState(match);
+  const {
+    formatKey,
+    maxOvers,
+    battingTeamName,
+    bowlingTeamName,
+    shortBatting,
+    shortBowling,
+    runs,
+    wickets,
+    legalBalls,
+    target,
+    curInnings,
+  } = eff;
+
   const isLive = match.status === 'live' ||
     match.inplay === true ||
     match.status === 'inplay' ||
@@ -107,38 +218,19 @@ export function computeMatchOdds(match, options = {}) {
   if (options.stateSeq) stateSeq = options.stateSeq;
   stateSeqMap.set(matchId, stateSeq);
 
-  const formatKey = detectFormat(match);
   const LIVE_FORMATS = {
     T20:  { maxBalls: 120, pseudoBalls: 24, phases: [{ from: 0, rpo: 7.7, wkt: 0.044 }, { from: 36, rpo: 7.8, wkt: 0.048 }, { from: 96, rpo: 11.4, wkt: 0.068 }] },
     ODI:  { maxBalls: 300, pseudoBalls: 54, phases: [{ from: 0, rpo: 5.5, wkt: 0.020 }, { from: 60, rpo: 5.4, wkt: 0.024 }, { from: 240, rpo: 8.6, wkt: 0.045 }] },
     TEST: O.FORMATS.TEST,
   };
   const fmt = LIVE_FORMATS[formatKey] || LIVE_FORMATS.T20;
-  const maxOvers = formatKey === 'ODI' ? 50 : (formatKey === 'TEST' ? 100 : 20);
-
-  // Active batting state
-  const sc = match.score || {};
-  const battingTeamKey = sc.battingTeam || (sc.teamB_runs && sc.teamB_runs !== '0/0' && sc.teamB_runs !== '0' ? 'teamB' : 'teamA');
-  const isTeamABatting = battingTeamKey === 'teamA';
-  const battingTeamName = sc.battingTeamName || (isTeamABatting ? match.teamA : match.teamB) || 'Batting Team';
-  const bowlingTeamName = sc.bowlingTeamName || (isTeamABatting ? match.teamB : match.teamA) || 'Bowling Team';
-
-  const shortBatting = getShortTeamCode(battingTeamName);
-  const shortBowling = getShortTeamCode(bowlingTeamName);
-
-  const rawRunsStr = isTeamABatting ? (sc.teamA_runs || sc.runs) : (sc.teamB_runs || sc.runs);
-  const runs = parseRuns(rawRunsStr);
-  const wickets = typeof sc.wickets === 'number' ? sc.wickets : (isTeamABatting ? (sc.teamA_wickets || 0) : (sc.teamB_wickets || 0));
-  const legalBalls = parseLegalBalls(sc.overs);
-  const target = (sc.target && Number(sc.target) > 0) ? Number(sc.target) : null;
   const currentOver = Math.floor(legalBalls / 6);
-  const curInnings = Number(sc.innings) || ((battingTeamKey === 'teamB' && parseRuns(sc.teamA_runs) > 0) ? 2 : 1);
 
   const st = {
-    runs: Math.max(0, runs),
-    wickets: Math.min(10, Math.max(0, wickets)),
-    legalBalls: Math.min(fmt.maxBalls, Math.max(0, legalBalls)),
-    target: target
+    runs,
+    wickets,
+    legalBalls,
+    target
   };
 
   let lambda = O.liveLambda(fmt, st);
@@ -217,10 +309,13 @@ export function computeMatchOdds(match, options = {}) {
   if (isLive && currentOver + 1 <= maxOvers && !relevantOvers.includes(currentOver + 1)) {
     relevantOvers.push(currentOver + 1);
   }
-  // Order full innings milestone first (like 20 Over Run on bpexch.live), then ascending active overs
+  // Order: late game shows full innings milestone first (like 20 Over Run on bpexch.live),
+  // early innings shows ascending active overs (1 Over, 6 Over, ...) cleanly.
   relevantOvers.sort((a, b) => {
-    if (a === maxOvers && b !== maxOvers) return -1;
-    if (b === maxOvers && a !== maxOvers) return 1;
+    if (currentOver >= Math.floor(maxOvers * 0.6)) {
+      if (a === maxOvers && b !== maxOvers) return -1;
+      if (b === maxOvers && a !== maxOvers) return 1;
+    }
     return a - b;
   });
 
@@ -238,6 +333,7 @@ export function computeMatchOdds(match, options = {}) {
       fancyMarkets.push({
         name: label,
         overN: ov,
+        innings: curInnings,
         backPrice: null,
         backVol: '100',
         layPrice: null,
@@ -250,6 +346,7 @@ export function computeMatchOdds(match, options = {}) {
       fancyMarkets.push({
         name: label,
         overN: ov,
+        innings: curInnings,
         backPrice: null,
         backVol: '100',
         layPrice: null,
@@ -258,29 +355,16 @@ export function computeMatchOdds(match, options = {}) {
         maxBet: 2000000
       });
     } else {
-      // Active open quote: use bpexch-style same-line (e.g. 187/187 at 90/110) when horizon >= 12 balls
-      // and distribution yields a standard YES<=100 / NO>=100 quote in [80..120]; otherwise spread mode (152/151 at 100/100).
-      let sameLine = null;
-      if (ballsLeft >= 12) {
-        let bestSl = null;
-        let bestDist = Infinity;
-        for (let L = Math.max(1, Math.floor(overRes.stats.quantile(0.25))); L <= Math.ceil(overRes.stats.quantile(0.75)); L++) {
-          const r = O.rateForLine(overRes.stats, L, { margin: 0.005, step: 5, rounding: 'nearest' });
-          if (r.rateYes >= 80 && r.rateYes <= 100 && r.rateNo >= 100 && r.rateNo <= 125 && r.rateNo > r.rateYes) {
-            const dist = Math.abs(r.p - 0.525);
-            if (dist < bestDist) {
-              bestDist = dist;
-              bestSl = { line: L, rateYes: r.rateYes, rateNo: r.rateNo };
-            }
-          }
-        }
-        sameLine = bestSl || O.fancySameLine(overRes.stats, { fancyMargin: 0.005, rateMin: 80, rateMax: 120, rateStep: 5, rateRounding: 'nearest' });
-      }
+      // Active open quote: use bpexch-style same-line (e.g. 187/187 at 90/110 or 7/7 at 90/110) when horizon >= 12 balls
+      // or opening over 1 (ballsLeft >= 5); otherwise spread mode (55/53 or 152/151 at 100/100).
+      const useSameLine = (ballsLeft >= 12) || (ov === 1 && ballsLeft >= 5);
+      const sameLine = useSameLine ? pickBpexchSameLine(overRes.stats) : null;
 
       if (sameLine) {
         fancyMarkets.push({
           name: label,
           overN: ov,
+          innings: curInnings,
           backPrice: sameLine.line,
           backVol: String(sameLine.rateYes),
           layPrice: sameLine.line,
@@ -293,6 +377,7 @@ export function computeMatchOdds(match, options = {}) {
         fancyMarkets.push({
           name: label,
           overN: ov,
+          innings: curInnings,
           backPrice: spread.yesLine,
           backVol: '100',
           layPrice: spread.noLine,
@@ -322,6 +407,7 @@ export function computeMatchOdds(match, options = {}) {
           fancyMarkets.push({
             name: singleLabel,
             overN: singleOv,
+            innings: curInnings,
             isSingleOver: true,
             backPrice: singleSpread.yesLine,
             backVol: '100',
@@ -345,11 +431,15 @@ export function computeMatchOdds(match, options = {}) {
     { n: 2, label: `Fall of 2nd Wkt ${shortBatting}` },
     { n: 3, label: `Fall of 3rd Wkt ${shortBatting}` }
   ];
-  if (nextWicket1 > 3 && nextWicket1 <= 10) {
-    wktList.push({ n: nextWicket1, label: `Fall of ${nextWicket1}th Wkt ${shortBatting}` });
-  }
-  if (nextWicket2 > 3 && nextWicket2 <= 10) {
-    wktList.push({ n: nextWicket2, label: `Fall of ${nextWicket2}th Wkt ${shortBatting}` });
+  if (st.wickets === 0) {
+    wktList.push({ n: 4, label: `Fall of 4th Wkt ${shortBatting}` });
+  } else {
+    if (nextWicket1 > 3 && nextWicket1 <= 10) {
+      wktList.push({ n: nextWicket1, label: `Fall of ${nextWicket1}th Wkt ${shortBatting}` });
+    }
+    if (nextWicket2 > 3 && nextWicket2 <= 10) {
+      wktList.push({ n: nextWicket2, label: `Fall of ${nextWicket2}th Wkt ${shortBatting}` });
+    }
   }
 
   for (const wItem of wktList) {
@@ -357,6 +447,7 @@ export function computeMatchOdds(match, options = {}) {
       fancyMarkets.push({
         name: wItem.label,
         wicketN: wItem.n,
+        innings: curInnings,
         backPrice: null,
         backVol: '100',
         layPrice: null,
@@ -376,6 +467,7 @@ export function computeMatchOdds(match, options = {}) {
           fancyMarkets.push({
             name: wItem.label,
             wicketN: wItem.n,
+            innings: curInnings,
             backPrice: null,
             backVol: '100',
             layPrice: null,
@@ -384,17 +476,33 @@ export function computeMatchOdds(match, options = {}) {
             maxBet: 2000000
           });
         } else {
-          const spread = O.fancySpread(wktStats, { margin: 0.02 });
-          fancyMarkets.push({
-            name: wItem.label,
-            wicketN: wItem.n,
-            backPrice: spread.yesLine,
-            backVol: '100',
-            layPrice: spread.noLine,
-            layVol: '100',
-            status: isLive ? 'OPEN' : 'SUSPENDED',
-            maxBet: 2000000
-          });
+          const wktSameLine = pickBpexchSameLine(wktStats);
+          if (wktSameLine) {
+            fancyMarkets.push({
+              name: wItem.label,
+              wicketN: wItem.n,
+              innings: curInnings,
+              backPrice: wktSameLine.line,
+              backVol: String(wktSameLine.rateYes),
+              layPrice: wktSameLine.line,
+              layVol: String(wktSameLine.rateNo),
+              status: isLive ? 'OPEN' : 'SUSPENDED',
+              maxBet: 2000000
+            });
+          } else {
+            const spread = O.fancySpread(wktStats, { margin: 0.02 });
+            fancyMarkets.push({
+              name: wItem.label,
+              wicketN: wItem.n,
+              innings: curInnings,
+              backPrice: spread.yesLine,
+              backVol: '100',
+              layPrice: spread.noLine,
+              layVol: '100',
+              status: isLive ? 'OPEN' : 'SUSPENDED',
+              maxBet: 2000000
+            });
+          }
           statsByMarket.set(wItem.label, { stats: wktStats, pEarlyEnd: wktSim.pEarlyEnd });
         }
       } catch (e) {
@@ -479,8 +587,9 @@ export function computeMatchOdds(match, options = {}) {
   evenOddTargets.sort((a, b) => a - b);
 
   const evenOddMarkets = [];
+  const innLabel = curInnings >= 2 ? '2nd inn' : '1st inn';
   for (const eoOv of evenOddTargets) {
-    const eoName = `1st inn ${eoOv} Over Run Odd (Kalli)`;
+    const eoName = `${innLabel} ${eoOv} Over Run Odd (Kalli)`;
     const eoRes = getOverStats(eoOv);
     const eoBallsLeft = eoOv * 6 - st.legalBalls;
 
@@ -527,6 +636,7 @@ export function computeMatchOdds(match, options = {}) {
 
 export default {
   computeMatchOdds,
+  resolveEffectiveBattingState,
   parseLegalBalls,
   parseRuns,
   detectFormat,

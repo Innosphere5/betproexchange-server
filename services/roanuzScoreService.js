@@ -229,29 +229,54 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
   const teamA_wickets = scoreA2 !== undefined ? (wktA2 ?? 0) : wktA1;
   const teamB_wickets = scoreB2 !== undefined ? (wktB2 ?? 0) : wktB1;
 
-  // Active batting and bowling teams
-  const liveBattingKey = live.batting_team || (innB1 ? 'b' : 'a');
-  const isTeamABatting = liveBattingKey === teamAKey;
-  const battingTeam = isTeamABatting ? 'teamA' : 'teamB';
-  const battingTeamName = isTeamABatting ? teamAName : teamBName;
-  const bowlingTeamName = isTeamABatting ? teamBName : teamAName;
-
-  const currentWickets = live.score?.wickets ?? (isTeamABatting ? teamA_wickets : teamB_wickets);
-  const currentScore = live.score?.runs ?? (isTeamABatting ? scoreA1 : scoreB1);
-
   const safeNum = (v, fallback = 0) => {
     const n = Number(v);
     return Number.isFinite(n) ? n : fallback;
   };
 
+  const roanuzFmtLower = String(matchData.format || '').toLowerCase();
+  const isLimitedOvers = roanuzFmtLower !== 'test';
+  const rawTarget = safeNum(play.target?.runs, 0);
+  const a1Done = Boolean(innA1?.is_completed);
+  const b1Done = Boolean(innB1?.is_completed);
+
+  // Active batting and bowling teams (explicitly transition to 2nd innings batting team
+  // at innings break or target chase start before 2nd-innings 0.1 ball arrives)
+  let liveBattingKey = live.batting_team || (innB1 ? teamBKey : teamAKey);
+  if (isLimitedOvers) {
+    if (a1Done && !b1Done && (liveBattingKey === teamAKey || matchData.play_status === 'innings_break' || rawTarget > 0)) {
+      liveBattingKey = teamBKey;
+    } else if (b1Done && !a1Done && (liveBattingKey === teamBKey || matchData.play_status === 'innings_break' || rawTarget > 0)) {
+      liveBattingKey = teamAKey;
+    }
+  }
+  const isTeamABatting = liveBattingKey === teamAKey;
+  const battingTeam = isTeamABatting ? 'teamA' : 'teamB';
+  const battingTeamName = isTeamABatting ? teamAName : teamBName;
+  const bowlingTeamName = isTeamABatting ? teamBName : teamAName;
+
+  const expectedLiveInnKey = isLimitedOvers
+    ? (isTeamABatting ? `${teamAKey}_1` : `${teamBKey}_1`)
+    : live.innings;
+  const liveMatchesActiveInn = !live.innings || live.innings === expectedLiveInnKey;
+  const activeLimitedInn = isTeamABatting ? innA1 : innB1;
+
+  const currentWickets = liveMatchesActiveInn
+    ? (live.score?.wickets ?? (isTeamABatting ? teamA_wickets : teamB_wickets))
+    : (activeLimitedInn?.wickets ?? (isTeamABatting ? teamA_wickets : teamB_wickets));
+  const currentScore = liveMatchesActiveInn
+    ? (live.score?.runs ?? (isTeamABatting ? scoreA1 : scoreB1))
+    : (activeLimitedInn?.score?.runs ?? (isTeamABatting ? scoreA1 : scoreB1));
+
   // Overs
   let currentOvers = 0.0;
-  if (Array.isArray(live.score?.overs)) {
-    const ovWhole = safeNum(live.score.overs[0], 0);
-    const ovBalls = safeNum(live.score.overs[1], 0);
+  const rawOversSrc = liveMatchesActiveInn ? live.score?.overs : activeLimitedInn?.overs;
+  if (Array.isArray(rawOversSrc)) {
+    const ovWhole = safeNum(rawOversSrc[0], 0);
+    const ovBalls = safeNum(rawOversSrc[1], 0);
     currentOvers = safeNum(`${ovWhole}.${ovBalls}`, 0);
-  } else if (live.score?.overs !== undefined && live.score?.overs !== null) {
-    currentOvers = safeNum(live.score.overs, 0);
+  } else if (rawOversSrc !== undefined && rawOversSrc !== null) {
+    currentOvers = safeNum(rawOversSrc, 0);
   }
 
   // Target and required run rate

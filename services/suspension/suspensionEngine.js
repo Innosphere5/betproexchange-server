@@ -25,8 +25,11 @@ const ENGINE_CONFIG = {
   staleMs: 45000,
   freshStreakToReopen: 1,
   pEarlyEndMax: 0.65,
+  holdMs: { ...DEFAULT_CONFIG.holdMs, newInnings: 2000 },
   endZoneBalls: { line: 1, fancy2: 1, evenodd: 2, lastfigure: 1 },
 };
+
+import { resolveEffectiveBattingState } from '../pricing/pricingEngine.js';
 
 import Match from '../../models/Match.js';
 import Bet from '../../models/Bet.js';
@@ -228,10 +231,11 @@ export async function evaluateMatch(matchId, options = {}) {
     if (options.stateSeq) stateSeq = options.stateSeq;
     matchStateSeqMap.set(matchId, stateSeq);
 
-    const legalBalls = parseLegalBalls(match.score?.overs);
-    const runs = parseRuns(match.score);
-    const wickets = match.score?.wickets || 0;
-    const innings = match.score?.innings || 1;
+    const effState = resolveEffectiveBattingState(match);
+    const legalBalls = effState.legalBalls;
+    const runs = effState.runs;
+    const wickets = effState.wickets;
+    const innings = effState.curInnings;
 
     const curSt = {
       innings,

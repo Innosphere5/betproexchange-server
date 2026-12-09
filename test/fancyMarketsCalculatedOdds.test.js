@@ -176,3 +176,57 @@ test('pricingEngine anchors Fancy 2 to Betfair Fancy line, opens current over at
   assert.ok(over18Only.backPrice >= over18Only.layPrice);
 });
 
+test('pricingEngine & suspensionEngine transition cleanly to 2nd innings batting team (ADKR) at innings break even when overs=20.0 is sticky', async () => {
+  const transitionMatch = {
+    matchId: 'sw_adkr_inn_break',
+    teamA: 'Sharjah Warriors',
+    teamB: 'Abu Dhabi Knight Riders',
+    league: 'ILT20',
+    status: 'live',
+    inplay: true,
+    format: 't20',
+    score: {
+      teamA_runs: '177/5',
+      teamB_runs: '0/0',
+      teamA_wickets: 5,
+      teamB_wickets: 0,
+      overs: '20.0',
+      wickets: 5,
+      target: 178,
+      innings: 2,
+      battingTeam: 'teamA',
+      battingTeamName: 'Sharjah Warriors',
+      bowlingTeamName: 'Abu Dhabi Knight Riders',
+      statusText: 'Innings Break',
+    }
+  };
+
+  const computed = pricingEngine.computeMatchOdds(transitionMatch);
+  assert.equal(computed.battingTeamName, 'Abu Dhabi Knight Riders');
+  assert.equal(computed.legalBalls, 0);
+  assert.equal(computed.runs, 0);
+  assert.equal(computed.wickets, 0);
+
+  const over1 = computed.fancyMarkets.find(f => f.name === '1 Over Run ADKR');
+  const over6 = computed.fancyMarkets.find(f => f.name === '6 Over Run ADKR');
+  const over1Only = computed.fancyMarkets.find(f => f.name === '1 Over Run Only ADKR');
+  const wkt1 = computed.fancyMarkets.find(f => f.name === 'Fall of 1st Wkt ADKR');
+  const wkt4 = computed.fancyMarkets.find(f => f.name === 'Fall of 4th Wkt ADKR');
+
+  assert.ok(over1 && over1.status === 'OPEN', '1 Over Run ADKR must be OPEN at innings break');
+  assert.ok(over6 && over6.status === 'OPEN', '6 Over Run ADKR must be OPEN');
+  assert.ok(over1Only && over1Only.status === 'OPEN', '1 Over Run Only ADKR must be OPEN');
+  assert.ok(wkt1 && wkt1.status === 'OPEN', 'Fall of 1st Wkt ADKR must be OPEN');
+  assert.ok(wkt4 && wkt4.status === 'OPEN', 'Fall of 4th Wkt ADKR must be OPEN');
+  assert.ok(computed.figureMarkets[0].name.includes('ABU DHABI KNIGHT RIDERS'), 'Figure market must switch to ADKR');
+
+  // Verify suspensionEngine also sees ADKR legalBalls=0 & innings=2 (not stuck AWAITING_SETTLEMENT)
+  const se = await import('../services/suspension/suspensionEngine.js');
+  const evaluated = await se.evaluateMatch('sw_adkr_inn_break', {
+    match: { ...transitionMatch, fancyMarkets: computed.fancyMarkets, figureMarkets: computed.figureMarkets, evenOddMarkets: computed.evenOddMarkets },
+    statsMap: computed.statsByMarket,
+  });
+  const evalOver6 = evaluated.fancyMarkets.find(f => f.name === '6 Over Run ADKR');
+  assert.equal(evalOver6.status, 'OPEN');
+});
+
