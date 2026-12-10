@@ -1,8 +1,8 @@
 const axios = require('axios');
 const redisCache = require('./upstashRedisCache');
 
-const VERIFIED_PROJECT_KEY = 'RS_P_2116179427653193740';
-const VERIFIED_API_KEY = 'RS5:ce5d8bd1983f35ecf5f87a416378e75f';
+const VERIFIED_PROJECT_KEY = 'RS_P_2131066627897298945';
+const VERIFIED_API_KEY = 'RS5:0711bd5309eddc306c53e1ef3938fd38';
 
 const cleanCred = (val, fallback, keyName = '') => {
   let cleaned = String(val || '').trim().replace(/^['"]+|['"]+$/g, '');

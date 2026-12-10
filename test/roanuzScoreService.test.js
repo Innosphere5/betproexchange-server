@@ -4,8 +4,8 @@ const { roanuzScoreService, parseRoanuzMatch, formatRoanuzBallBadge, formatReprB
 const roanuzClient = require('../services/roanuzClient');
 
 test('🏏 Roanuz API Client: Authentication and Token Caching', async () => {
-  assert.equal(roanuzClient.projectKey, 'RS_P_2116179427653193740');
-  assert.equal(roanuzClient.apiKey, 'RS5:ce5d8bd1983f35ecf5f87a416378e75f');
+  assert.equal(roanuzClient.projectKey, 'RS_P_2131066627897298945');
+  assert.equal(roanuzClient.apiKey, 'RS5:0711bd5309eddc306c53e1ef3938fd38');
 
   // Verify token acquisition and caching
   const token = await roanuzClient.getAuthToken();

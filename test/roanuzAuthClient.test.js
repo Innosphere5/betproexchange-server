@@ -54,10 +54,10 @@ test('RoanuzClient automatically falls back to verified credentials on 400 A-400
   const res = await client.request('fixtures/');
   assert.equal(res.data.ok, true);
   assert.equal(client.usingFallbackCredentials, true);
-  assert.equal(client.projectKey, 'RS_P_2116179427653193740');
+  assert.equal(client.projectKey, 'RS_P_2131066627897298945');
   assert.equal(client.authBackoffUntil, 0);
   assert.equal(authCalls.length, 2);
-  assert.ok(redisStore.has('bpx:roanuz:auth_token:RS_P_2116179427653193740'));
+  assert.ok(redisStore.has('bpx:roanuz:auth_token:RS_P_2131066627897298945'));
 });
 
 test('RoanuzClient reuses shared Redis auth token and preserves root error details during terminal backoff', async () => {
@@ -92,8 +92,8 @@ test('RoanuzClient reuses shared Redis auth token and preserves root error detai
 
   // Terminal failure on both primary & verified credentials preserves root status/code across backoff throws
   const brokenClient = new RoanuzClient({
-    projectKey: 'RS_P_2116179427653193740',
-    apiKey: 'RS5:ce5d8bd1983f35ecf5f87a416378e75f',
+    projectKey: 'RS_P_2131066627897298945',
+    apiKey: 'RS5:0711bd5309eddc306c53e1ef3938fd38',
     axios: mockAxios,
     redis: { async get() { return null; }, async set() {}, async del() {} },
   });
