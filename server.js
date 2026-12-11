@@ -27,6 +27,12 @@ const {
   playerLeave: teenPattiPlayerLeave,
   handleSocketDisconnect: teenPattiSocketDisconnect,
 } = require('./services/teenPattiManager');
+const {
+  initAviatorManager,
+  playerReady: aviatorPlayerReady,
+  playerLeave: aviatorPlayerLeave,
+  handleSocketDisconnect: aviatorSocketDisconnect,
+} = require('./services/aviatorManager');
 
 const app = express();
 const server = http.createServer(app);
@@ -177,9 +183,29 @@ io.on('connection', (socket) => {
     });
   });
 
+  // ✈️ Aviator Crash Game Room & Ready-to-Start lifecycle
+  socket.on('join_aviator', () => {
+    socket.join('aviator');
+  });
+
+  socket.on('aviator_ready', (payload) => {
+    aviatorPlayerReady({
+      socket,
+      userId: payload?.userId || null,
+    }).catch((err) => console.warn('[AVIATOR] Ready error:', err.message));
+  });
+
+  socket.on('leave_aviator', (payload) => {
+    aviatorPlayerLeave({
+      socket,
+      userId: payload?.userId || null,
+    });
+  });
+
   socket.on('disconnect', () => {
     casinoSocketDisconnect(socket);
     teenPattiSocketDisconnect(socket);
+    aviatorSocketDisconnect(socket);
   });
 });
 
@@ -213,6 +239,8 @@ const connectDB = () => {
       require('./models/Transaction').syncIndexes().catch(() => {});
       require('./models/CasinoRound').syncIndexes().catch(() => {});
       require('./models/TeenPattiHand').syncIndexes().catch(() => {});
+      require('./models/AviatorRound').syncIndexes().catch(() => {});
+      require('./models/AviatorBet').syncIndexes().catch(() => {});
 
       // Pre-warm all user credentials into Auth Cache DB in background for <1ms instant login
       const authCacheService = require('./services/authCacheService');
@@ -293,6 +321,7 @@ app.use((req, res, next) => {
 // On-demand Render Starter ($7 plan) safe game engines: start in 0-CPU IDLE until Ready-to-Start
 initRoundManager(io);
 initTeenPattiManager(io);
+initAviatorManager(io);
 
 const matchRoutes = require('./routes/matchRoutes');
 const authRoutes = require('./routes/authRoutes');
@@ -300,6 +329,7 @@ const userRoutes = require('./routes/userRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 const casinoRoutes = require('./routes/casinoRoutes');
 const teenPattiRoutes = require('./routes/teenPattiRoutes');
+const aviatorRoutes = require('./routes/aviatorRoutes');
 const auth = require('./middleware/auth');
 const { getEffectiveWalletBalance, isSuperAdminRole } = require('./utils/superAdminWallet');
 
@@ -332,7 +362,7 @@ app.use(async (req, res, next) => {
 //   - Auth-sensitive routes → no-store (never cache)
 //   - Static / rarely-changing routes → short public cache (5s)
 app.use((req, res, next) => {
-  const noStore = ['/api/auth', '/api/user', '/api/admin', '/api/casino', '/api/teenpatti', '/socket.io'];
+  const noStore = ['/api/auth', '/api/user', '/api/admin', '/api/casino', '/api/teenpatti', '/api/aviator', '/socket.io'];
   const isPrivate = noStore.some(prefix => req.path.startsWith(prefix));
   if (isPrivate) {
     // Private data & real-time game state — do not cache at any layer
@@ -350,6 +380,7 @@ app.use('/api/user', userRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/casino', casinoRoutes);
 app.use('/api/teenpatti', teenPattiRoutes);
+app.use('/api/aviator', aviatorRoutes);
 
 // Official GET /v4/scores endpoint as specified by oddsapi.io
 app.get(['/v4/scores', '/api/scores'], async (req, res) => {
