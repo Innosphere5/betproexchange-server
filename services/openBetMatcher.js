@@ -128,7 +128,7 @@ function getActiveMarketOdds(matchInDb, runner, betType, marketType) {
 
 /**
  * Checks open bets for a match and matches any whose odds criteria are met by live market odds.
- * Enforces directional matching (Back >= target, Lay <= target) and adjusts wallet exposure on match.
+ * Enforces directional matching (Back >= target, Lay >= target) and adjusts wallet exposure on match.
  */
 async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options = {}) {
   if (!matchId) return 0;

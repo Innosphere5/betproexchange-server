@@ -249,10 +249,11 @@ function calculateOpenToMatchedAdjustment({ existingGroupBets = [], openBet, mat
  *   - Normal market submit at 2.20 when live market is 2.18 (< 2.20) -> CANCEL immediately (not placed).
  *   - Explicit OPEN order at 2.20 while live is 2.18 -> queue OPEN until live reaches >= 2.20.
  *
- * Req 3 (Lay price move / 2.21 vs 2.11):
- *   - User requests Lay at 2.11:
- *     * If live Lay rate is 2.11+ (> 2.11, e.g. 2.21): do NOT place/match (CANCEL in MARKET mode, wait in OPEN mode).
- *     * If live Lay rate is <= 2.11 (e.g. 2.11 or < 2.11): PLACE / MATCH cleanly.
+ * Req 3 (Lay price move / exceeded rate):
+ *   - User requests Lay above live rate (e.g. live 1.61, user exceeds to 1.70):
+ *     * If mode is OPEN: queue OPEN until live Lay rate rises to >= 1.70.
+ *     * If mode is MARKET and live Lay rate < requestedOdds: CANCEL immediately.
+ *     * If live Lay rate >= requestedOdds (exact match or favorable higher market rate): MATCH cleanly.
  */
 function evaluateOddsExecution({ betType, marketType, requestedOdds, validOdds = [], orderMode = 'MARKET' }) {
   const side = String(betType || 'back').toLowerCase();
@@ -329,24 +330,31 @@ function evaluateOddsExecution({ betType, marketType, requestedOdds, validOdds =
     };
   }
 
-  // LAY side (Req 3: current > 2.11 -> 2.11+ MUST NOT place; current <= 2.11 -> place/match!)
-  const favorableLay = cleanValid.find((v) => v <= reqOdds + EPS);
-  if (favorableLay !== undefined) {
-    return { action: 'MATCH', executionOdds: exactMatch ? reqOdds : favorableLay };
-  }
-
-  // Current Lay rate > requestedOdds (e.g., live is 2.21, user requested 2.11)
+  // LAY side: queue Open Bet when requested odds exceed live rate, and match once live Lay rises >= requested odds
   if (mode === 'OPEN') {
+    if (currentMarketRate >= reqOdds - EPS) {
+      return {
+        action: 'MATCH',
+        executionOdds: Math.abs(currentMarketRate - reqOdds) <= EPS ? reqOdds : currentMarketRate,
+      };
+    }
     return {
       action: 'OPEN',
-      reason: `Live rate is ${currentMarketRate} (> ${reqOdds}). Queued until Lay rate drops to <= ${reqOdds}`,
+      reason: `Live rate is ${currentMarketRate} (< ${reqOdds}). Queued in Open Bets until Lay rate rises to >= ${reqOdds}`,
       executionOdds: reqOdds,
     };
   }
 
+  if (exactMatch) {
+    return { action: 'MATCH', executionOdds: reqOdds };
+  }
+  if (currentMarketRate >= reqOdds - EPS) {
+    return { action: 'MATCH', executionOdds: currentMarketRate };
+  }
+
   return {
     action: 'CANCEL',
-    reason: `Rate is ${currentMarketRate} (${reqOdds}+ exceeds ${reqOdds}) — bet not placed`,
+    reason: `Rate moved to ${currentMarketRate} (below requested ${reqOdds}) — bet cancelled`,
     executionOdds: reqOdds,
   };
 }

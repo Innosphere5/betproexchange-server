@@ -63,7 +63,7 @@ test('Feature 2: 30-minute absolute JWT expiration rejects expired tokens via au
   assert.equal(body.error, 'Token is not valid');
 });
 
-test('Feature 3a: Odds rate logic queues Back @ 1.3 when live is 1.1, matches when live reaches 1.3, and supports decreasing Lay odds', () => {
+test('Feature 3a: Odds rate logic queues Back & Lay when exceeded above live rate, matches when live reaches target, and immediately matches decreased odds', () => {
   // Back: live = 1.1, bet @ 1.3 -> OPEN
   const backOpen = evaluateOddsExecution({
     betType: 'back',
@@ -96,25 +96,36 @@ test('Feature 3a: Odds rate logic queues Back @ 1.3 when live is 1.1, matches wh
   assert.equal(backDecreased.action, 'MATCH');
   assert.equal(backDecreased.executionOdds, 1.3);
 
-  // Lay: live = 1.3, user decreases odds to 1.1 -> OPEN until live drops to <= 1.1
-  const layDecreasedOpen = evaluateOddsExecution({
+  // Lay: live = 1.1, user exceeds odds to 1.3 -> OPEN until live rises to >= 1.3
+  const layExceededOpen = evaluateOddsExecution({
+    betType: 'lay',
+    marketType: 'match_odds',
+    requestedOdds: 1.3,
+    validOdds: [1.1],
+    orderMode: 'OPEN',
+  });
+  assert.equal(layExceededOpen.action, 'OPEN');
+
+  const layExceededMatch = evaluateOddsExecution({
+    betType: 'lay',
+    marketType: 'match_odds',
+    requestedOdds: 1.3,
+    validOdds: [1.3],
+    orderMode: 'OPEN',
+  });
+  assert.equal(layExceededMatch.action, 'MATCH');
+  assert.equal(layExceededMatch.executionOdds, 1.3);
+
+  // Lay: live = 1.3, user decreases odds to 1.1 -> matches immediately at 1.3
+  const layDecreasedMatch = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
     requestedOdds: 1.1,
     validOdds: [1.3],
     orderMode: 'OPEN',
   });
-  assert.equal(layDecreasedOpen.action, 'OPEN');
-
-  const layDecreasedMatch = evaluateOddsExecution({
-    betType: 'lay',
-    marketType: 'match_odds',
-    requestedOdds: 1.1,
-    validOdds: [1.1],
-    orderMode: 'OPEN',
-  });
   assert.equal(layDecreasedMatch.action, 'MATCH');
-  assert.equal(layDecreasedMatch.executionOdds, 1.1);
+  assert.equal(layDecreasedMatch.executionOdds, 1.3);
 });
 
 test('Feature 3b: Open bets do NOT show Profit/Loss until matched; matched bets DO show Profit/Loss', () => {

@@ -177,46 +177,68 @@ test('Req 2: Market is 2.18, user submits Back @ 2.20 -> MARKET bet cancelled; O
   assert.equal(openOrderHit.executionOdds, 2.20);
 });
 
-test('Req 3: Market is 2.21, user bets Lay @ 2.11 -> 2.11+ NOT placed; <= 2.11 DOES place/match', () => {
-  // Market is 2.21 (or anything 2.11+, e.g. 2.12, 2.21) -> NOT placed in MARKET mode!
-  for (const highRate of [2.12, 2.21, 2.50]) {
+test('Req 3: Market is 1.61, user exceeds Lay @ 1.70 (or 1.62 with ladder [1.61, 1.62, 1.63]) -> MARKET cancelled; OPEN queues until >= requested', () => {
+  // Market is below requested Lay rate -> NOT placed in MARKET mode, queued OPEN in OPEN mode
+  for (const lowRate of [1.50, 1.61, 1.69]) {
     const res = evaluateOddsExecution({
       betType: 'lay',
       marketType: 'match_odds',
-      requestedOdds: 2.11,
-      validOdds: [highRate],
+      requestedOdds: 1.70,
+      validOdds: [lowRate],
       orderMode: 'MARKET',
     });
-    assert.equal(res.action, 'CANCEL', `Lay @ 2.11 MUST NOT match at ${highRate} (2.11+)`);
+    assert.equal(res.action, 'CANCEL', `MARKET Lay @ 1.70 MUST NOT match below target at ${lowRate}`);
 
     const openWait = evaluateOddsExecution({
       betType: 'lay',
       marketType: 'match_odds',
-      requestedOdds: 2.11,
-      validOdds: [highRate],
+      requestedOdds: 1.70,
+      validOdds: [lowRate],
       orderMode: 'OPEN',
     });
-    assert.equal(openWait.action, 'OPEN', `Open Lay @ 2.11 stays OPEN at ${highRate} (2.11+)`);
+    assert.equal(openWait.action, 'OPEN', `Open Lay @ 1.70 stays OPEN at ${lowRate}`);
   }
 
-  // Market drops to 2.11 or LESS than 2.11 (2.10, 2.05) -> DOES place/match!
+  // User clicks primary Lay 1.61 and presses '+' once to 1.62 while depth ladder is [1.61, 1.62, 1.63] -> MUST queue OPEN, not match depth[1]
+  const ladderOpen = evaluateOddsExecution({
+    betType: 'lay',
+    marketType: 'match_odds',
+    requestedOdds: 1.62,
+    validOdds: [1.61, 1.62, 1.63],
+    orderMode: 'OPEN',
+  });
+  assert.equal(ladderOpen.action, 'OPEN');
+  assert.equal(ladderOpen.executionOdds, 1.62);
+
+  // Direct click on depth[1] 1.62 in MARKET mode still matches cleanly
+  const ladderDirectClick = evaluateOddsExecution({
+    betType: 'lay',
+    marketType: 'match_odds',
+    requestedOdds: 1.62,
+    validOdds: [1.61, 1.62, 1.63],
+    orderMode: 'MARKET',
+  });
+  assert.equal(ladderDirectClick.action, 'MATCH');
+  assert.equal(ladderDirectClick.executionOdds, 1.62);
+
+  // Market rises to 1.70 or higher (1.75) -> DOES place/match!
   const atExact = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
-    requestedOdds: 2.11,
-    validOdds: [2.11],
+    requestedOdds: 1.70,
+    validOdds: [1.70],
     orderMode: 'MARKET',
   });
   assert.equal(atExact.action, 'MATCH');
-  assert.equal(atExact.executionOdds, 2.11);
+  assert.equal(atExact.executionOdds, 1.70);
 
-  const belowRate = evaluateOddsExecution({
+  const aboveRate = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
-    requestedOdds: 2.11,
-    validOdds: [2.08],
+    requestedOdds: 1.70,
+    validOdds: [1.75],
     orderMode: 'MARKET',
   });
-  assert.equal(belowRate.action, 'MATCH');
-  assert.equal(belowRate.executionOdds, 2.08);
+  assert.equal(aboveRate.action, 'MATCH');
+  assert.equal(aboveRate.executionOdds, 1.75);
 });
