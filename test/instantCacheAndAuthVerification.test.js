@@ -130,3 +130,24 @@ test('finalSheetEngine generates sheets cleanly using preloaded descendants with
   assert.ok(Array.isArray(res.greenEntries));
   assert.ok(Array.isArray(res.redEntries));
 });
+
+test('CurrentPosition & CurrentPositionBets store cleanly in Cache DB and invalidate on downline updates', async () => {
+  await redisCache.invalidateAllDownlineCaches();
+
+  const samplePositions = [{ matchId: 'id270387', matchName: 'Team A v Team B', amount: -5000 }];
+  const sampleBets = [{ id: 'bet_1', runner: 'Team A', size: 1000, matchId: 'id270387' }];
+
+  await redisCache.setCurrentPosition('Adnan', samplePositions, 30000);
+  await redisCache.setCurrentPositionBets('Adnan', 'all', sampleBets, 30000);
+
+  const posHit = await redisCache.getCurrentPosition('adnan');
+  const betsHit = await redisCache.getCurrentPositionBets('adnan', 'all');
+  assert.equal(posHit.length, 1);
+  assert.equal(posHit[0].matchId, 'id270387');
+  assert.equal(betsHit.length, 1);
+  assert.equal(betsHit[0].id, 'bet_1');
+
+  await redisCache.invalidateAllDownlineCaches();
+  assert.equal(await redisCache.getCurrentPosition('adnan'), null);
+  assert.equal(await redisCache.getCurrentPositionBets('adnan', 'all'), null);
+});

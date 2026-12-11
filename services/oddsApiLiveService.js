@@ -312,7 +312,7 @@ class OddsApiLiveService {
             if (oddsData) {
               const dataArray = Array.isArray(oddsData) ? oddsData : [oddsData];
               for (const odd of dataArray) {
-                await this.processOddsForEvent(odd);
+                await this.processOddsForEvent(odd, { isFullSnapshot: true });
               }
             }
           } catch (err) { }
@@ -342,7 +342,7 @@ class OddsApiLiveService {
                       ? oddsData
                       : [oddsData];
                     for (const odd of dataArray) {
-                      await this.processOddsForEvent(odd);
+                      await this.processOddsForEvent(odd, { isFullSnapshot: true });
                     }
                   }
                 } catch (err) { }
@@ -458,7 +458,7 @@ class OddsApiLiveService {
             if (oddsData) {
               const dataArray = Array.isArray(oddsData) ? oddsData : [oddsData];
               for (const odd of dataArray) {
-                await this.processOddsForEvent(odd);
+                await this.processOddsForEvent(odd, { isFullSnapshot: true });
               }
             }
             recovered++;
@@ -821,14 +821,14 @@ class OddsApiLiveService {
           if (!oddsData) return;
           const dataArray = Array.isArray(oddsData) ? oddsData : [oddsData];
           for (const odd of dataArray) {
-            await this.processOddsForEvent(odd);
+            await this.processOddsForEvent(odd, { isFullSnapshot: true });
           }
         })
         .catch(() => {});
     }
   }
 
-  async processOddsForEvent(eventObj) {
+  async processOddsForEvent(eventObj, { isFullSnapshot: isExplicitFullSnapshot = false } = {}) {
     const eventId = eventObj.fixtureId || eventObj.id;
     const targetMatchIds = this.getLinkedMatchIds(eventId);
     if (targetMatchIds.length === 0) return;
@@ -841,14 +841,14 @@ class OddsApiLiveService {
       bookiesMap = { [eventObj.bookie]: eventObj.markets };
     }
 
-    // Accumulate/merge incoming quotes into persistent event quotes cache
-    // Avoid preserving zombie pre-match/early prices when a full REST snapshot marks markets inactive or omitted
+    // Accumulate/merge incoming quotes into persistent event quotes cache.
+    // ONLY replace a bookmaker's quote map on explicit REST full snapshots (never on WS deltas,
+    // which may carry >= 2 side/session quotes and would otherwise wipe Match Odds market 271).
     if (!this.eventQuotes.has(eventId)) {
       this.eventQuotes.set(eventId, {});
     }
     const storedBookies = this.eventQuotes.get(eventId);
-    const isFullSnapshot = !eventObj.bookie && Object.keys(bookiesMap).length > 0 &&
-      Object.values(bookiesMap).every(v => v && typeof v === 'object' && Object.keys(v).length >= 2);
+    const allowFullReset = Boolean(isExplicitFullSnapshot || eventObj._isFullRestSnapshot);
 
     for (const [key, val] of Object.entries(bookiesMap)) {
       if (val && typeof val === "object") {
@@ -859,14 +859,39 @@ class OddsApiLiveService {
           storedBookies[bk][key] = { ...val };
         } else {
           // Nested WS / bookmaker style: key is bookmaker, val is outcome map
-          if (!storedBookies[key] || isFullSnapshot) {
+          if (!storedBookies[key] || (allowFullReset && Object.keys(val).length > 0)) {
             storedBookies[key] = {};
           }
           for (const [qKey, qVal] of Object.entries(val)) {
             if (!qVal || typeof qVal !== 'object') continue;
+            const prevQ = storedBookies[key][qKey] || {};
+            const mergedMeta = (prevQ.meta || qVal.meta)
+              ? {
+                  ...(prevQ.meta || {}),
+                  ...(qVal.meta || {}),
+                  ...(Array.isArray(prevQ.meta?.availableToBack) &&
+                  prevQ.meta.availableToBack.length > 0 &&
+                  Array.isArray(qVal.meta?.availableToBack) &&
+                  qVal.meta.availableToBack.length === 0 &&
+                  qVal.active !== false &&
+                  !qVal.price &&
+                  !allowFullReset
+                    ? { availableToBack: prevQ.meta.availableToBack }
+                    : {}),
+                  ...(Array.isArray(prevQ.meta?.availableToLay) &&
+                  prevQ.meta.availableToLay.length > 0 &&
+                  Array.isArray(qVal.meta?.availableToLay) &&
+                  qVal.meta.availableToLay.length === 0 &&
+                  qVal.active !== false &&
+                  !qVal.price &&
+                  !allowFullReset
+                    ? { availableToLay: prevQ.meta.availableToLay }
+                    : {}),
+                }
+              : undefined;
             storedBookies[key][qKey] = qVal.active === false
-              ? { ...(storedBookies[key][qKey] || {}), ...qVal, active: false }
-              : { ...(storedBookies[key][qKey] || {}), ...qVal };
+              ? { ...prevQ, ...qVal, ...(mergedMeta ? { meta: mergedMeta } : {}), active: false }
+              : { ...prevQ, ...qVal, ...(mergedMeta ? { meta: mergedMeta } : {}) };
           }
         }
       }
@@ -907,18 +932,17 @@ class OddsApiLiveService {
       allowedKeys = Object.keys(normalizedOdds);
     }
 
-    // Prioritize Betfair Exchange for real back/lay liquidity, fallback to Pinnacle / others
-    allowedKeys.sort((a, b) => {
-      const lowerA = a.toLowerCase();
-      const lowerB = b.toLowerCase();
-      const isExA =
-        lowerA.includes("exchange") || lowerA.includes("ex") || lowerA.includes("betfair");
-      const isExB =
-        lowerB.includes("exchange") || lowerB.includes("ex") || lowerB.includes("betfair");
-      if (isExA && !isExB) return -1;
-      if (!isExA && isExB) return 1;
-      return 0;
-    });
+    // Prioritize Betfair Exchange strictly before Matchbook / Betfair Sportsbook / Pinnacle
+    const rankBookmaker = (bk) => {
+      const lower = String(bk || "").toLowerCase();
+      if (lower === "betfair-ex" || lower === "betfair_ex") return 0;
+      if (lower.includes("exchange") || /\bex\b|_ex|-ex/.test(lower)) return 1;
+      if (lower.includes("matchbook")) return 2;
+      if (lower.includes("betfair")) return 3;
+      if (lower.includes("pinnacle")) return 4;
+      return 5;
+    };
+    allowedKeys.sort((a, b) => rankBookmaker(a) - rankBookmaker(b));
 
     let homeLadderBack = [],
       homeLadderLay = [],
@@ -935,9 +959,10 @@ class OddsApiLiveService {
 
     for (const bookieKey of allowedKeys) {
       const outcomes = normalizedOdds[bookieKey];
+      const lowerBk = bookieKey.toLowerCase();
       const isExchange =
-        bookieKey.toLowerCase().includes("exchange") ||
-        bookieKey.toLowerCase().includes("ex");
+        lowerBk.includes("exchange") ||
+        /\bex\b|_ex|-ex/.test(lowerBk);
 
       let homeOutcome = null;
       let awayOutcome = null;
@@ -978,6 +1003,11 @@ class OddsApiLiveService {
         // - Non-Test (T10/T20/ODI): market 271 (Winner incl. super over) takes Priority 1 over low-liquidity 273 (1X2)
         // - Test: market 273 (1X2 with Draw outcome 274) takes Priority 1
         let winnerMarket = selectAccurateMatchOddsMarket(byMarket, isTestMatchEarly);
+        if (!isTestMatchEarly && isExchange && Array.isArray(byMarket['271']) && byMarket['271'].length === 1) {
+          // Market 271 is active on Betfair Exchange, but one runner briefly suspended/updated.
+          // Hold rather than flashing thin 1X2 (273) prices; 1-sided blowout tail (<1.15) still runs below.
+          winnerMarket = null;
+        }
 
         // One-sided Exchange Tail Reconstruction:
         // When an exchange runner drops to 1.01-1.08 on Betfair Exchange, the underdog often loses active quotes (>100-1000).
@@ -1131,7 +1161,11 @@ class OddsApiLiveService {
     let dbMatch = dbMatchHint || null;
     let reconciledFromLiveScore = false;
 
-    const isExchangeFeed = Boolean(usedBookie && (usedBookie.toLowerCase().includes('ex') || usedBookie.toLowerCase().includes('betfair')));
+    const lowerUsedBk = String(usedBookie || '').toLowerCase();
+    const isExchangeFeed = Boolean(
+      lowerUsedBk &&
+      (lowerUsedBk.includes('exchange') || /\bex\b|_ex|-ex/.test(lowerUsedBk) || lowerUsedBk === 'betfair')
+    );
     const isLiveNow = Boolean(
       metadata.isLive ||
       dbMatch?.status === 'live' ||
@@ -1173,7 +1207,24 @@ class OddsApiLiveService {
     }
 
     if (bestHomePrice > 0 && bestAwayPrice > 0 && usedBookie && usedBookie !== 'synthetic-implied' && isExchangeFeed) {
-      this.lastExchangeQuoteAt.set(String(matchId), Date.now());
+      this._markFreshExchangeQuote(matchId);
+    }
+
+    // Anti-Fluctuation Exchange Grace Guard:
+    // If real exchange quotes (e.g. betfair-ex) arrived within the last 45s and we have cached exchange odds,
+    // NEVER temporarily fall back to Pinnacle or synthetic-implied during a 1-second exchange runner pause.
+    const prevCachedOdds = this.oddsCache.get(matchId);
+    const prevBkLower = String(prevCachedOdds?.bookmaker || '').toLowerCase();
+    const prevWasRealExchange = Boolean(
+      prevCachedOdds &&
+      prevCachedOdds.teamABack > 1 &&
+      prevCachedOdds.teamBBack > 1 &&
+      prevBkLower &&
+      prevBkLower !== 'synthetic-implied' &&
+      (prevBkLower.includes('exchange') || /\bex\b|_ex|-ex/.test(prevBkLower) || prevBkLower === 'betfair')
+    );
+    if (!reconciledFromLiveScore && !isExchangeFeed && prevWasRealExchange && this.hasFreshExchangeQuotes(matchId, 45000)) {
+      return;
     }
 
     // If no exchange/bookmaker odds found, check if DB has genuinely fresh/break exchange odds
@@ -1193,10 +1244,13 @@ class OddsApiLiveService {
         rawStText.includes('innings break') ||
         rawStText.includes('bad light')
       );
-      const hasFreshRealExchange = this.hasFreshExchangeQuotes(matchId, 45000);
+      const hasFreshRealExchange = this.hasFreshExchangeQuotes(matchId, 180000);
+      const dbUpdatedRecently = Boolean(
+        dbMatch?.lastUpdated && (Date.now() - new Date(dbMatch.lastUpdated).getTime()) < 180000
+      );
 
-      // Preserve existing DB exchange odds ONLY during natural breaks (Stumps/Innings Break)
-      // or when real external exchange quotes were received recently (<45s).
+      // Preserve existing DB exchange odds during natural breaks or when real exchange quotes
+      // were received recently (<3m) instead of overwriting real exchange quotes with synthetic odds
       const isLegacySyntheticBug = dbMatch && dbMatch.backOddsA === 1.6 && dbMatch.backOddsB === 2.4;
       const hasRealExchangeDbOdds = !reconciledFromLiveScore && dbMatch &&
         dbMatch.backOddsA > 1 &&
@@ -1204,7 +1258,7 @@ class OddsApiLiveService {
         dbMatch.bookmaker &&
         dbMatch.bookmaker !== 'synthetic-implied' &&
         !isLegacySyntheticBug &&
-        (isBreakPaused || hasFreshRealExchange);
+        (isBreakPaused || hasFreshRealExchange || dbUpdatedRecently);
 
       if (hasRealExchangeDbOdds) {
         homeBack = dbMatch.backOddsA;
@@ -1748,11 +1802,11 @@ class OddsApiLiveService {
       // ⚡ Fast Upstash Redis Cache for Market Odds
       try {
         const redisCache = require('./upstashRedisCache');
-        redisCache.setOdds(String(matchId), marketUpdatePayload, 15000).catch(() => {});
-        redisCache.setOdds(String(matchId).toLowerCase(), marketUpdatePayload, 15000).catch(() => {});
+        redisCache.setOdds(String(matchId), marketUpdatePayload, 60000).catch(() => {});
+        redisCache.setOdds(String(matchId).toLowerCase(), marketUpdatePayload, 60000).catch(() => {});
         const altId = String(matchId).startsWith('id') ? String(matchId).replace(/^id/, '') : ('id' + String(matchId));
-        redisCache.setOdds(altId, marketUpdatePayload, 15000).catch(() => {});
-        redisCache.setOdds(altId.toLowerCase(), marketUpdatePayload, 15000).catch(() => {});
+        redisCache.setOdds(altId, marketUpdatePayload, 60000).catch(() => {});
+        redisCache.setOdds(altId.toLowerCase(), marketUpdatePayload, 60000).catch(() => {});
       } catch (rErr) {}
 
       // Seamlessly trigger real-time Tied Match, Fancy 2, Figure, and Even-Odd markets update
@@ -2114,6 +2168,7 @@ class OddsApiLiveService {
             tossDepthLayB: update.tossDepthLayB || "100",
             tossMarketStatus: update.tossMarketStatus || "OPEN",
             isTestMatch: Boolean(update.isTestMatch),
+            bookmaker: update.bookmaker || undefined,
             marketStatus: "OPEN",
             lastUpdated: update.updatedAt,
           },
@@ -2152,7 +2207,7 @@ class OddsApiLiveService {
               if (oddsData) {
                 const dataArray = Array.isArray(oddsData) ? oddsData : [oddsData];
                 for (const odd of dataArray) {
-                  await this.processOddsForEvent(odd);
+                  await this.processOddsForEvent(odd, { isFullSnapshot: true });
                 }
                 // If processOddsForEvent succeeded, the market will be marked OPEN again
                 // Check if it was actually updated
@@ -2307,7 +2362,7 @@ class OddsApiLiveService {
             );
             const dataArray = Array.isArray(oddsData) ? oddsData : [oddsData];
             for (const odd of dataArray) {
-              await this.processOddsForEvent(odd);
+              await this.processOddsForEvent(odd, { isFullSnapshot: true });
             }
           }
         } catch (err) {
@@ -2357,7 +2412,7 @@ class OddsApiLiveService {
             );
             const dataArray = Array.isArray(oddsData) ? oddsData : [oddsData];
             for (const odd of dataArray) {
-              await this.processOddsForEvent(odd);
+              await this.processOddsForEvent(odd, { isFullSnapshot: true });
             }
           }
         } catch (err) {
@@ -2512,7 +2567,7 @@ class OddsApiLiveService {
                   ? oddsData
                   : [oddsData];
                 for (const odd of dataArray) {
-                  await this.processOddsForEvent(odd);
+                  await this.processOddsForEvent(odd, { isFullSnapshot: true });
                 }
               }
             } catch (err) { }
@@ -2620,7 +2675,7 @@ class OddsApiLiveService {
         this.addEventMatchLink(targetEventId, matchDoc?.matchId || fixtureIdOrMatchId);
         const dataArray = Array.isArray(oddsData) ? oddsData : [oddsData];
         for (const odd of dataArray) {
-          await this.processOddsForEvent(odd);
+          await this.processOddsForEvent(odd, { isFullSnapshot: true });
         }
         await this.flushWriteQueue();
         console.log(`[OddsApiLive] ✅ On-demand odds successfully applied for ${fixtureIdOrMatchId}`);
@@ -2633,10 +2688,26 @@ class OddsApiLiveService {
     }
   }
 
+  _markFreshExchangeQuote(matchId) {
+    if (!matchId) return;
+    const now = Date.now();
+    const raw = String(matchId).trim();
+    const clean = raw.replace(/^id/i, '');
+    this.lastExchangeQuoteAt.set(raw, now);
+    this.lastExchangeQuoteAt.set(clean, now);
+    this.lastExchangeQuoteAt.set(`id${clean}`, now);
+  }
+
   hasFreshExchangeQuotes(matchId, maxAgeMs = 45000) {
-    if (!matchId) return false;
-    const ts = this.lastExchangeQuoteAt?.get(String(matchId)) || 0;
-    return ts > 0 && (Date.now() - ts) < maxAgeMs;
+    if (!matchId || !this.lastExchangeQuoteAt) return false;
+    const raw = String(matchId).trim();
+    const clean = raw.replace(/^id/i, '');
+    const now = Date.now();
+    for (const k of [raw, clean, `id${clean}`]) {
+      const ts = this.lastExchangeQuoteAt.get(k) || 0;
+      if (ts > 0 && (now - ts) < maxAgeMs) return true;
+    }
+    return false;
   }
 
   /**
@@ -2662,7 +2733,15 @@ class OddsApiLiveService {
         : (Match.db?.readyState === 1 ? await Match.findOne({ matchId }).lean() : null);
       if (!dbMatch || dbMatch.status === 'completed') return null;
 
-      const eventId = dbMatch.oddsApiEventId || dbMatch.matchId;
+      // Never overwrite active real exchange odds with synthetic-implied odds unless forced
+      if (!force && this.hasFreshExchangeQuotes(dbMatch.matchId, 180000)) {
+        const existingCached = this.oddsCache.get(dbMatch.matchId);
+        if (existingCached && existingCached.bookmaker && existingCached.bookmaker !== 'synthetic-implied') {
+          return existingCached;
+        }
+      }
+
+      const eventId = dbMatch.oddsApiEventId || this.findEventIdForMatchId(dbMatch.matchId) || dbMatch.matchId;
       this.eventMetadata.set(eventId, {
         eventId,
         home: dbMatch.teamA,

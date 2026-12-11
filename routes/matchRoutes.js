@@ -20,6 +20,61 @@ const {
 } = require('../services/matchCatalogService');
 const supabaseService = require('../services/supabaseService');
 
+/**
+ * Fetch newest cached odds snapshot across candidate matchId aliases.
+ */
+async function resolveHotOdds(redisCache, candidateIds = []) {
+    for (const id of candidateIds) {
+        if (!id) continue;
+        const hit = await redisCache.getOdds(id);
+        if (hit) return hit;
+    }
+    return null;
+}
+
+/**
+ * Merge live Redis odds onto a match payload only if hotOdds is at least as fresh as the doc.
+ */
+function mergeHotOddsIntoMatch(target, hotOdds, isTestDoc) {
+    if (!target || !hotOdds) return;
+    const docTs = target.lastUpdated ? new Date(target.lastUpdated).getTime() : 0;
+    const hotTs = hotOdds.updatedAt ? new Date(hotOdds.updatedAt).getTime() : 0;
+    if (docTs > 0 && hotTs > 0 && hotTs < docTs) {
+        return;
+    }
+    if (hotOdds.runners && hotOdds.runners.length >= 2) {
+        target.backOddsA = hotOdds.runners[0]?.back ?? target.backOddsA;
+        target.layOddsA = hotOdds.runners[0]?.lay ?? target.layOddsA;
+        target.backOddsB = hotOdds.runners[1]?.back ?? target.backOddsB;
+        target.layOddsB = hotOdds.runners[1]?.lay ?? target.layOddsB;
+        if (hotOdds.matchOddsDepth) {
+            target.matchOddsDepth = hotOdds.matchOddsDepth;
+        }
+        if (isTestDoc && hotOdds.runners[2]) {
+            target.backOddsDraw = hotOdds.runners[2]?.back ?? target.backOddsDraw;
+            target.layOddsDraw = hotOdds.runners[2]?.lay ?? target.layOddsDraw;
+        } else if (!isTestDoc) {
+            target.backOddsDraw = null;
+            target.layOddsDraw = null;
+        }
+    }
+    if (hotOdds.bookmakerRunners && hotOdds.bookmakerRunners.length >= 2) {
+        target.bookmakerBackA = hotOdds.bookmakerRunners[0]?.back ?? target.bookmakerBackA;
+        target.bookmakerLayA = hotOdds.bookmakerRunners[0]?.lay ?? target.bookmakerLayA;
+        target.bookmakerBackB = hotOdds.bookmakerRunners[1]?.back ?? target.bookmakerBackB;
+        target.bookmakerLayB = hotOdds.bookmakerRunners[1]?.lay ?? target.bookmakerLayB;
+        if (isTestDoc && hotOdds.bookmakerRunners[2]) {
+            target.bookmakerBackDraw = hotOdds.bookmakerRunners[2]?.back ?? target.bookmakerBackDraw;
+            target.bookmakerLayDraw = hotOdds.bookmakerRunners[2]?.lay ?? target.bookmakerLayDraw;
+        } else if (!isTestDoc) {
+            target.bookmakerBackDraw = null;
+            target.bookmakerLayDraw = null;
+        }
+    }
+    if (hotOdds.bookmakerMarketStatus) target.bookmakerMarketStatus = hotOdds.bookmakerMarketStatus;
+    if (hotOdds.updatedAt) target.lastUpdated = hotOdds.updatedAt;
+}
+
 // Get only live matches (Slim payload from pre-warmed L1 / Redis Cache)
 router.get('/live', async (req, res) => {
     try {
@@ -129,41 +184,12 @@ router.get('/:id', async (req, res) => {
             if (!cachedCompleted) {
                 try {
                     const [hotOdds, hotScore] = await Promise.all([
-                        redisCache.getOdds(lookupId) || redisCache.getOdds(lookupId.toLowerCase()) || redisCache.getOdds(altMatchId),
+                        resolveHotOdds(redisCache, [lookupId, lookupId.toLowerCase(), altMatchId, cached.matchId]),
                         redisCache.getScore(lookupId) || redisCache.getScore(lookupId.toLowerCase()) || redisCache.getScore(altMatchId)
                     ]);
                     if (hotOdds) {
                         const isTestCached = isTestMatchFormat(cached);
-                        if (hotOdds.runners && hotOdds.runners.length >= 2) {
-                            cached.backOddsA = hotOdds.runners[0]?.back ?? cached.backOddsA;
-                            cached.layOddsA = hotOdds.runners[0]?.lay ?? cached.layOddsA;
-                            cached.backOddsB = hotOdds.runners[1]?.back ?? cached.backOddsB;
-                            cached.layOddsB = hotOdds.runners[1]?.lay ?? cached.layOddsB;
-                            if (hotOdds.matchOddsDepth) {
-                                cached.matchOddsDepth = hotOdds.matchOddsDepth;
-                            }
-                            if (isTestCached && hotOdds.runners[2]) {
-                                cached.backOddsDraw = hotOdds.runners[2]?.back ?? cached.backOddsDraw;
-                                cached.layOddsDraw = hotOdds.runners[2]?.lay ?? cached.layOddsDraw;
-                            } else if (!isTestCached) {
-                                cached.backOddsDraw = null;
-                                cached.layOddsDraw = null;
-                            }
-                        }
-                        if (hotOdds.bookmakerRunners && hotOdds.bookmakerRunners.length >= 2) {
-                            cached.bookmakerBackA = hotOdds.bookmakerRunners[0]?.back ?? cached.bookmakerBackA;
-                            cached.bookmakerLayA = hotOdds.bookmakerRunners[0]?.lay ?? cached.bookmakerLayA;
-                            cached.bookmakerBackB = hotOdds.bookmakerRunners[1]?.back ?? cached.bookmakerBackB;
-                            cached.bookmakerLayB = hotOdds.bookmakerRunners[1]?.lay ?? cached.bookmakerLayB;
-                            if (isTestCached && hotOdds.bookmakerRunners[2]) {
-                                cached.bookmakerBackDraw = hotOdds.bookmakerRunners[2]?.back ?? cached.bookmakerBackDraw;
-                                cached.bookmakerLayDraw = hotOdds.bookmakerRunners[2]?.lay ?? cached.bookmakerLayDraw;
-                            } else if (!isTestCached) {
-                                cached.bookmakerBackDraw = null;
-                                cached.bookmakerLayDraw = null;
-                            }
-                        }
-                        if (hotOdds.bookmakerMarketStatus) cached.bookmakerMarketStatus = hotOdds.bookmakerMarketStatus;
+                        mergeHotOddsIntoMatch(cached, hotOdds, isTestCached);
                     }
                     if (hotScore) {
                         cached.score = { ...(cached.score || {}), ...hotScore };
@@ -307,6 +333,13 @@ router.get('/:id', async (req, res) => {
         }
 
         const response = match.toObject ? match.toObject() : match;
+        const isTrueTestForHot = isTestMatchFormat(response);
+        try {
+            const hotOdds = await resolveHotOdds(redisCache, [response.matchId, lookupId, lookupId.toLowerCase(), altMatchId]);
+            if (hotOdds) {
+                mergeHotOddsIntoMatch(response, hotOdds, isTrueTestForHot);
+            }
+        } catch (_) {}
         redisCache.setBetMatch(response.matchId || lookupId, response, 1000);
         if (hotScore) {
             response.score = {

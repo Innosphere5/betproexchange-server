@@ -393,6 +393,36 @@ class UpstashRedisCache {
     return this.get(`bpx:downline:balances:${String(parentId)}`);
   }
 
+  // ─── Current Position Cache DB (Instant Market Position UI) ───────────
+
+  async setCurrentPosition(viewerKey, data, ttlMs = 30000) {
+    if (!viewerKey) return false;
+    const key = `bpx:downline:currentpos:${String(viewerKey).toLowerCase().trim()}`;
+    this.downlineCacheKeys.add(key);
+    return this.set(key, data, ttlMs);
+  }
+
+  async getCurrentPosition(viewerKey) {
+    if (!viewerKey) return null;
+    const key = `bpx:downline:currentpos:${String(viewerKey).toLowerCase().trim()}`;
+    return this.get(key);
+  }
+
+  async setCurrentPositionBets(viewerKey, matchId = 'all', data, ttlMs = 30000) {
+    if (!viewerKey) return false;
+    const mKey = matchId ? String(matchId).trim().toLowerCase() : 'all';
+    const key = `bpx:downline:currentposbets:${String(viewerKey).toLowerCase().trim()}:${mKey}`;
+    this.downlineCacheKeys.add(key);
+    return this.set(key, data, ttlMs);
+  }
+
+  async getCurrentPositionBets(viewerKey, matchId = 'all') {
+    if (!viewerKey) return null;
+    const mKey = matchId ? String(matchId).trim().toLowerCase() : 'all';
+    const key = `bpx:downline:currentposbets:${String(viewerKey).toLowerCase().trim()}:${mKey}`;
+    return this.get(key);
+  }
+
   async invalidateDownlineCache(parentId) {
     if (!parentId) return;
     const pid = String(parentId);

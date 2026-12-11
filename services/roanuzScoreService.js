@@ -1016,14 +1016,22 @@ class RoanuzScoreService {
                 const fancyMarketsService = require('./fancyMarketsService');
                 fancyMarketsService.handleLiveMatchOdds(matchDbId, this.io);
                 const oddsApiLiveService = require('./oddsApiLiveService');
+                const hasRealExchangeInDb = Boolean(
+                  matchInDb?.backOddsA > 1 &&
+                  matchInDb?.backOddsB > 1 &&
+                  matchInDb?.bookmaker &&
+                  matchInDb.bookmaker !== 'synthetic-implied' &&
+                  !(matchInDb.backOddsA === 1.6 && matchInDb.backOddsB === 2.4)
+                );
                 const needsLiveScoreOdds =
                   parsed.status === 'live' &&
+                  !oddsApiLiveService.hasFreshExchangeQuotes(matchDbId, 180000) &&
                   (
                     !matchInDb?.backOddsA ||
                     !matchInDb?.backOddsB ||
                     matchInDb?.bookmaker === 'synthetic-implied' ||
                     (parsed.format === 'TEST' && !matchInDb?.backOddsDraw) ||
-                    !oddsApiLiveService.hasFreshExchangeQuotes(matchDbId)
+                    !hasRealExchangeInDb
                   );
                 if (needsLiveScoreOdds) {
                   oddsApiLiveService.syncSyntheticOddsForMatch(matchDbId, this.io).catch(() => { });

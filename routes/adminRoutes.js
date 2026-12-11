@@ -1463,6 +1463,26 @@ router.get('/user-statement/:username', auth, isAuthorized, async (req, res) => 
 // Calculates real P/L exposure per market and runner based on descendant bets and hierarchy share
 router.get('/current-position', auth, isAuthorized, async (req, res) => {
   try {
+    const viewerCacheKey = String(req.user?.userId || '').toLowerCase().trim();
+    const cachedPos = await redisCache.getCurrentPosition(viewerCacheKey).catch(() => null);
+    if (Array.isArray(cachedPos)) {
+      // Patch instant live Match Odds rates onto cached entries from L1/Redis odds cache
+      const refreshed = await Promise.all(cachedPos.map(async (item) => {
+        if (item?.marketType !== 'match_odds' || !item?.matchId) return item;
+        const hotOdds = await redisCache.getOdds(item.matchId).catch(() => null);
+        if (!hotOdds?.runners || hotOdds.runners.length < 2) return item;
+        const rNameLower = String(item.name || '').toLowerCase();
+        const matchedRunner = hotOdds.runners.find((r) => String(r?.name || '').toLowerCase() === rNameLower);
+        if (!matchedRunner) return item;
+        return {
+          ...item,
+          back: matchedRunner.back ?? item.back,
+          lay: matchedRunner.lay ?? item.lay,
+        };
+      }));
+      return res.json(refreshed);
+    }
+
     const parent = await findUserFromReq(req.user) || await User.findOne({ username: req.user.userId }).lean();
     if (!parent) return res.status(404).json({ error: 'User not found' });
 
@@ -1709,6 +1729,7 @@ router.get('/current-position', auth, isAuthorized, async (req, res) => {
       }
     }
 
+    redisCache.setCurrentPosition(viewerCacheKey || parent.username, results, 30000).catch(() => {});
     res.json(results);
   } catch (err) {
     console.error('Current Position Error:', err);
@@ -1720,13 +1741,19 @@ router.get('/current-position', auth, isAuthorized, async (req, res) => {
 // Returns real matched bet records placed by downlines with viewer share allocation
 router.get('/current-position-bets', auth, isAuthorized, async (req, res) => {
   try {
+    const { matchId } = req.query;
+    const viewerCacheKey = String(req.user?.userId || '').toLowerCase().trim();
+    const cachedBets = await redisCache.getCurrentPositionBets(viewerCacheKey, matchId || 'all').catch(() => null);
+    if (Array.isArray(cachedBets)) {
+      return res.json(cachedBets);
+    }
+
     const parent = await findUserFromReq(req.user) || await User.findOne({ username: req.user.userId }).lean();
     if (!parent) return res.status(404).json({ error: 'User not found' });
 
     const viewerShare = parent.share || 0;
     const allowedUsernames = await getAllDescendantUsernames(parent);
 
-    const { matchId } = req.query;
     const betQuery = {
       userId: { $in: allowedUsernames },
       status: { $in: ['MATCHED', 'pending', 'WIN', 'LOSE', 'won', 'lost', 'cancelled'] }
@@ -1790,6 +1817,7 @@ router.get('/current-position-bets', auth, isAuthorized, async (req, res) => {
       };
     });
 
+    redisCache.setCurrentPositionBets(viewerCacheKey || parent.username, matchId || 'all', matchedBets, 30000).catch(() => {});
     res.json(matchedBets);
   } catch (err) {
     console.error('Current Position Bets Error:', err);

@@ -52,6 +52,7 @@ const matchSchema = new mongoose.Schema({
   depthBackDraw: { type: String, default: null },
   depthLayDraw: { type: String, default: null },
   isTestMatch: { type: Boolean, default: false },
+  bookmaker: { type: String, default: null },
   marketStatus: { type: String, enum: ['OPEN', 'SUSPENDED', 'CLOSED'], default: null },
   isPriority: { type: Boolean, default: false },
   lastUpdated: { type: Date, default: Date.now },
