@@ -860,13 +860,23 @@ class FancyMarketsService {
         hasChanges = true;
       }
     } else if (!match.bookmakerBackA && match.backOddsA && match.bookmakerMarketStatus !== 'SUSPENDED') {
-      match.bookmakerBackA = match.backOddsA;
-      match.bookmakerLayA = match.layOddsA ? Number((match.layOddsA > match.backOddsA ? match.layOddsA + 0.01 : match.backOddsA + 0.02).toFixed(2)) : 1.97;
-      match.bookmakerBackB = match.backOddsB ? Number((match.backOddsB >= 2 ? match.backOddsB - 0.02 : match.backOddsB).toFixed(2)) : 2.05;
-      match.bookmakerLayB = match.layOddsB ? Number((match.layOddsB >= 2 ? match.layOddsB + 0.02 : match.layOddsB + 0.02).toFixed(2)) : 2.08;
+      const { computeBookmakerOdds } = require('./oddsApiLiveService');
+      const bm = computeBookmakerOdds({
+        teamABack: match.backOddsA,
+        teamALay: match.layOddsA,
+        teamBBack: match.backOddsB,
+        teamBLay: match.layOddsB,
+        drawBack: match.backOddsDraw,
+        drawLay: match.layOddsDraw,
+        isTestMatch: Boolean(match.isTestMatch || isTestFmt),
+      });
+      match.bookmakerBackA = bm.bmBackA || match.backOddsA;
+      match.bookmakerLayA = bm.bmLayA || Number((match.backOddsA + 0.02).toFixed(2));
+      match.bookmakerBackB = bm.bmBackB || match.backOddsB || 2.05;
+      match.bookmakerLayB = bm.bmLayB || match.layOddsB || 2.08;
       if ((match.isTestMatch || isTestFmt) && match.backOddsDraw) {
-        match.bookmakerBackDraw = match.backOddsDraw;
-        match.bookmakerLayDraw = match.layOddsDraw ? Number((match.layOddsDraw > match.backOddsDraw ? match.layOddsDraw + 0.01 : match.backOddsDraw + 0.02).toFixed(2)) : Number((match.backOddsDraw + 0.02).toFixed(2));
+        match.bookmakerBackDraw = bm.bmBackDraw || match.backOddsDraw;
+        match.bookmakerLayDraw = bm.bmLayDraw || Number((match.backOddsDraw + 0.02).toFixed(2));
       }
       match.bookmakerMarketStatus = 'OPEN';
       hasChanges = true;

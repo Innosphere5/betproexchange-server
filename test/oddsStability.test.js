@@ -45,7 +45,6 @@ test('WS delta carrying >=2 side quotes NEVER wipes Match Odds 271 or falls back
     });
     oddsApiLiveService.addEventMatchLink(eventId, matchId, { primary: true });
 
-    // 1. Seed initial Match Odds (1.81 / 2.02) from betfair-ex and Pinnacle (1.91 / 1.85)
     await oddsApiLiveService.processOddsForEvent({
       fixtureId: eventId,
       odds: {
@@ -83,7 +82,6 @@ test('WS delta carrying >=2 side quotes NEVER wipes Match Odds 271 or falls back
     assert.equal(cached.teamBBack, 2.02);
     assert.equal(cached.bookmaker, 'betfair-ex');
 
-    // 2. Arrive WS delta with 2 side session quotes (no 271 quotes in packet) -> MUST NOT wipe 271!
     await oddsApiLiveService.processOddsForEvent({
       fixtureId: eventId,
       odds: {
@@ -145,7 +143,6 @@ test('Transient Betfair runner pause holds exchange rate (1.81/2.02) instead of 
       },
     }, { isFullSnapshot: true });
 
-    // One runner temporarily inactive in 271 (e.g. ball in flight) -> MUST NOT fall back to 273 or pinnacle!
     await oddsApiLiveService.processOddsForEvent({
       fixtureId: eventId,
       odds: {
@@ -212,6 +209,92 @@ test('hasFreshExchangeQuotes normalizes id prefixes and blocks premature synthet
     assert.equal(res.teamABack, 1.81);
     assert.equal(res.teamBBack, 2.02);
     assert.equal(res.bookmaker, 'betfair-ex');
+  } finally {
+    Match.findOne = origFindOne;
+    Match.updateOne = origUpdateOne;
+    cleanupMatch(eventId, matchId);
+  }
+});
+
+test('computeBookmakerOdds matches BPExch complementary zero-overround rates (0.5-paisa fav & exact inverse underdog)', () => {
+  const { computeBookmakerOdds } = oddsApiLiveService;
+
+  const bm1 = computeBookmakerOdds({
+    teamABack: 1.09,
+    teamALay: 1.10,
+    teamBBack: 11.5,
+    teamBLay: 12.0,
+    isTestMatch: false,
+  });
+  assert.equal(bm1.bmBackA, 1.095);
+  assert.equal(bm1.bmLayA, 1.105);
+  assert.equal(bm1.bmBackB, 10.52);
+  assert.equal(bm1.bmLayB, 11.53);
+
+  const bm2 = computeBookmakerOdds({
+    teamABack: 1.48,
+    teamALay: 1.49,
+    teamBBack: 3.05,
+    teamBLay: 3.10,
+    isTestMatch: false,
+  });
+  assert.equal(bm2.bmBackA, 1.48);
+  assert.equal(bm2.bmLayA, 1.50);
+  assert.equal(bm2.bmBackB, 3.0);
+  assert.equal(bm2.bmLayB, 3.08);
+
+  const bm3 = computeBookmakerOdds({
+    teamABack: 11.5,
+    teamALay: 12.0,
+    teamBBack: 1.09,
+    teamBLay: 1.10,
+    isTestMatch: false,
+  });
+  assert.equal(bm3.bmBackA, 10.52);
+  assert.equal(bm3.bmLayA, 11.53);
+  assert.equal(bm3.bmBackB, 1.095);
+  assert.equal(bm3.bmLayB, 1.105);
+});
+
+test('processOddsForEvent emits and queues exact complementary Bookmaker odds', async () => {
+  const eventId = 'ev_bm_exact_4';
+  const matchId = 'id_bm_exact_4';
+  const origFindOne = Match.findOne;
+  const origUpdateOne = Match.updateOne;
+  Match.updateOne = async () => ({ acknowledged: true });
+  Match.findOne = async () => ({
+    matchId,
+    teamA: 'Dubai Capitals',
+    teamB: 'MI Emirates',
+    status: 'live',
+    isTestMatch: false,
+  });
+
+  try {
+    oddsApiLiveService.eventMetadata.set(eventId, {
+      eventId,
+      home: 'Dubai Capitals',
+      away: 'MI Emirates',
+      league: 'ILT20',
+      isLive: true,
+    });
+    oddsApiLiveService.addEventMatchLink(eventId, matchId, { primary: true });
+
+    await oddsApiLiveService.processOddsForEvent({
+      fixtureId: eventId,
+      odds: {
+        'betfair-ex': {
+          qHome: { marketId: 271, outcomeId: 271, price: 1.09, active: true, meta: { availableToBack: [{ price: 1.09, size: 190200 }], availableToLay: [{ price: 1.10, size: 222000 }] } },
+          qAway: { marketId: 271, outcomeId: 272, price: 11.5, active: true, meta: { availableToBack: [{ price: 11.5, size: 2100 }], availableToLay: [{ price: 12.0, size: 99 }] } },
+        },
+      },
+    }, { isFullSnapshot: true });
+
+    const cached = oddsApiLiveService.oddsCache.get(matchId);
+    assert.equal(cached.bookmakerBackA, 1.095);
+    assert.equal(cached.bookmakerLayA, 1.105);
+    assert.equal(cached.bookmakerBackB, 10.52);
+    assert.equal(cached.bookmakerLayB, 11.53);
   } finally {
     Match.findOne = origFindOne;
     Match.updateOne = origUpdateOne;

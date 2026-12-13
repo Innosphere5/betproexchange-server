@@ -31,6 +31,117 @@ const CHANNELS = "odds,scores,status";
 const BOOKMAKERS = ["betfair-ex", "betfair_ex", "pinnacle"];
 const STALE_TIMEOUT_MS = 60 * 60 * 1000; // 60 minutes — cricket natural pauses (innings breaks ~30-45 min, rain delays)
 
+/**
+ * Derive BPExch-accurate Indian Bookmaker odds from Match Odds:
+ * - Short-priced heavy favourites (< 1.20) trade in 0.5-paisa (0.005) steps around Betfair mid (e.g. 1.095 / 1.105).
+ * - Underdog Back & Lay in 2-way markets follow exact zero-overround complementary probabilities:
+ *     bmDogBack = 1 / (1 - 1 / bmFavLay)
+ *     bmDogLay  = 1 / (1 - 1 / bmFavBack)
+ */
+function computeBookmakerOdds({
+  teamABack,
+  teamALay,
+  teamBBack,
+  teamBLay,
+  drawBack = null,
+  drawLay = null,
+  isTestMatch = false,
+}) {
+  const roundFav = (px) => {
+    if (!px || !Number.isFinite(px)) return null;
+    if (px >= 1000) return 1000;
+    if (px >= 100) return snapToBetfairTick(px);
+    if (px < 1.20) return Number(Math.max(1.01, Math.round(px * 200) / 200).toFixed(3));
+    return Number(Math.max(1.01, px).toFixed(2));
+  };
+
+  const roundDog = (px) => {
+    if (!px || !Number.isFinite(px)) return null;
+    if (px >= 1000) return 1000;
+    if (px >= 100) return snapToBetfairTick(px);
+    return Number(Math.max(1.01, px).toFixed(2));
+  };
+
+  const aB = Number(teamABack) || 0;
+  const aL = Number(teamALay) || 0;
+  const bB = Number(teamBBack) || 0;
+  const bL = Number(teamBLay) || 0;
+  const dB = Number(drawBack) || 0;
+  const dL = Number(drawLay) || 0;
+
+  if (!isTestMatch && aB > 1 && bB > 1) {
+    const isAFav = aB <= bB;
+    const favBack = isAFav ? aB : bB;
+    const favLay = isAFav ? aL : bL;
+
+    let bmFavBack;
+    let bmFavLay;
+    if (favBack >= 100) {
+      bmFavBack = snapToBetfairTick(favBack);
+      bmFavLay = bmFavBack >= 1000
+        ? 1000
+        : snapToBetfairTick(Math.min(1000, bmFavBack + tickForPrice(bmFavBack)));
+    } else if (favBack <= 1.01) {
+      bmFavBack = 1.01;
+      bmFavLay = Math.max(1.02, roundFav(favLay || 1.02));
+    } else if (favBack < 1.20) {
+      const effLay = favLay > favBack ? favLay : Number((favBack + 0.01).toFixed(2));
+      if (effLay - favBack <= 0.025) {
+        bmFavBack = roundFav((favBack + effLay) / 2);
+        bmFavLay = Number(Math.min(1000, bmFavBack + 0.01).toFixed(3));
+      } else {
+        bmFavBack = roundFav(favBack + 0.005);
+        bmFavLay = roundFav(Math.max(effLay, bmFavBack + 0.015));
+      }
+    } else {
+      bmFavBack = Number(favBack.toFixed(2));
+      const minLay = bmFavBack < 2 ? bmFavBack + 0.02 : bmFavBack + 0.02;
+      const effLay = favLay > bmFavBack ? Math.max(favLay, minLay) : minLay;
+      bmFavLay = Number(Math.min(1000, effLay).toFixed(2));
+    }
+
+    const pFavLay = 1 / Math.max(1.005, bmFavLay);
+    const pFavBack = 1 / Math.max(1.005, bmFavBack);
+    const rawDogBack = pFavLay < 0.999 ? 1 / Math.max(0.001, 1 - pFavLay) : 1000;
+    const rawDogLay = pFavBack < 0.999 ? 1 / Math.max(0.001, 1 - pFavBack) : 1000;
+    const bmDogBack = roundDog(rawDogBack);
+    const minDogStep = bmDogBack >= 100 ? tickForPrice(bmDogBack) : 0.01;
+    let bmDogLay = roundDog(rawDogLay);
+    if (bmDogBack && bmDogBack < 1000 && (!bmDogLay || bmDogLay <= bmDogBack)) {
+      bmDogLay = roundDog(Math.min(1000, bmDogBack + minDogStep));
+    }
+
+    return {
+      bmBackA: isAFav ? bmFavBack : bmDogBack,
+      bmLayA: isAFav ? bmFavLay : bmDogLay,
+      bmBackB: isAFav ? bmDogBack : bmFavBack,
+      bmLayB: isAFav ? bmDogLay : bmFavLay,
+      bmBackDraw: null,
+      bmLayDraw: null,
+    };
+  }
+
+  // Fallback / 3-way Test match runner pricing
+  const singleBack = (px) => (!px ? null : (px >= 100 ? snapToBetfairTick(px) : roundFav(px)));
+  const singleLay = (bPx, lPx) => {
+    if (!bPx) return null;
+    if (bPx >= 1000) return 1000;
+    if (bPx >= 100) return snapToBetfairTick(Math.min(1000, bPx + tickForPrice(bPx)));
+    if (bPx <= 1.02) return 1.02;
+    const base = lPx ? Math.max(lPx, bPx + 0.01) : (bPx + 0.02);
+    return roundFav(Math.min(1000, base));
+  };
+
+  const bmBackA = singleBack(aB);
+  const bmLayA = singleLay(bmBackA, aL);
+  const bmBackB = singleBack(bB);
+  const bmLayB = singleLay(bmBackB, bL);
+  const bmBackDraw = isTestMatch && dB ? singleBack(dB) : null;
+  const bmLayDraw = isTestMatch && bmBackDraw ? singleLay(bmBackDraw, dL) : null;
+
+  return { bmBackA, bmLayA, bmBackB, bmLayB, bmBackDraw, bmLayDraw };
+}
+
 class OddsApiLiveService {
   constructor() {
     this.ws = null;
@@ -74,6 +185,7 @@ class OddsApiLiveService {
     // Batched DB write queue: DB matchId → update payload
     this.writeQueue = new Map();
     this.writeInterval = null;
+    this.computeBookmakerOdds = computeBookmakerOdds;
 
     // Stale check interval
     this.staleCheckInterval = null;
@@ -1567,22 +1679,23 @@ class OddsApiLiveService {
       drawLay: isTestMatch ? (drawLadderLay.length > 0 ? drawLadderLay : (drawLay ? [{ price: drawLay, volume: drawLayVol || "100" }] : [])) : [],
     };
 
-    // ─── Calculate Bookmaker Odds (BPExch-compatible tighter spread & full 1.01-1000 range) ──
-    const toBmBack = (px) => (!px ? null : (px >= 100 ? snapToBetfairTick(px) : Number(px.toFixed(2))));
-    const toBmLay = (backPx, layPx) => {
-      if (!backPx) return null;
-      if (backPx >= 1000) return 1000;
-      if (backPx >= 100) return snapToBetfairTick(Math.min(1000, backPx + tickForPrice(backPx)));
-      if (backPx <= 1.02) return 1.02;
-      const base = layPx ? Math.max(layPx, backPx + 0.01) : (backPx + 0.02);
-      return Number(Math.min(1000, base).toFixed(2));
-    };
-    const bmBackA = toBmBack(teamABack);
-    const bmLayA = toBmLay(bmBackA, teamALay);
-    const bmBackB = teamBBack ? (teamBBack >= 100 ? snapToBetfairTick(teamBBack) : Number((teamBBack >= 2 ? teamBBack - 0.02 : teamBBack).toFixed(2))) : null;
-    const bmLayB = toBmLay(bmBackB, teamBLay ? (teamBLay >= 100 ? teamBLay : (teamBLay >= 2 ? teamBLay + 0.02 : teamBLay + 0.01)) : null);
-    const bmBackDraw = isTestMatch && drawBack ? toBmBack(drawBack) : null;
-    const bmLayDraw = isTestMatch && drawBack ? toBmLay(bmBackDraw, drawLay) : null;
+    // ─── Calculate Bookmaker Odds (BPExch zero-overround complementary pricing) ──
+    const {
+      bmBackA,
+      bmLayA,
+      bmBackB,
+      bmLayB,
+      bmBackDraw,
+      bmLayDraw,
+    } = computeBookmakerOdds({
+      teamABack,
+      teamALay,
+      teamBBack,
+      teamBLay,
+      drawBack,
+      drawLay,
+      isTestMatch,
+    });
 
     const statusLower = String(dbMatch?.score?.statusText || metadata?.statusText || metadata?.statusName || '').toLowerCase();
     const isAtStumps = Boolean(

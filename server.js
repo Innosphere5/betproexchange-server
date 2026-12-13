@@ -513,52 +513,59 @@ function getValidMarketOddsList(matchInDb, runner, betType, marketType) {
 
   // 2. Bookmaker Market
   if (mType === 'bookmaker') {
+    const { computeBookmakerOdds } = require('./services/oddsApiLiveService');
+    const derivedBm = (!matchInDb.bookmakerBackA || !matchInDb.bookmakerBackB)
+      ? computeBookmakerOdds({
+          teamABack: matchInDb.backOddsA,
+          teamALay: matchInDb.layOddsA,
+          teamBBack: matchInDb.backOddsB,
+          teamBLay: matchInDb.layOddsB,
+          drawBack: matchInDb.backOddsDraw,
+          drawLay: matchInDb.layOddsDraw,
+          isTestMatch: Boolean(matchInDb.isTestMatch),
+        })
+      : {};
+
     if (isTeamA) {
       if (type === 'back') {
         const list = [];
         if (matchInDb.bookmakerBackA) list.push(Number(matchInDb.bookmakerBackA));
-        if (matchInDb.backOddsA) list.push(Number(matchInDb.backOddsA));
+        else if (derivedBm.bmBackA) list.push(Number(derivedBm.bmBackA));
+        else if (matchInDb.backOddsA) list.push(Number(matchInDb.backOddsA));
         return list;
       } else {
         const list = [];
         if (matchInDb.bookmakerLayA) list.push(Number(matchInDb.bookmakerLayA));
-        if (matchInDb.layOddsA) {
-          list.push(Number(matchInDb.layOddsA));
-          list.push(Number((matchInDb.layOddsA > (matchInDb.backOddsA || 0) ? matchInDb.layOddsA + 0.01 : (matchInDb.backOddsA || 0) + 0.02).toFixed(2)));
-        }
+        else if (derivedBm.bmLayA) list.push(Number(derivedBm.bmLayA));
+        else if (matchInDb.layOddsA) list.push(Number(matchInDb.layOddsA));
         return list;
       }
     } else if (isTeamB) {
       if (type === 'back') {
         const list = [];
         if (matchInDb.bookmakerBackB) list.push(Number(matchInDb.bookmakerBackB));
-        if (matchInDb.backOddsB) {
-          list.push(Number(matchInDb.backOddsB));
-          list.push(Number((matchInDb.backOddsB >= 2 ? matchInDb.backOddsB - 0.02 : matchInDb.backOddsB).toFixed(2)));
-        }
+        else if (derivedBm.bmBackB) list.push(Number(derivedBm.bmBackB));
+        else if (matchInDb.backOddsB) list.push(Number(matchInDb.backOddsB));
         return list;
       } else {
         const list = [];
         if (matchInDb.bookmakerLayB) list.push(Number(matchInDb.bookmakerLayB));
-        if (matchInDb.layOddsB) {
-          list.push(Number(matchInDb.layOddsB));
-          list.push(Number((matchInDb.layOddsB >= 2 ? matchInDb.layOddsB + 0.02 : matchInDb.layOddsB + 0.02).toFixed(2)));
-        }
+        else if (derivedBm.bmLayB) list.push(Number(derivedBm.bmLayB));
+        else if (matchInDb.layOddsB) list.push(Number(matchInDb.layOddsB));
         return list;
       }
     } else if (isDraw) {
       if (type === 'back') {
         const list = [];
         if (matchInDb.bookmakerBackDraw) list.push(Number(matchInDb.bookmakerBackDraw));
-        if (matchInDb.backOddsDraw) list.push(Number(matchInDb.backOddsDraw));
+        else if (derivedBm.bmBackDraw) list.push(Number(derivedBm.bmBackDraw));
+        else if (matchInDb.backOddsDraw) list.push(Number(matchInDb.backOddsDraw));
         return list;
       } else {
         const list = [];
         if (matchInDb.bookmakerLayDraw) list.push(Number(matchInDb.bookmakerLayDraw));
-        if (matchInDb.layOddsDraw) {
-          list.push(Number(matchInDb.layOddsDraw));
-          list.push(Number((matchInDb.layOddsDraw > (matchInDb.backOddsDraw || 0) ? matchInDb.layOddsDraw + 0.01 : (matchInDb.backOddsDraw || 0) + 0.02).toFixed(2)));
-        }
+        else if (derivedBm.bmLayDraw) list.push(Number(derivedBm.bmLayDraw));
+        else if (matchInDb.layOddsDraw) list.push(Number(matchInDb.layOddsDraw));
         return list;
       }
     }
