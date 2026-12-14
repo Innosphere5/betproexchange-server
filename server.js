@@ -209,6 +209,8 @@ io.on('connection', (socket) => {
   });
 });
 
+const { sanitizeMongoUri } = require('./utils/mongoUri');
+
 // MongoDB Connection Options & Handler
 mongoose.set('bufferCommands', true);
 
@@ -221,7 +223,7 @@ const connectDB = () => {
     return Promise.resolve();
   }
 
-  dbConnectionPromise = mongoose.connect(process.env.MONGO_URI, {
+  dbConnectionPromise = mongoose.connect(sanitizeMongoUri(process.env.MONGO_URI), {
     autoIndex: false,
     maxPoolSize: 100,
     minPoolSize: process.env.VERCEL ? 1 : 10,
@@ -335,6 +337,18 @@ const { getEffectiveWalletBalance, isSuperAdminRole } = require('./utils/superAd
 
 app.use(compression());
 app.use(express.json({ limit: '1mb' }));
+
+// Static human-voice cricket commentary MP3 clips (cached 24h for instant 0ms playback)
+app.use(
+  ['/api/audio/commentary', '/audio/commentary'],
+  express.static(require('path').join(__dirname, 'public', 'audio', 'commentary'), {
+    maxAge: '1d',
+    setHeaders: (res) => {
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    },
+  })
+);
 
 // ⚡ Database Connection Middleware: Ensures DB connection is ready before ANY route handler executes
 // Essential for serverless platforms like Vercel where execution starts without server.listen

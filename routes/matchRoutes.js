@@ -78,6 +78,7 @@ function mergeHotOddsIntoMatch(target, hotOdds, isTestDoc) {
 // Get only live matches (Slim payload from pre-warmed L1 / Redis Cache)
 router.get('/live', async (req, res) => {
     try {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         const liveMatches = await getLiveMatchesList();
         res.json(liveMatches);
     } catch (error) {
@@ -152,6 +153,7 @@ router.get('/results', async (req, res) => {
 // Get match by ID
 router.get('/:id', async (req, res) => {
     try {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
         const lookupId = req.params.id;
         const altMatchId = String(lookupId).startsWith('id') ? String(lookupId).replace(/^id/, '') : ('id' + String(lookupId));
         const numId = Number(String(lookupId).replace(/^id/, ''));

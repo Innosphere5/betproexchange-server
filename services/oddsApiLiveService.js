@@ -1912,6 +1912,30 @@ class OddsApiLiveService {
         this.io.to(`match:${matchId}`).emit("market_odds_update", marketUpdatePayload);
       }
 
+      // Sync BALL CHALOO!! audio/visual cue when a live market enters SUSPENDED mid-play
+      if (
+        isLiveNow &&
+        (bmMarketStatus === "SUSPENDED" || marketUpdatePayload.marketStatus === "SUSPENDED") &&
+        (!cached || cached.bookmakerMarketStatus !== "SUSPENDED")
+      ) {
+        const chalooOvers = String(dbMatch?.score?.overs || "0").trim();
+        const chalooInn = Number(dbMatch?.score?.innings) || 1;
+        const chalooPayload = {
+          matchId: String(matchId),
+          event: "BALL CHALOO!!",
+          speakText: "Ball chalo",
+          audioClip: "ball-chaloo",
+          ballKey: `chaloo:inn:${chalooInn}:ov:${chalooOvers}`,
+          overs: chalooOvers,
+          innings: chalooInn,
+          emittedAt: Date.now(),
+        };
+        this.io.emit("ball_event_update", chalooPayload);
+        if (this.io.to) {
+          this.io.to(`match:${matchId}`).emit("ball_event_update", chalooPayload);
+        }
+      }
+
       // ⚡ Fast Upstash Redis Cache for Market Odds
       try {
         const redisCache = require('./upstashRedisCache');

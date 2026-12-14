@@ -1,5 +1,8 @@
 const axios = require('axios');
+const https = require('https');
 const redisCache = require('./upstashRedisCache');
+
+const roanuzHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 20, keepAliveMsecs: 30000 });
 
 const VERIFIED_PROJECT_KEY = 'RS_P_2131066627897298945';
 const VERIFIED_API_KEY = 'RS5:0711bd5309eddc306c53e1ef3938fd38';
@@ -21,7 +24,7 @@ const maskKey = (k) => {
 
 class RoanuzClient {
   constructor(deps = {}) {
-    this.axios = deps.axios || axios;
+    this.axios = deps.axios || axios.create({ httpsAgent: roanuzHttpsAgent, timeout: 6000 });
     this.redis = deps.redis || redisCache;
     this.projectKey = cleanCred(deps.projectKey ?? process.env.ROANUZ_PROJECT_KEY, VERIFIED_PROJECT_KEY, 'ROANUZ_PROJECT_KEY');
     this.apiKey = cleanCred(deps.apiKey ?? process.env.ROANUZ_API_KEY, VERIFIED_API_KEY, 'ROANUZ_API_KEY');

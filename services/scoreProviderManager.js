@@ -28,7 +28,7 @@ class ScoreProviderManager {
 
     this.failureThreshold = Number(process.env.ROANUZ_FAILOVER_THRESHOLD || 2);
     this.recoveryProbeIntervalMs = Number(process.env.ROANUZ_RECOVERY_PROBE_MS || 60000);
-    this.pollIntervalLive = 1500;
+    this.pollIntervalLive = 500;
     this.pollIntervalIdle = 6000;
 
     this.activeProvider = this._initialProvider();

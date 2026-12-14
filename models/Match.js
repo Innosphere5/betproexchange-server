@@ -34,6 +34,9 @@ const matchSchema = new mongoose.Schema({
     prevOver: { type: [String], default: [] },
     inningsStats: { type: mongoose.Schema.Types.Mixed, default: null },
     lastBall: { type: String, default: '' },
+    lastBallEvent: { type: String, default: '' },
+    lastBallKey: { type: String, default: '' },
+    lastBallSpeakText: { type: String, default: '' },
     periods: { type: mongoose.Schema.Types.Mixed, default: {} },
     lastUpdated: { type: Date, default: Date.now }
   },
