@@ -1,6 +1,10 @@
 const Match = require('../models/Match');
 const roanuzClient = require('./roanuzClient');
 const redisCache = require('./upstashRedisCache');
+const { classifyBallEvent, getAudioClipForLabel } = require('../utils/ballEventClassifier');
+
+// Track last emitted ballKey per match so synchronized `ball_event_update` fires at most once per delivery
+const lastEmittedBallKeys = new Map();
 
 /**
  * Normalizes team names for fuzzy matching between odds providers and Roanuz.
@@ -160,10 +164,18 @@ function compareRoanuzBalls(a, b) {
   const ovA1 = Number(a?.overs?.[1] ?? 0);
   const ovB1 = Number(b?.overs?.[1] ?? 0);
   if (ovA1 !== ovB1) return ovA1 - ovB1;
+  const tA = Number(a?.entry_time ?? a?.updated_at ?? a?.id ?? a?.ball_number);
+  const tB = Number(b?.entry_time ?? b?.updated_at ?? b?.id ?? b?.ball_number);
+  if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
+    return tA - tB;
+  }
   const keyA = Number(a?.key);
   const keyB = Number(b?.key);
   if (Number.isFinite(keyA) && Number.isFinite(keyB) && keyA !== keyB) {
     return keyA - keyB;
+  }
+  if (a?.key && b?.key && String(a.key) !== String(b.key)) {
+    return String(a.key).localeCompare(String(b.key), undefined, { numeric: true });
   }
   return 0;
 }
@@ -171,7 +183,7 @@ function compareRoanuzBalls(a, b) {
 /**
  * Comprehensive parser for Roanuz Cricket API v5 match
  */
-function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
+function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, prevParsedScore = null) {
   if (!matchData) return null;
 
   const rawTeamA = matchData.teams?.a?.name || 'Team 1';
@@ -311,6 +323,7 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
   let thisOver = [];
   let prevOver = [];
   let lastBallText = '';
+  let lastBallObj = null;
 
   const ovWholeLive = Math.floor(currentOvers);
   const ovBallsLive = Array.isArray(live.score?.overs)
@@ -365,10 +378,10 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
     }
 
     // Primary: sorted ballByBall entries for the active over (richer commentary + ball_type + wicket flags).
-    // Fallback: live.recent_overs_repr for that same active over when ballByBall is unavailable or lagged behind.
-    if (dedupedBbbBalls.length > 0) {
+    // If live.recent_overs_repr is already ahead of ballByBall by >=1 ball, prefer reprBalls so UI & commentary never lag!
+    if (dedupedBbbBalls.length > 0 && reprBalls.length <= dedupedBbbBalls.length) {
       thisOver = normalizeThisOverDisplay(dedupedBbbBalls.map(formatRoanuzBallBadge));
-      const lastBallObj = dedupedBbbBalls[dedupedBbbBalls.length - 1];
+      lastBallObj = dedupedBbbBalls[dedupedBbbBalls.length - 1];
       if (lastBallObj) {
         const ovStr = Array.isArray(lastBallObj.overs) ? `${lastBallObj.overs[0]}.${lastBallObj.overs[1]}` : '';
         const rawComment = String(lastBallObj.comment || '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
@@ -376,6 +389,8 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
       }
     } else if (reprBalls.length > 0) {
       thisOver = reprBalls;
+      const latestTok = reprBalls[reprBalls.length - 1];
+      lastBallText = `${ovWholeLive}.${ovBallsLive}: ${latestTok}`;
     }
   }
 
@@ -506,6 +521,28 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
     oversCount: Array.isArray(activeInnObj.overs) ? Number(`${activeInnObj.overs[0]}.${activeInnObj.overs[1]}`) : currentOvers,
   };
 
+  const prevRunsRaw = prevParsedScore
+    ? parseInt(String((isTeamABatting ? prevParsedScore.teamA_runs : prevParsedScore.teamB_runs) || '0').split(/[\/&]/).pop().trim(), 10)
+    : null;
+  const prevWktsRaw = prevParsedScore
+    ? (isTeamABatting ? prevParsedScore.teamA_wickets : prevParsedScore.teamB_wickets)
+    : null;
+  const ballEvent = classifyBallEvent({
+    badge: thisOver.length > 0 ? thisOver[thisOver.length - 1] : null,
+    thisOver,
+    comment: lastBallText,
+    lastBallObj,
+    prevRuns: Number.isFinite(prevRunsRaw) ? prevRunsRaw : null,
+    prevWickets: Number.isFinite(Number(prevWktsRaw)) ? Number(prevWktsRaw) : null,
+    prevOvers: prevParsedScore?.overs ?? matchInDb?.score?.overs ?? null,
+    currentRuns: safeNum(currentScore, 0),
+    currentWickets: safeNum(currentWickets, 0),
+    currentOvers: oversDisplay,
+    innings: matchInnings,
+    statusText,
+    isCompleted: isFinished,
+  });
+
   return {
     matchId: String(matchData.key),
     roanuzMatchKey: matchData.key,
@@ -538,6 +575,9 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null) {
     batsmen,
     bowler,
     lastBall: lastBallText,
+    lastBallEvent: ballEvent.label,
+    lastBallKey: ballEvent.ballKey,
+    lastBallSpeakText: ballEvent.speakText,
     tossWinner,
     tossDecision,
     periods,
@@ -552,12 +592,16 @@ class RoanuzScoreService {
     this.syncStartedAt = 0;
     this.timer = null;
     this.io = null;
-    this.pollIntervalLive = 1500;  // 1.5 seconds during active live in-play matches
+    this.pollIntervalLive = 500;  // 500ms sub-second ball ticker during active live matches
     this.pollIntervalIdle = 6000;  // 6 seconds when idle / waiting
     this.SYNC_TIMEOUT_MS = 15000;  // Safety timeout
 
     this.dbWritePending = new Map();  // matchId -> { payload, timer }
-    this.DB_WRITE_DEBOUNCE_MS = 1200; // Fast DB persistence (~1.2s) so REST and reloads stay in sync
+    this.DB_WRITE_DEBOUNCE_MS = 350; // Fast DB persistence (~350ms) so REST and reloads stay in sync
+    this.cachedActiveMatches = [];
+    this.lastFixturesRefreshAt = 0;
+    this.fixturesRefreshPromise = null;
+    this.roanuzDbMatchCache = new Map(); // roanuzKey -> { matches, fetchedAt }
     this.lastPreTossCheck = new Map(); // roanuzKey -> timestampMs
     this.verifiedActiveEvicted = new Set(); // matchDbId -> ensures stale Supabase/Redis results are purged on startup
     this.lastSyncOk = null;
@@ -677,6 +721,43 @@ class RoanuzScoreService {
     return all[0] || null;
   }
 
+  async _refreshFixturesSnapshot() {
+    if (this.fixturesRefreshPromise) return this.fixturesRefreshPromise;
+    this.fixturesRefreshPromise = (async () => {
+      try {
+        const fixturesData = await roanuzClient.getFixtures();
+        const days = fixturesData?.data?.month?.days || [];
+        const nowSec = Math.floor(Date.now() / 1000);
+        const activeMatches = [];
+        const preTossCandidates = [];
+        for (const d of days) {
+          for (const m of (d.matches || [])) {
+            if (m.status === 'started' || m.status === 'live' || m.play_status === 'in_play') {
+              activeMatches.push(m);
+            } else if (
+              m.status !== 'completed' &&
+              m.start_at &&
+              m.start_at >= nowSec - 45 * 60 &&
+              m.start_at <= nowSec + 45 * 60
+            ) {
+              const lastChk = this.lastPreTossCheck.get(m.key) || 0;
+              if (Date.now() - lastChk >= 15000) {
+                this.lastPreTossCheck.set(m.key, Date.now());
+                preTossCandidates.push(m);
+              }
+            }
+          }
+        }
+        this.cachedActiveMatches = activeMatches;
+        this.lastFixturesRefreshAt = Date.now();
+        return { activeMatches, preTossCandidates };
+      } finally {
+        this.fixturesRefreshPromise = null;
+      }
+    })();
+    return this.fixturesRefreshPromise;
+  }
+
   /**
    * Master sync function called by polling loop
    */
@@ -697,30 +778,16 @@ class RoanuzScoreService {
     this.syncStartedAt = Date.now();
 
     try {
-      // 1. Fetch month fixtures to identify active / started / live matches
-      const fixturesData = await roanuzClient.getFixtures();
-      const days = fixturesData?.data?.month?.days || [];
-
-      const nowSec = Math.floor(Date.now() / 1000);
-      const activeMatches = [];
-      const preTossCandidates = [];
-      for (const d of days) {
-        for (const m of (d.matches || [])) {
-          if (m.status === 'started' || m.status === 'live' || m.play_status === 'in_play') {
-            activeMatches.push(m);
-          } else if (
-            m.status !== 'completed' &&
-            m.start_at &&
-            m.start_at >= nowSec - 45 * 60 &&
-            m.start_at <= nowSec + 45 * 60
-          ) {
-            const lastChk = this.lastPreTossCheck.get(m.key) || 0;
-            if (Date.now() - lastChk >= 15000) {
-              this.lastPreTossCheck.set(m.key, Date.now());
-              preTossCandidates.push(m);
-            }
-          }
-        }
+      // 1. Use cached active fixtures during fast 500ms ball ticks; refresh fixtures in background every 8s
+      let activeMatches = this.cachedActiveMatches;
+      let preTossCandidates = [];
+      const fixturesAge = Date.now() - this.lastFixturesRefreshAt;
+      if (this.cachedActiveMatches.length === 0 || fixturesAge >= 60000) {
+        const snap = await this._refreshFixturesSnapshot();
+        activeMatches = snap.activeMatches;
+        preTossCandidates = snap.preTossCandidates;
+      } else if (fixturesAge >= 8000) {
+        this._refreshFixturesSnapshot().catch(() => {});
       }
 
       // Check pre-match toss declarations (happens 10-30m before first ball)
@@ -784,19 +851,28 @@ class RoanuzScoreService {
         } catch (_) { }
       }
 
-      for (const activeMatch of activeMatches) {
+      await Promise.all(activeMatches.map(async (activeMatch) => {
         try {
-          // Fetch full match detail & ball-by-ball
+          // Fetch full match detail & ball-by-ball in parallel
           const [matchDetail, ballByBall] = await Promise.all([
             roanuzClient.getMatch(activeMatch.key),
             roanuzClient.getBallByBall(activeMatch.key).catch(() => null)
           ]);
 
           const matchData = matchDetail?.data;
-          if (!matchData) continue;
+          if (!matchData) return;
 
-          // Find all matching DB docs (handles reissued fixtures) or create if none
-          let targetMatches = await this.findMatchesInDb(matchData);
+          // Use 10s in-memory match-doc cache so live ball ticks never wait on MongoDB Atlas
+          let targetMatches = null;
+          const cachedDb = this.roanuzDbMatchCache.get(matchData.key);
+          if (cachedDb && Date.now() - cachedDb.fetchedAt < 10000 && cachedDb.matches?.length > 0) {
+            targetMatches = cachedDb.matches;
+          } else {
+            targetMatches = await this.findMatchesInDb(matchData);
+            if (targetMatches.length > 0) {
+              this.roanuzDbMatchCache.set(matchData.key, { matches: targetMatches, fetchedAt: Date.now() });
+            }
+          }
           if (targetMatches.length === 0) {
             const { isTargetBPExchFixture } = require('./fixtureFilter');
             const candidateFixture = {
@@ -811,7 +887,7 @@ class RoanuzScoreService {
               startTime: matchData.start_at ? Number(matchData.start_at) : Math.floor(Date.now() / 1000),
             };
             if (!isTargetBPExchFixture(candidateFixture)) {
-              continue;
+              return;
             }
             // Auto-create live important match if not in DB so it's instantly bettable & visible
             const newMatchId = String(matchData.key);
@@ -841,13 +917,17 @@ class RoanuzScoreService {
               const existing = await Match.findOne({ matchId: newMatchId });
               if (existing) targetMatches = [existing];
             }
+            if (targetMatches.length > 0) {
+              this.roanuzDbMatchCache.set(matchData.key, { matches: targetMatches, fetchedAt: Date.now() });
+            }
           }
 
           for (const matchInDb of targetMatches) {
-            const parsed = parseRoanuzMatch(matchData, ballByBall, matchInDb);
+            const matchDbId = matchInDb ? matchInDb.matchId : String(matchData.key);
+            const prevCachedScore = this.memoryCache.get(matchDbId) || this.memoryCache.get(String(matchData.key)) || null;
+            const parsed = parseRoanuzMatch(matchData, ballByBall, matchInDb, prevCachedScore);
             if (!parsed) continue;
 
-            const matchDbId = matchInDb ? matchInDb.matchId : String(matchData.key);
             const altDbId = String(matchDbId).startsWith('id') ? String(matchDbId).replace(/^id/, '') : ('id' + String(matchDbId));
 
             // Update memory cache for both IDs
@@ -855,9 +935,19 @@ class RoanuzScoreService {
             this.memoryCache.set(altDbId, parsed);
             this.memoryCache.set(String(matchData.key), parsed);
 
-            // Update Redis cache (12s = 12000ms TTL)
-            await redisCache.setScore(matchDbId, parsed, 12000).catch(() => { });
-            await redisCache.setScore(altDbId, parsed, 12000).catch(() => { });
+            // Update Redis cache (12s) and evict stale match cache when score/ball changes
+            redisCache.setScore(matchDbId, parsed, 12000).catch(() => { });
+            redisCache.setScore(altDbId, parsed, 12000).catch(() => { });
+            if (
+              !prevCachedScore ||
+              prevCachedScore.lastBallKey !== parsed.lastBallKey ||
+              prevCachedScore.overs !== parsed.overs ||
+              prevCachedScore.teamA_runs !== parsed.teamA_runs ||
+              prevCachedScore.teamB_runs !== parsed.teamB_runs
+            ) {
+              redisCache.del(`bpx:match:${matchDbId}`).catch(() => { });
+              redisCache.del(`bpx:match:${altDbId}`).catch(() => { });
+            }
 
             // Debounced DB persistence
             const dbPayload = {
@@ -890,6 +980,9 @@ class RoanuzScoreService {
                 batsmen: parsed.batsmen,
                 bowler: parsed.bowler,
                 lastBall: parsed.lastBall,
+                lastBallEvent: parsed.lastBallEvent,
+                lastBallKey: parsed.lastBallKey,
+                lastBallSpeakText: parsed.lastBallSpeakText,
                 periods: parsed.periods,
                 lastUpdated: new Date()
               },
@@ -993,12 +1086,46 @@ class RoanuzScoreService {
                 batsmen: parsed.batsmen,
                 bowler: parsed.bowler,
                 lastBall: parsed.lastBall,
+                lastBallEvent: parsed.lastBallEvent,
+                lastBallKey: parsed.lastBallKey,
+                lastBallSpeakText: parsed.lastBallSpeakText,
+                lastBallAudioClip: getAudioClipForLabel(parsed.lastBallEvent),
                 tossWinner: parsed.tossWinner,
                 tossDecision: parsed.tossDecision,
                 periods: parsed.periods
               };
 
               this.io.emit('live_score_update', socketPayload);
+
+              if (parsed.lastBallKey && lastEmittedBallKeys.get(String(matchDbId)) !== parsed.lastBallKey) {
+                lastEmittedBallKeys.set(String(matchDbId), parsed.lastBallKey);
+                if (lastEmittedBallKeys.size > 500) {
+                  const oldest = lastEmittedBallKeys.keys().next().value;
+                  lastEmittedBallKeys.delete(oldest);
+                }
+                const ballPayload = {
+                  matchId: String(matchDbId),
+                  altMatchId: altId,
+                  event: parsed.lastBallEvent || '',
+                  speakText: parsed.lastBallSpeakText || '',
+                  audioClip: getAudioClipForLabel(parsed.lastBallEvent),
+                  ballKey: parsed.lastBallKey,
+                  overs: parsed.overs,
+                  thisOver: parsed.thisOver,
+                  lastBall: parsed.lastBall,
+                  innings: parsed.innings,
+                  teamA_runs: parsed.teamA_runs,
+                  teamB_runs: parsed.teamB_runs,
+                  teamA_wickets: parsed.teamA_wickets,
+                  teamB_wickets: parsed.teamB_wickets,
+                  wickets: parsed.wickets,
+                  emittedAt: Date.now(),
+                };
+                this.io.emit('ball_event_update', ballPayload);
+                if (this.io.to) {
+                  this.io.to(`match:${matchDbId}`).emit('ball_event_update', ballPayload);
+                }
+              }
 
               // Emit with alternate 'id' prefix so no frontend check fails
               const altId = String(matchDbId).startsWith('id')
@@ -1042,7 +1169,7 @@ class RoanuzScoreService {
         } catch (mErr) {
           console.warn(`[Roanuz] Error syncing match ${activeMatch.key}:`, mErr.message);
         }
-      }
+      }));
 
       this.lastSyncOk = true;
       this.lastSyncAt = Date.now();

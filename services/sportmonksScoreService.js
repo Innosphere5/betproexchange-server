@@ -2,6 +2,9 @@ const Match = require('../models/Match');
 const sportmonksClient = require('./sportmonksClient');
 const poolClient = require('./sportmonksPoolClient');
 const redisCache = require('./upstashRedisCache');
+const { classifyBallEvent, getAudioClipForLabel } = require('../utils/ballEventClassifier');
+
+const lastEmittedSportmonksBallKeys = new Map();
 
 /**
  * Normalizes team names for fuzzy matching between odds providers and Sportmonks.
@@ -262,6 +265,7 @@ function parseSportmonksFixture(fixture, matchInDb = null) {
   let thisOver = [];
   let prevOver = [];
   let lastBallText = '';
+  let newestBallObj = null;
   let activeBalls = [];
 
   if (ballsList.length > 0) {
@@ -289,6 +293,7 @@ function parseSportmonksFixture(fixture, matchInDb = null) {
       }
 
       const newestBall = ballsInOver[ballsInOver.length - 1] || latestBallObj;
+      newestBallObj = newestBall;
       const bowlerName = newestBall.bowler?.fullname || newestBall.bowler?.lastname || 'Bowler';
       const batsmanName = newestBall.batsman?.fullname || newestBall.batsman?.lastname || 'Batsman';
       const actionName = newestBall.score?.name || `${newestBall.score?.runs || 0} Runs`;
@@ -464,6 +469,20 @@ function parseSportmonksFixture(fixture, matchInDb = null) {
     };
   }
 
+  const smStatusText = isFinished ? (fixture.note || fixture.status || 'Finished') : (fixture.status || 'Live');
+  const ballEvent = classifyBallEvent({
+    badge: thisOver.length > 0 ? thisOver[thisOver.length - 1] : null,
+    thisOver,
+    comment: lastBallText,
+    lastBallObj: newestBallObj ? { is_wicket: Boolean(newestBallObj.score?.is_wicket), batsman: { is_four: Boolean(newestBallObj.score?.four), is_six: Boolean(newestBallObj.score?.six) } } : null,
+    currentRuns: currentScore,
+    currentWickets,
+    currentOvers: oversDisplay,
+    innings: currentInnings,
+    statusText: smStatusText,
+    isCompleted: isFinished,
+  });
+
   return {
     matchId: String(fixture.id),
     fixtureId: fixture.id,
@@ -490,12 +509,15 @@ function parseSportmonksFixture(fixture, matchInDb = null) {
     battingTeamName,
     bowlingTeamName,
     innings: currentInnings,
-    statusText: isFinished ? (fixture.note || fixture.status || 'Finished') : (fixture.status || 'Live'),
+    statusText: smStatusText,
     status,
     winner,
     batsmen,
     bowler,
     lastBall: lastBallText,
+    lastBallEvent: ballEvent.label,
+    lastBallKey: ballEvent.ballKey,
+    lastBallSpeakText: ballEvent.speakText,
     tossWinner: fixture.tosswon?.name || null,
     tossDecision: fixture.elected || null,
     periods,
@@ -944,7 +966,9 @@ class SportmonksScoreService {
             prevCached.statusText !== parsed.statusText ||
             (prevCached.thisOver || []).join(',') !== (parsed.thisOver || []).join(',') ||
             (prevCached.prevOver || []).join(',') !== (parsed.prevOver || []).join(',') ||
-            prevCached.lastBall !== parsed.lastBall;
+            prevCached.lastBall !== parsed.lastBall ||
+            prevCached.lastBallEvent !== parsed.lastBallEvent ||
+            prevCached.lastBallKey !== parsed.lastBallKey;
 
           const shouldCloseToss = matchInDb && (matchInDb.tossMarketStatus !== 'CLOSED' || matchInDb.tossBackA !== null);
 
@@ -976,6 +1000,9 @@ class SportmonksScoreService {
                 batsmen: parsed.batsmen,
                 bowler: parsed.bowler,
                 lastBall: parsed.lastBall,
+                lastBallEvent: parsed.lastBallEvent,
+                lastBallKey: parsed.lastBallKey,
+                lastBallSpeakText: parsed.lastBallSpeakText,
                 tossWinner: parsed.tossWinner,
                 tossDecision: parsed.tossDecision,
                 periods: parsed.periods,
@@ -1082,6 +1109,10 @@ class SportmonksScoreService {
                 batsmen: parsed.batsmen,
                 bowler: parsed.bowler,
                 lastBall: parsed.lastBall,
+                lastBallEvent: parsed.lastBallEvent,
+                lastBallKey: parsed.lastBallKey,
+                lastBallSpeakText: parsed.lastBallSpeakText,
+                lastBallAudioClip: getAudioClipForLabel(parsed.lastBallEvent),
                 tossWinner: parsed.tossWinner,
                 tossDecision: parsed.tossDecision,
                 periods: parsed.periods,
@@ -1092,6 +1123,36 @@ class SportmonksScoreService {
 
               this.io.emit('live_score_update', socketPayload);
               this.io.emit('live_score_update', { ...socketPayload, matchId: altId });
+
+              if (parsed.lastBallKey && lastEmittedSportmonksBallKeys.get(String(matchDbId)) !== parsed.lastBallKey) {
+                lastEmittedSportmonksBallKeys.set(String(matchDbId), parsed.lastBallKey);
+                if (lastEmittedSportmonksBallKeys.size > 500) {
+                  const oldest = lastEmittedSportmonksBallKeys.keys().next().value;
+                  lastEmittedSportmonksBallKeys.delete(oldest);
+                }
+                const ballPayload = {
+                  matchId: String(matchDbId),
+                  altMatchId: altId,
+                  event: parsed.lastBallEvent || '',
+                  speakText: parsed.lastBallSpeakText || '',
+                  audioClip: getAudioClipForLabel(parsed.lastBallEvent),
+                  ballKey: parsed.lastBallKey,
+                  overs: parsed.overs,
+                  thisOver: parsed.thisOver,
+                  lastBall: parsed.lastBall,
+                  innings: parsed.innings,
+                  teamA_runs: parsed.teamA_runs,
+                  teamB_runs: parsed.teamB_runs,
+                  teamA_wickets: parsed.teamA_wickets,
+                  teamB_wickets: parsed.teamB_wickets,
+                  wickets: parsed.wickets,
+                  emittedAt: Date.now(),
+                };
+                this.io.emit('ball_event_update', ballPayload);
+                if (this.io.to) {
+                  this.io.to(`match:${matchDbId}`).emit('ball_event_update', ballPayload);
+                }
+              }
 
               if (matchInDb && matchInDb.oddsApiEventId && String(matchInDb.oddsApiEventId) !== matchDbId && String(matchInDb.oddsApiEventId) !== altId) {
                 this.io.emit('live_score_update', { ...socketPayload, matchId: String(matchInDb.oddsApiEventId) });
