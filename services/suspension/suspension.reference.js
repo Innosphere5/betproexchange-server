@@ -30,6 +30,7 @@ export function ballsToDecision(market, st) {
     if (st.wickets >= market.wicketN) return 0;
     return Infinity;
   }
+  if (market.type === 'player_prop') return Infinity;
   return Math.max(market.overN * 6 - st.legalBalls, 0);
 }
 
@@ -66,7 +67,7 @@ export function decidedProbability(market, stats, quote) {
 
 export function isQuoteValid(market, quote) {
   if (!quote) return false;
-  if (market.type === 'fancy2' || market.type === 'line' || market.type === 'fall_of_wicket')
+  if (market.type === 'fancy2' || market.type === 'line' || market.type === 'fall_of_wicket' || market.type === 'player_prop')
     return Number.isFinite(quote.yesLine) && Number.isFinite(quote.noLine) && quote.noLine <= quote.yesLine;
   if (market.type === 'evenodd')
     return [quote.backOdd, quote.layOdd, quote.backEven, quote.layEven].every((x) => Number.isFinite(x) && x >= 1.01);

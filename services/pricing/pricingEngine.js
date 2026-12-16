@@ -233,8 +233,8 @@ export function computeMatchOdds(match, options = {}) {
       maxBalls: 300,
       pseudoBalls: 54,
       phases: [
-        { from: 0, rpo: 5.5, wkt: 0.024 },
-        { from: 60, rpo: 5.5, wkt: 0.026 },
+        { from: 0, rpo: 5.5, wkt: 0.0215 },
+        { from: 60, rpo: 5.5, wkt: 0.0235 },
         { from: 240, rpo: 8.6, wkt: 0.045 }
       ]
     },
@@ -440,9 +440,9 @@ export function computeMatchOdds(match, options = {}) {
     }
   }
 
-  // Next untouched single-over runs market: "<N> Over Run Only <TEAM>" (e.g. "18 Over Run Only SW" -> 12/11)
+  // Next untouched single-over runs market: "<N> Over Run Only <TEAM>" (e.g. at 8.0 -> "10 Over Run Only SL" -> 7 at 85/115)
   if (isLive && formatKey !== 'TEST') {
-    const singleOv = (st.legalBalls % 6 === 0) ? currentOver + 1 : currentOver + 2;
+    const singleOv = currentOver + 2;
     if (singleOv <= maxOvers && (singleOv - 1) * 6 >= st.legalBalls) {
       const singleLabel = `${singleOv} Over Run Only ${shortBatting}`;
       try {
@@ -453,45 +453,59 @@ export function computeMatchOdds(match, options = {}) {
         });
         const singleStats = O.distStats(singleSim.samples);
         if (singleStats) {
-          const singleSpread = O.fancySpread(singleStats, { margin: 0.006 });
-          const singleYes = singleSpread.yesLine;
-          const singleNo = (singleYes - singleSpread.noLine > 1) ? Math.max(0, singleYes - 1) : singleSpread.noLine;
-          fancyMarkets.push({
-            name: singleLabel,
-            overN: singleOv,
-            innings: curInnings,
-            isSingleOver: true,
-            backPrice: singleYes,
-            backVol: '100',
-            layPrice: singleNo,
-            layVol: '100',
-            status: 'OPEN',
-            maxBet: 2000000
-          });
+          const singleSameLine = pickBpexchSameLine(singleStats);
+          if (singleSameLine) {
+            fancyMarkets.push({
+              name: singleLabel,
+              overN: singleOv,
+              innings: curInnings,
+              isSingleOver: true,
+              backPrice: singleSameLine.line,
+              backVol: String(singleSameLine.rateYes),
+              layPrice: singleSameLine.line,
+              layVol: String(singleSameLine.rateNo),
+              status: 'OPEN',
+              maxBet: 2000000
+            });
+          } else {
+            const singleSpread = O.fancySpread(singleStats, { margin: 0.006 });
+            const singleYes = singleSpread.yesLine;
+            const singleNo = (singleYes - singleSpread.noLine > 1) ? Math.max(0, singleYes - 1) : singleSpread.noLine;
+            fancyMarkets.push({
+              name: singleLabel,
+              overN: singleOv,
+              innings: curInnings,
+              isSingleOver: true,
+              backPrice: singleYes,
+              backVol: '100',
+              layPrice: singleNo,
+              layVol: '100',
+              status: 'OPEN',
+              maxBet: 2000000
+            });
+          }
           statsByMarket.set(singleLabel, { stats: singleStats, pEarlyEnd: singleSim.pEarlyEnd });
         }
       } catch (e) { }
     }
   }
 
-  // Fall of next wickets
+  // Fall of next wickets (always show 1st..4th Wkt, plus next upcoming wickets beyond 4th)
   const nextWicket1 = st.wickets + 1;
   const nextWicket2 = st.wickets + 2;
+  const ordSuffix = (n) => (n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`);
 
   const wktList = [
     { n: 1, label: `Fall of 1st Wkt ${shortBatting}` },
     { n: 2, label: `Fall of 2nd Wkt ${shortBatting}` },
-    { n: 3, label: `Fall of 3rd Wkt ${shortBatting}` }
+    { n: 3, label: `Fall of 3rd Wkt ${shortBatting}` },
+    { n: 4, label: `Fall of 4th Wkt ${shortBatting}` },
   ];
-  if (st.wickets === 0) {
-    wktList.push({ n: 4, label: `Fall of 4th Wkt ${shortBatting}` });
-  } else {
-    if (nextWicket1 > 3 && nextWicket1 <= 10) {
-      wktList.push({ n: nextWicket1, label: `Fall of ${nextWicket1}th Wkt ${shortBatting}` });
-    }
-    if (nextWicket2 > 3 && nextWicket2 <= 10) {
-      wktList.push({ n: nextWicket2, label: `Fall of ${nextWicket2}th Wkt ${shortBatting}` });
-    }
+  if (nextWicket1 > 4 && nextWicket1 <= 10) {
+    wktList.push({ n: nextWicket1, label: `Fall of ${ordSuffix(nextWicket1)} Wkt ${shortBatting}` });
+  }
+  if (nextWicket2 > 4 && nextWicket2 <= 10) {
+    wktList.push({ n: nextWicket2, label: `Fall of ${ordSuffix(nextWicket2)} Wkt ${shortBatting}` });
   }
 
   for (const wItem of wktList) {
@@ -569,6 +583,74 @@ export function computeMatchOdds(match, options = {}) {
           maxBet: 2000000
         });
       }
+    }
+  }
+
+  // Active Batter Player Fancy Markets: "<Name> Runs", "<Name> Boundaries", "How Many Balls Face By <Name>"
+  const activeBatsmen = Array.isArray(match?.score?.batsmen) ? match.score.batsmen.slice(0, 2) : [];
+  if (isLive && activeBatsmen.length > 0 && st.wickets < 10) {
+    const ballsRemaining = Number.isFinite(fmt.maxBalls) ? Math.max(0, fmt.maxBalls - st.legalBalls) : 180;
+    const baseBallsSurvival = formatKey === 'ODI' ? 32 : (formatKey === 'TEST' ? 48 : 19);
+    const curPhase = fmt.phases[O.phaseOf(fmt, st.legalBalls)] || fmt.phases[0];
+    const phaseRpo = (curPhase?.rpo || 5.5) * O.clamp(lambda, 0.75, 1.45);
+    const baseExpRemRuns = (baseBallsSurvival * phaseRpo) / 6;
+
+    for (const b of activeBatsmen) {
+      const bName = String(b?.name || '').trim();
+      if (!bName) continue;
+      const curRunsB = Math.max(0, Number(b.runs) || 0);
+      const curBallsB = Math.max(0, Number(b.balls) || 0);
+      const curBoundsB = Math.max(0, (Number(b.fours) || 0) + (Number(b.sixes) || 0));
+
+      // Set batters have slightly lower incremental hazard once past 15 balls
+      const settleFactor = curBallsB >= 15 ? 0.90 : 1.0;
+      const maxBatterBalls = Math.max(6, Math.round(ballsRemaining * 0.6));
+      const expRemBalls = Math.min(maxBatterBalls, Math.round(baseBallsSurvival * settleFactor));
+      const personalSr = curBallsB >= 12 ? O.clamp((curRunsB / curBallsB) * 100, 65, 145) : (phaseRpo / 6) * 100;
+      const blendedSr = 0.55 * ((phaseRpo / 6) * 100) + 0.45 * personalSr;
+      const expRemRuns = Math.min(Math.round(expRemBalls * (blendedSr / 100)), Math.round(baseExpRemRuns * 1.25));
+
+      const runsLine = Math.max(curRunsB + 2, Math.round(curRunsB + expRemRuns));
+      const ballsLine = Math.max(curBallsB + 2, Math.round(curBallsB + expRemBalls));
+      const expRemBounds = Math.max(1, Math.round(expRemRuns * 0.132));
+      const boundsCenter = curBoundsB + expRemBounds;
+
+      fancyMarkets.push({
+        name: `How Many Balls Face By ${bName}`,
+        innings: curInnings,
+        isPlayerProp: true,
+        backPrice: ballsLine,
+        backVol: '90',
+        layPrice: ballsLine,
+        layVol: '110',
+        status: ballsRemaining > 2 ? 'OPEN' : 'SUSPENDED',
+        maxBet: 2000000
+      });
+
+      const useSpreadBounds = boundsCenter >= 7;
+      fancyMarkets.push({
+        name: `${bName} Boundaries`,
+        innings: curInnings,
+        isPlayerProp: true,
+        backPrice: useSpreadBounds ? boundsCenter + 1 : boundsCenter,
+        backVol: useSpreadBounds ? '100' : '85',
+        layPrice: boundsCenter,
+        layVol: useSpreadBounds ? '100' : '115',
+        status: ballsRemaining > 2 ? 'OPEN' : 'SUSPENDED',
+        maxBet: 2000000
+      });
+
+      fancyMarkets.push({
+        name: `${bName} Runs`,
+        innings: curInnings,
+        isPlayerProp: true,
+        backPrice: runsLine,
+        backVol: '90',
+        layPrice: runsLine,
+        layVol: '110',
+        status: ballsRemaining > 2 ? 'OPEN' : 'SUSPENDED',
+        maxBet: 2000000
+      });
     }
   }
 

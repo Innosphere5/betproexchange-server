@@ -340,11 +340,35 @@ function parseSportmonksFixture(fixture, matchInDb = null) {
     return s;
   }, 0);
 
+  // Real per-over cumulative run rates & exact wicket overs from Sportmonks ball-by-ball feed
+  const smOverRateMap = new Map();
+  const smWicketOvers = [];
+  let cumRunsSm = 0;
+  let cumLegalBallsSm = 0;
+  for (const b of activeBalls) {
+    const sc = b.score || {};
+    cumRunsSm += Number(sc.runs || 0);
+    const isLegal = b.ball != null && !sc.is_wide && !(sc.name && /wide|no\s*ball/i.test(sc.name));
+    if (isLegal) cumLegalBallsSm += 1;
+    const bOv = Number(b.ball);
+    if (Number.isFinite(bOv) && cumLegalBallsSm > 0) {
+      const crrAtBall = Number(((cumRunsSm * 6) / cumLegalBallsSm).toFixed(2));
+      if (sc.is_wicket) {
+        smWicketOvers.push({ over: bOv, crr: crrAtBall });
+      }
+      if (cumLegalBallsSm % 6 === 0 || b === activeBalls[activeBalls.length - 1]) {
+        smOverRateMap.set(bOv, { over: bOv, crr: crrAtBall, runs: cumRunsSm });
+      }
+    }
+  }
+
   const inningsStats = {
     fours: Math.max(battingRowsFours, ballCountFours),
     sixes: Math.max(battingRowsSixes, ballCountSixes),
     extras: extrasFromBoard !== null ? extrasFromBoard : extrasFromBalls,
     oversCount: currentOvers,
+    overRates: Array.from(smOverRateMap.values()).sort((a, b) => a.over - b.over).slice(-60),
+    wicketOvers: smWicketOvers.slice(-10),
   };
 
   // Active bowler

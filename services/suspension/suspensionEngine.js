@@ -90,6 +90,13 @@ export function parseMarketSpec(market, sectionType) {
     type = 'fall_of_wicket';
     const matchWkt = lower.match(/fall of (\d+)/);
     wicketN = matchWkt ? parseInt(matchWkt[1], 10) : 1;
+  } else if (
+    market.isPlayerProp ||
+    lower.includes('boundaries') ||
+    lower.includes('balls face') ||
+    (/\bruns\b/.test(lower) && !lower.includes('over run'))
+  ) {
+    type = 'player_prop';
   } else if (lower.includes('run only')) {
     type = 'fancy2';
   } else {

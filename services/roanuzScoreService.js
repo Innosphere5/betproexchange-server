@@ -514,11 +514,86 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
   };
   const activePlayersFours = batsmen.reduce((s, b) => s + (Number(b.fours) || 0), 0);
   const activePlayersSixes = batsmen.reduce((s, b) => s + (Number(b.sixes) || 0), 0);
+
+  // Real observed over-by-over run rates & wicket coordinates (never synthetic)
+  const prevInnStats = (prevParsedScore?.innings === matchInnings ? prevParsedScore?.inningsStats : null)
+    || (matchInDb?.score?.innings === matchInnings ? matchInDb?.score?.inningsStats : null)
+    || {};
+  const overRateMap = new Map();
+  if (Array.isArray(prevInnStats.overRates)) {
+    for (const pt of prevInnStats.overRates) {
+      if (pt && Number.isFinite(Number(pt.over)) && Number.isFinite(Number(pt.crr))) {
+        overRateMap.set(Number(pt.over), { over: Number(pt.over), crr: Number(pt.crr), runs: Number(pt.runs) || 0 });
+      }
+    }
+  }
+  const curOversNum = Number(currentOvers) || 0;
+  const curBallsTotal = Math.floor(curOversNum) * 6 + Math.round((curOversNum % 1) * 10);
+  const curCrrNum = Number(runRate) || (curBallsTotal > 0 ? Number(((safeNum(currentScore, 0) * 6) / curBallsTotal).toFixed(2)) : 0);
+  if (curBallsTotal > 0) {
+    overRateMap.set(curOversNum, { over: curOversNum, crr: curCrrNum, runs: safeNum(currentScore, 0) });
+  }
+  const overRates = Array.from(overRateMap.values()).sort((a, b) => a.over - b.over).slice(-60);
+
+  const wicketOverMap = new Map();
+  if (Array.isArray(prevInnStats.wicketOvers)) {
+    for (const w of prevInnStats.wicketOvers) {
+      if (w && Number.isFinite(Number(w.over))) {
+        wicketOverMap.set(Number(w.over), { over: Number(w.over), crr: Number(w.crr) || curCrrNum });
+      }
+    }
+  }
+  // Extract exact real wicket ball positions from recent_overs_repr / thisOver / prevOver
+  const scanOverWickets = (overZeroIdx, tokens = []) => {
+    let legalIdx = 0;
+    for (const tok of tokens) {
+      const upperTok = String(tok || '').toUpperCase();
+      const isExtra = upperTok.includes('WD') || upperTok.includes('NB');
+      if (!isExtra) legalIdx += 1;
+      if (upperTok === 'W' || upperTok.endsWith('+W')) {
+        const wOv = Number(`${overZeroIdx}.${Math.min(6, Math.max(1, legalIdx))}`);
+        if (!wicketOverMap.has(wOv)) {
+          wicketOverMap.set(wOv, { over: wOv, crr: curCrrNum });
+        }
+      }
+    }
+  };
+  if (Array.isArray(live.recent_overs_repr)) {
+    for (const ro of live.recent_overs_repr) {
+      if (ro && Number.isFinite(Number(ro.overnumber)) && Array.isArray(ro.ball_repr)) {
+        scanOverWickets(Number(ro.overnumber), ro.ball_repr.map(formatReprBadge));
+      }
+    }
+  }
+  if (ovWholeLive > 0 || ovBallsLive > 0) {
+    const activeOvZero = ovBallsLive > 0 ? ovWholeLive : Math.max(0, ovWholeLive - 1);
+    if (thisOver.length > 0) scanOverWickets(activeOvZero, thisOver);
+    if (activeOvZero > 0 && prevOver.length > 0) scanOverWickets(activeOvZero - 1, prevOver);
+  }
+  const wicketOvers = Array.from(wicketOverMap.values()).sort((a, b) => a.over - b.over).slice(-10);
+
+  const buildTeamInnSummary = (innObj) => {
+    if (!innObj) return null;
+    const r = safeNum(innObj.score?.runs, 0);
+    const w = safeNum(innObj.wickets, 0);
+    const ovArr = Array.isArray(innObj.overs) ? innObj.overs : null;
+    const ov = ovArr ? safeNum(`${ovArr[0]}.${ovArr[1]}`, 0) : safeNum(innObj.overs, 0);
+    const balls = ovArr ? (safeNum(ovArr[0], 0) * 6 + safeNum(ovArr[1], 0)) : (Math.floor(ov) * 6 + Math.round((ov % 1) * 10));
+    const crr = safeNum(innObj.score?.run_rate, balls > 0 ? Number(((r * 6) / balls).toFixed(2)) : 0);
+    return { runs: r, wickets: w, overs: ov, crr };
+  };
+
   const inningsStats = {
     fours: safeNum(activeInnObj.score?.fours ?? activeInnObj.batting_stats?.fours ?? activeInnObj.fours, activePlayersFours),
     sixes: safeNum(activeInnObj.score?.sixes ?? activeInnObj.batting_stats?.sixes ?? activeInnObj.sixes, activePlayersSixes),
     extras: safeNum(activeInnObj.extra_runs?.total ?? calcExtraTotal(activeInnObj.extra_runs ?? activeInnObj.extras ?? activeInnObj.score?.extras), 0),
     oversCount: Array.isArray(activeInnObj.overs) ? Number(`${activeInnObj.overs[0]}.${activeInnObj.overs[1]}`) : currentOvers,
+    overRates,
+    wicketOvers,
+    perInnings: {
+      teamA: buildTeamInnSummary(innA2 || innA1),
+      teamB: buildTeamInnSummary(innB2 || innB1),
+    },
   };
 
   const prevRunsRaw = prevParsedScore

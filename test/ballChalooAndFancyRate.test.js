@@ -115,6 +115,67 @@ test('pricingEngine matches BPExch tight 1-run spread, Betfair Fancy anchor, and
 
   const fow1 = out.fancyMarkets.find((m) => m.name.includes('Fall of 1st Wkt'));
   assert.ok(fow1 && fow1.backPrice >= 55 && fow1.backPrice <= 68, `Fall of 1st Wkt calibrated near 63 (got ${fow1?.backPrice})`);
+
+  // Verify 8.0 overs with active batters produces 10 Over Run Only, Fall of 2nd..4th Wkt, and Player Props
+  const out8 = pricingEngine.computeMatchOdds({
+    matchId: 'test_ind_sl_odi_8',
+    teamA: 'India',
+    teamB: 'Sri Lanka',
+    format: 'ODI',
+    oversPerInnings: 50,
+    status: 'live',
+    score: {
+      teamA_runs: '397/8',
+      teamB_runs: '50/1',
+      teamB_wickets: 1,
+      overs: '8.0',
+      innings: 2,
+      battingTeam: 'teamB',
+      target: 398,
+      batsmen: [
+        { name: 'Pathum Nissanka', runs: 21, balls: 24, fours: 2, sixes: 1 },
+        { name: 'Kusal Mendis', runs: 1, balls: 2, fours: 0, sixes: 0 },
+      ],
+    },
+  });
+  assert.ok(out8.fancyMarkets.find((m) => m.name === '10 Over Run Only SL-L'), '10 Over Run Only shown at 8.0 overs');
+  assert.ok(out8.fancyMarkets.find((m) => m.name === 'Fall of 4th Wkt SL-L'), 'Fall of 4th Wkt stays present after 1st wicket');
+  const pRuns = out8.fancyMarkets.find((m) => m.name === 'Pathum Nissanka Runs');
+  assert.ok(pRuns && pRuns.backPrice >= 45 && pRuns.backPrice <= 58, `Pathum Nissanka Runs near 51 (got ${pRuns?.backPrice})`);
+  const kBalls = out8.fancyMarkets.find((m) => m.name === 'How Many Balls Face By Kusal Mendis');
+  assert.ok(kBalls && kBalls.backPrice >= 30 && kBalls.backPrice <= 44, `Kusal Mendis Balls near 38 (got ${kBalls?.backPrice})`);
+});
+
+test('parseRoanuzMatch populates real overRates and exact wicketOvers without fake markers', () => {
+  const { parseRoanuzMatch } = require('../services/roanuzScoreService');
+  const parsed = parseRoanuzMatch({
+    key: 'rz_real_rr_1',
+    format: 'oneday',
+    status: 'started',
+    play_status: 'in_play',
+    teams: { a: { name: 'India' }, b: { name: 'Sri Lanka' } },
+    play: {
+      overs_per_innings: 50,
+      target: { runs: 398 },
+      live: {
+        batting_team: 'b',
+        innings: 'b_1',
+        score: { runs: 50, wickets: 1, overs: [8, 0], balls: 48, run_rate: 6.25 },
+        recent_overs_repr: [
+          { overnumber: 7, ball_repr: ['r4', 'w', 'r0', 'r1', 'r0', 'r0'] },
+        ],
+      },
+      innings: {
+        a_1: { score: { runs: 397, run_rate: 7.94 }, wickets: 8, overs: [50, 0], is_completed: true },
+        b_1: { score: { runs: 50, run_rate: 6.25 }, wickets: 1, overs: [8, 0], is_completed: false },
+      },
+    },
+  });
+  assert.ok(parsed && parsed.inningsStats);
+  assert.ok(parsed.inningsStats.overRates.some((p) => p.over === 8 && p.crr === 6.25));
+  assert.deepEqual(parsed.inningsStats.wicketOvers, [{ over: 7.2, crr: 6.25 }]);
+  assert.equal(parsed.inningsStats.perInnings.teamA.crr, 7.94);
+  assert.equal(parsed.inningsStats.perInnings.teamB.crr, 6.25);
 });
 
 test('oddsApiLiveService detects Betfair Exchange suspension as BALL CHALOO!! and clears on reopen', async () => {
