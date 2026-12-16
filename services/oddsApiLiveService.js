@@ -195,6 +195,7 @@ class OddsApiLiveService {
 
     // Live "BALL CHALOO!!" (bowler ready / exchange ball-in-play suspension) state per matchId
     this.ballChalooState = new Map();
+    this.lastUnchangedFancyAt = new Map();
   }
 
   isBallChalooActive(matchId) {
@@ -1920,13 +1921,18 @@ class OddsApiLiveService {
 
     if (!changed) {
       if (hasSideQuotes || metadata.isLive) {
-        fancyMarketsService.processLiveMarkets({
-          matchId,
-          normalizedOdds,
-          io: this.io,
-          isLive: metadata.isLive,
-          ballChaloo: isBallChaloo,
-        });
+        const nowTick = Date.now();
+        const prevTick = this.lastUnchangedFancyAt.get(String(matchId)) || 0;
+        if (nowTick - prevTick >= 3000) {
+          this.lastUnchangedFancyAt.set(String(matchId), nowTick);
+          fancyMarketsService.processLiveMarkets({
+            matchId,
+            normalizedOdds,
+            io: this.io,
+            isLive: metadata.isLive,
+            ballChaloo: isBallChaloo,
+          });
+        }
       }
       return;
     }

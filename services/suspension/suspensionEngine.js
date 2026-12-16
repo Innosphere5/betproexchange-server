@@ -45,6 +45,7 @@ const matchSmStore = new Map();
 const matchStateSeqMap = new Map();
 const matchPrevStateMap = new Map();
 const matchManualHoldMap = new Map(); // matchId -> Set(marketKey)
+const matchMatchedBetsCache = new Map(); // matchId -> { fetchedAt, bets }
 
 /** Active SSE clients subscribed to suspension streams */
 const sseClients = new Map(); // matchId -> Set(res)
@@ -152,17 +153,33 @@ export function buildQuote(marketSpec, market, stateSeq) {
   return null;
 }
 
-/** Compute worst-case liability from pending bets for a specific market */
-export async function computeMarketExposure(matchId, marketName, marketSpec) {
-  try {
-    if (Bet.db?.readyState !== 1) return 0;
-    const activeBets = await Bet.find({
-      matchId,
-      runner: { $regex: new RegExp(`^${marketName}`, 'i') },
-      status: 'MATCHED',
-    }).lean();
+async function loadMatchMatchedBets(matchId) {
+  if (Bet.db?.readyState !== 1) return [];
+  const cleanId = String(matchId);
+  const altId = cleanId.startsWith('id') ? cleanId.replace(/^id/, '') : ('id' + cleanId);
+  const now = Date.now();
+  const cached = matchMatchedBetsCache.get(cleanId);
+  if (cached && (now - cached.fetchedAt) < 3000) {
+    return cached.bets;
+  }
+  const bets = await Bet.find({
+    matchId: { $in: [cleanId, altId] },
+    status: 'MATCHED',
+  }).select('runner type odds stake').lean();
+  matchMatchedBetsCache.set(cleanId, { fetchedAt: now, bets });
+  matchMatchedBetsCache.set(altId, { fetchedAt: now, bets });
+  return bets;
+}
 
-    if (!activeBets || activeBets.length === 0) return 0;
+/** Compute worst-case liability from preloaded pending bets for a specific market */
+export async function computeMarketExposure(matchId, marketName, marketSpec, preloadedBets = null) {
+  try {
+    const allBets = Array.isArray(preloadedBets) ? preloadedBets : await loadMatchMatchedBets(matchId);
+    if (!allBets || allBets.length === 0) return 0;
+
+    const prefixLower = String(marketName || '').toLowerCase();
+    const activeBets = allBets.filter((b) => String(b.runner || '').toLowerCase().startsWith(prefixLower));
+    if (activeBets.length === 0) return 0;
 
     if (marketSpec.type === 'lastfigure') {
       const outcomes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
@@ -270,6 +287,7 @@ export async function evaluateMatch(matchId, options = {}) {
 
     const validatorOk = options.validatorOk !== undefined ? options.validatorOk : true;
     const isBallChaloo = effectiveMatchStatus === 'live' && Boolean(options.ballChaloo ?? match.ballChaloo);
+    const preloadedMatchedBets = await loadMatchMatchedBets(matchId);
 
     const sections = [
       { key: 'fancyMarkets', type: 'fancy2' },
@@ -319,8 +337,8 @@ export async function evaluateMatch(matchId, options = {}) {
         const manualHolds = matchManualHoldMap.get(matchId) || new Set();
         const isManuallyHeld = manualHolds.has(mKey) || Boolean(m.manualHold);
 
-        // Exposure calculation
-        const liability = await computeMarketExposure(matchId, spec.name, spec);
+        // Exposure calculation (from single preloaded bet snapshot per match)
+        const liability = await computeMarketExposure(matchId, spec.name, spec, preloadedMatchedBets);
         const exposureRatio = spec.maxBet > 0 ? liability / spec.maxBet : 0;
 
         const quote = buildQuote(spec, m, stateSeq);
@@ -511,14 +529,17 @@ export async function setManualHold(matchId, marketName, isHeld) {
   return evaluateMatch(matchId, { now: Date.now() });
 }
 
-/** Start the 1-second background evaluation timer */
+/** Start the background evaluation timer (3s with overlap guard to avoid DB/event-loop saturation) */
 export function init(io) {
   ioInstance = io;
   if (timerHandle) clearInterval(timerHandle);
 
-  // 1-second interval timer for holds and staleness evaluation
+  let isTickRunning = false;
   timerHandle = setInterval(async () => {
+    if (isTickRunning) return;
+    isTickRunning = true;
     try {
+      if (Match.db?.readyState !== 1) return;
       const activeMatches = await Match.find({
         status: 'live',
       }).select('matchId status inplay').lean();
@@ -529,10 +550,12 @@ export function init(io) {
       }
     } catch (err) {
       // Non-fatal periodic tick error
+    } finally {
+      isTickRunning = false;
     }
-  }, 1000);
+  }, 3000);
 
-  console.log('✅ SuspensionEngine initialized: evaluation on stateSeq changes + 1-second timer');
+  console.log('✅ SuspensionEngine initialized: evaluation on stateSeq changes + 3-second timer');
 }
 
 export function stop() {

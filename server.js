@@ -225,8 +225,8 @@ const connectDB = () => {
 
   dbConnectionPromise = mongoose.connect(sanitizeMongoUri(process.env.MONGO_URI), {
     autoIndex: false,
-    maxPoolSize: 100,
-    minPoolSize: process.env.VERCEL ? 1 : 10,
+    maxPoolSize: 30,
+    minPoolSize: process.env.VERCEL ? 1 : 2,
     serverSelectionTimeoutMS: 5000,
     socketTimeoutMS: 45000,
     heartbeatFrequencyMS: 10000,
@@ -308,6 +308,20 @@ if (!isTestingEnv && process.env.MONGO_URI && mongoose.connection.readyState ===
 // 1. CORS Configuration (MUST be registered before routes, body parser, and middleware)
 app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
+app.use((req, res, next) => {
+  const reqOrigin = req.headers?.origin;
+  if (reqOrigin && isOriginAllowed(reqOrigin)) {
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+  }
+  if (req.method === 'OPTIONS') {
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Requested-With,Accept,Origin');
+    return res.status(204).end();
+  }
+  next();
+});
 
 // ⚡ Direct Socket.IO Engine Middleware: Handles /socket.io polling requests directly in Express
 // Essential for serverless platforms like Vercel where requests flow into the Express app directly
@@ -447,13 +461,23 @@ app.get('/', (req, res) => {
   res.send('server working');
 });
 
-// Production & Render Health Check Endpoint
+// Production & Render Health Check Endpoint (must always respond <1s, never block on external Supabase timeouts)
 app.get(['/health', '/api/health'], async (req, res) => {
   const state = mongoose.connection.readyState;
   const stateMap = { 0: 'disconnected', 1: 'connected', 2: 'connecting', 3: 'disconnecting' };
   const supabaseService = require('./services/supabaseService');
   const scoreProviderManager = require('./services/scoreProviderManager');
-  const supabase = await supabaseService.healthCheck().catch(e => ({ configured: supabaseService.isConfigured(), error: e.message }));
+  let supabase = {
+    configured: supabaseService.isConfigured(),
+    activeNode: supabaseService.nodes?.[supabaseService.activeIndex]?.name || 'primary',
+    failoverCount: supabaseService.failoverCount || 0,
+  };
+  if (req.query?.deep === '1') {
+    supabase = await Promise.race([
+      supabaseService.healthCheck().catch(e => ({ configured: supabaseService.isConfigured(), error: e.message })),
+      new Promise(resolve => setTimeout(() => resolve({ ...supabase, timedOut: true }), 800)),
+    ]);
+  }
   res.json({
     status: 'ok',
     server: 'running',

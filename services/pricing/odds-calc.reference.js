@@ -105,6 +105,121 @@ export function simulate(st, fmt, spec, { nSims = 20000, seed = 1, lambda = live
   return { samples: out.subarray(0, k), pEarlyEnd: early / nSims };
 }
 
+/**
+ * Single-pass multi-target simulator: computes runsAtOver[], runsInOver(singleOver),
+ * and runsAtWicket[] in ONE trajectory pass (~50x faster than calling simulate() per market).
+ */
+export function simulateMulti(
+  st,
+  fmt,
+  { overTargets = [], singleOver = null, wicketTargets = [] } = {},
+  { nSims = 2500, seed = 1, lambda = liveLambda(fmt, st) } = {}
+) {
+  const r = rng(seed), cache = [];
+  const table = (b, w) => {
+    const pi = phaseOf(fmt, b), key = (pi << 4) | w;
+    let t = cache[key];
+    if (!t) {
+      const ph = fmt.phases[pi];
+      t = ballTable(ph.rpo * WKT_SCALE[Math.min(w, 9)] * lambda, ph.wkt);
+      cache[key] = t;
+    }
+    return t;
+  };
+
+  const cleanOvers = Array.from(new Set(overTargets.filter((ov) => Number.isFinite(ov) && ov * 6 > st.legalBalls))).sort((a, b) => a - b);
+  const cleanWkts = Array.from(new Set(wicketTargets.filter((w) => Number.isFinite(w) && w > st.wickets))).sort((a, b) => a - b);
+  const singleStart = singleOver ? (singleOver - 1) * 6 : -1;
+  const singleEnd = singleOver ? singleOver * 6 : -1;
+
+  const overBuckets = cleanOvers.map((ov) => ({
+    ov,
+    goal: ov * 6,
+    out: new Uint16Array(nSims),
+    k: 0,
+    early: 0,
+  }));
+  const wktBuckets = cleanWkts.map((w) => ({
+    w,
+    out: new Uint16Array(nSims),
+    k: 0,
+    early: 0,
+  }));
+  const singleBucket = singleOver && singleStart >= st.legalBalls
+    ? { out: new Uint16Array(nSims), k: 0, early: 0 }
+    : null;
+
+  const maxOverGoal = overBuckets.length > 0 ? overBuckets[overBuckets.length - 1].goal : 0;
+  const maxGoalBalls = cleanWkts.length > 0
+    ? (Number.isFinite(fmt.maxBalls) ? fmt.maxBalls : Math.max(maxOverGoal, singleEnd, st.legalBalls + 300))
+    : Math.max(maxOverGoal, singleEnd);
+
+  for (let i = 0; i < nSims; i++) {
+    let runs = st.runs, w = st.wickets, b = st.legalBalls, free = false;
+    let oIdx = 0, wIdx = 0;
+    let singleStartRuns = singleBucket && b === singleStart ? runs : null;
+    let singleDone = false;
+
+    while (true) {
+      while (oIdx < overBuckets.length && b >= overBuckets[oIdx].goal) {
+        overBuckets[oIdx].out[overBuckets[oIdx].k++] = runs;
+        oIdx++;
+      }
+      if (singleBucket && !singleDone && b >= singleEnd) {
+        singleBucket.out[singleBucket.k++] = runs - (singleStartRuns ?? st.runs);
+        singleDone = true;
+      }
+      if (oIdx >= overBuckets.length && wIdx >= wktBuckets.length && (!singleBucket || singleDone)) break;
+      if (b >= maxGoalBalls || b >= fmt.maxBalls) {
+        while (oIdx < overBuckets.length) { overBuckets[oIdx].early++; oIdx++; }
+        while (wIdx < wktBuckets.length) { wktBuckets[wIdx].early++; wIdx++; }
+        if (singleBucket && !singleDone) { singleBucket.early++; singleDone = true; }
+        break;
+      }
+      if (singleBucket && b === singleStart && singleStartRuns === null) singleStartRuns = runs;
+
+      const t = table(b, w), u = r(); let j = 0; while (t.cum[j] < u) j++;
+      const o = t.outs[j], wasFree = free; free = false;
+      if (o === 'wd') { runs += 1; continue; }
+      if (o === 'nb') { runs += 1; free = true; continue; }
+      b++;
+      if (o === 'W') { if (!wasFree) w++; } else if (o !== 'dot') runs += +o;
+
+      while (wIdx < wktBuckets.length && w >= wktBuckets[wIdx].w) {
+        wktBuckets[wIdx].out[wktBuckets[wIdx].k++] = runs;
+        wIdx++;
+      }
+      if (w >= 10 || (st.target !== null && runs >= st.target)) {
+        while (oIdx < overBuckets.length) {
+          if (b >= overBuckets[oIdx].goal) overBuckets[oIdx].out[overBuckets[oIdx].k++] = runs;
+          else overBuckets[oIdx].early++;
+          oIdx++;
+        }
+        while (wIdx < wktBuckets.length) { wktBuckets[wIdx].early++; wIdx++; }
+        if (singleBucket && !singleDone) {
+          if (b >= singleEnd) singleBucket.out[singleBucket.k++] = runs - (singleStartRuns ?? st.runs);
+          else singleBucket.early++;
+          singleDone = true;
+        }
+        break;
+      }
+    }
+  }
+
+  const overs = new Map();
+  for (const ob of overBuckets) {
+    overs.set(ob.ov, { samples: ob.out.subarray(0, ob.k), pEarlyEnd: ob.early / nSims });
+  }
+  const wickets = new Map();
+  for (const wb of wktBuckets) {
+    wickets.set(wb.w, { samples: wb.out.subarray(0, wb.k), pEarlyEnd: wb.early / nSims });
+  }
+  const single = singleBucket
+    ? { samples: singleBucket.out.subarray(0, singleBucket.k), pEarlyEnd: singleBucket.early / nSims }
+    : null;
+  return { overs, wickets, single };
+}
+
 // ---------- 4. distribution summary ----------
 export function distStats(samples) {
   const n = samples.length; if (!n) return null;

@@ -296,10 +296,10 @@ export function computeMatchOdds(match, options = {}) {
   if (primaryAnchor && isLive) {
     let lo = 0.65;
     let hi = 1.65;
-    for (let iter = 0; iter < 6; iter++) {
+    for (let iter = 0; iter < 5; iter++) {
       const mid = (lo + hi) / 2;
       const probeSim = O.simulate(st, fmt, { kind: 'runsAtOver', overN: primaryAnchor.overN }, {
-        nSims: 1200,
+        nSims: 500,
         seed: (baseSeed + primaryAnchor.overN * 97) | 0,
         lambda: mid
       });
@@ -311,14 +311,105 @@ export function computeMatchOdds(match, options = {}) {
     lambda = O.clamp((lo + hi) / 2, 0.65, 1.65);
   }
 
-  // Simulation cache per target over (memoized across markets)
+  // Determine target overs based on match format and current over
+  const milestoneOvers = formatKey === 'ODI'
+    ? [10, 15, 20, 25, 30, 35, 40, 45, 50]
+    : (formatKey === 'TEST' ? [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] : [6, 7, 8, 10, 15, 20]);
+
+  const relevantOvers = [];
+  for (const mo of milestoneOvers) {
+    if (mo > currentOver) relevantOvers.push(mo);
+  }
+  if (isLive && currentOver + 1 <= maxOvers && !relevantOvers.includes(currentOver + 1)) {
+    relevantOvers.push(currentOver + 1);
+  }
+  relevantOvers.sort((a, b) => {
+    if (currentOver >= Math.floor(maxOvers * 0.6)) {
+      if (a === maxOvers && b !== maxOvers) return -1;
+      if (b === maxOvers && a !== maxOvers) return 1;
+    }
+    return a - b;
+  });
+
+  // Precompute target overs & wickets for single-pass Monte Carlo batch
+  const singleOvCandidate = (isLive && formatKey !== 'TEST') ? currentOver + 2 : null;
+  const singleOv = (singleOvCandidate && singleOvCandidate <= maxOvers && (singleOvCandidate - 1) * 6 >= st.legalBalls)
+    ? singleOvCandidate
+    : null;
+
+  let figureTargetOverPre = 15;
+  if (formatKey === 'ODI') {
+    if (currentOver < 15) figureTargetOverPre = 15;
+    else if (currentOver < 25) figureTargetOverPre = 25;
+    else if (currentOver < 35) figureTargetOverPre = 35;
+    else if (currentOver < 40) figureTargetOverPre = 40;
+    else figureTargetOverPre = 50;
+  } else if (formatKey === 'TEST') {
+    figureTargetOverPre = (Math.floor(currentOver / 10) + 1) * 10;
+  } else {
+    if (currentOver < 6) figureTargetOverPre = 6;
+    else if (currentOver < 10) figureTargetOverPre = 10;
+    else if (currentOver < 15) figureTargetOverPre = 15;
+    else figureTargetOverPre = 20;
+  }
+  if (figureTargetOverPre * 6 - st.legalBalls <= 3) {
+    const nextAvail = relevantOvers.find(o => o * 6 - st.legalBalls > 3);
+    if (nextAvail) figureTargetOverPre = nextAvail;
+  }
+
+  const evenOddTargetsPre = [];
+  if (formatKey === 'ODI') {
+    if (currentOver < 15) evenOddTargetsPre.push(15, 20);
+    else if (currentOver < 25) evenOddTargetsPre.push(25, 30);
+    else if (currentOver < 35) evenOddTargetsPre.push(35, 40);
+    else if (currentOver < 48) evenOddTargetsPre.push(40, 50);
+    else evenOddTargetsPre.push(50);
+  } else if (formatKey === 'TEST') {
+    evenOddTargetsPre.push((Math.floor(currentOver / 10) + 1) * 10);
+  } else {
+    if (currentOver < 10) evenOddTargetsPre.push(10, 15);
+    else if (currentOver < 15) evenOddTargetsPre.push(15, 20);
+    else evenOddTargetsPre.push(20);
+  }
+  if (isLive && currentOver + 1 <= maxOvers && (currentOver + 1) * 6 - st.legalBalls > 3) {
+    if (!evenOddTargetsPre.includes(currentOver + 1)) evenOddTargetsPre.unshift(currentOver + 1);
+  }
+
+  const nextWicket1 = st.wickets + 1;
+  const nextWicket2 = st.wickets + 2;
+  const ordSuffix = (n) => (n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`);
+  const wktList = [
+    { n: 1, label: `Fall of 1st Wkt ${shortBatting}` },
+    { n: 2, label: `Fall of 2nd Wkt ${shortBatting}` },
+    { n: 3, label: `Fall of 3rd Wkt ${shortBatting}` },
+    { n: 4, label: `Fall of 4th Wkt ${shortBatting}` },
+  ];
+  if (nextWicket1 > 4 && nextWicket1 <= 10) {
+    wktList.push({ n: nextWicket1, label: `Fall of ${ordSuffix(nextWicket1)} Wkt ${shortBatting}` });
+  }
+  if (nextWicket2 > 4 && nextWicket2 <= 10) {
+    wktList.push({ n: nextWicket2, label: `Fall of ${ordSuffix(nextWicket2)} Wkt ${shortBatting}` });
+  }
+
+  const allOverTargets = Array.from(new Set([...relevantOvers, figureTargetOverPre, ...evenOddTargetsPre]));
+  const allWktTargets = wktList.filter(w => w.n > st.wickets).map(w => w.n);
+  const batchSim = O.simulateMulti(st, fmt, {
+    overTargets: allOverTargets,
+    singleOver: singleOv,
+    wicketTargets: allWktTargets,
+  }, {
+    nSims: 2500,
+    seed: (baseSeed + 97) | 0,
+    lambda,
+  });
+
+  // Simulation cache per target over (populated from single-pass batchSim)
   const simCache = new Map();
   function getOverStats(overN) {
     if (simCache.has(overN)) return simCache.get(overN);
-    if (st.legalBalls >= overN * 6) return null; // already completed
-
-    const sim = O.simulate(st, fmt, { kind: 'runsAtOver', overN }, {
-      nSims: 10000,
+    if (st.legalBalls >= overN * 6) return null;
+    const sim = batchSim.overs.get(overN) || O.simulate(st, fmt, { kind: 'runsAtOver', overN }, {
+      nSims: 2500,
       seed: (baseSeed + overN * 97) | 0,
       lambda
     });
@@ -327,30 +418,6 @@ export function computeMatchOdds(match, options = {}) {
     simCache.set(overN, res);
     return res;
   }
-
-  // Determine target overs based on match format and current over
-  const milestoneOvers = formatKey === 'ODI'
-    ? [10, 15, 20, 25, 30, 35, 40, 45, 50]
-    : (formatKey === 'TEST' ? [10, 20, 30, 40, 50, 60, 70, 80, 90, 100] : [6, 7, 8, 10, 15, 20]);
-
-  // Upcoming overs for Fancy 2 (exclude stale overs already finished >= 1 over ago)
-  const relevantOvers = [];
-  for (const mo of milestoneOvers) {
-    if (mo > currentOver) relevantOvers.push(mo);
-  }
-  // Add next consecutive over if in-play
-  if (isLive && currentOver + 1 <= maxOvers && !relevantOvers.includes(currentOver + 1)) {
-    relevantOvers.push(currentOver + 1);
-  }
-  // Order: late game shows full innings milestone first (like 20 Over Run on bpexch.live),
-  // early innings shows ascending active overs (1 Over, 6 Over, ...) cleanly.
-  relevantOvers.sort((a, b) => {
-    if (currentOver >= Math.floor(maxOvers * 0.6)) {
-      if (a === maxOvers && b !== maxOvers) return -1;
-      if (b === maxOvers && a !== maxOvers) return 1;
-    }
-    return a - b;
-  });
 
   // 1. Build Fancy 2 markets
   const fancyMarkets = [];
@@ -441,71 +508,46 @@ export function computeMatchOdds(match, options = {}) {
   }
 
   // Next untouched single-over runs market: "<N> Over Run Only <TEAM>" (e.g. at 8.0 -> "10 Over Run Only SL" -> 7 at 85/115)
-  if (isLive && formatKey !== 'TEST') {
-    const singleOv = currentOver + 2;
-    if (singleOv <= maxOvers && (singleOv - 1) * 6 >= st.legalBalls) {
-      const singleLabel = `${singleOv} Over Run Only ${shortBatting}`;
-      try {
-        const singleSim = O.simulate(st, fmt, { kind: 'runsInOver', overN: singleOv }, {
-          nSims: 8000,
-          seed: (baseSeed + singleOv * 193) | 0,
-          lambda
-        });
-        const singleStats = O.distStats(singleSim.samples);
-        if (singleStats) {
-          const singleSameLine = pickBpexchSameLine(singleStats);
-          if (singleSameLine) {
-            fancyMarkets.push({
-              name: singleLabel,
-              overN: singleOv,
-              innings: curInnings,
-              isSingleOver: true,
-              backPrice: singleSameLine.line,
-              backVol: String(singleSameLine.rateYes),
-              layPrice: singleSameLine.line,
-              layVol: String(singleSameLine.rateNo),
-              status: 'OPEN',
-              maxBet: 2000000
-            });
-          } else {
-            const singleSpread = O.fancySpread(singleStats, { margin: 0.006 });
-            const singleYes = singleSpread.yesLine;
-            const singleNo = (singleYes - singleSpread.noLine > 1) ? Math.max(0, singleYes - 1) : singleSpread.noLine;
-            fancyMarkets.push({
-              name: singleLabel,
-              overN: singleOv,
-              innings: curInnings,
-              isSingleOver: true,
-              backPrice: singleYes,
-              backVol: '100',
-              layPrice: singleNo,
-              layVol: '100',
-              status: 'OPEN',
-              maxBet: 2000000
-            });
-          }
-          statsByMarket.set(singleLabel, { stats: singleStats, pEarlyEnd: singleSim.pEarlyEnd });
+  if (singleOv !== null) {
+    const singleLabel = `${singleOv} Over Run Only ${shortBatting}`;
+    try {
+      const singleSim = batchSim.single;
+      const singleStats = singleSim ? O.distStats(singleSim.samples) : null;
+      if (singleStats) {
+        const singleSameLine = pickBpexchSameLine(singleStats);
+        if (singleSameLine) {
+          fancyMarkets.push({
+            name: singleLabel,
+            overN: singleOv,
+            innings: curInnings,
+            isSingleOver: true,
+            backPrice: singleSameLine.line,
+            backVol: String(singleSameLine.rateYes),
+            layPrice: singleSameLine.line,
+            layVol: String(singleSameLine.rateNo),
+            status: 'OPEN',
+            maxBet: 2000000
+          });
+        } else {
+          const singleSpread = O.fancySpread(singleStats, { margin: 0.006 });
+          const singleYes = singleSpread.yesLine;
+          const singleNo = (singleYes - singleSpread.noLine > 1) ? Math.max(0, singleYes - 1) : singleSpread.noLine;
+          fancyMarkets.push({
+            name: singleLabel,
+            overN: singleOv,
+            innings: curInnings,
+            isSingleOver: true,
+            backPrice: singleYes,
+            backVol: '100',
+            layPrice: singleNo,
+            layVol: '100',
+            status: 'OPEN',
+            maxBet: 2000000
+          });
         }
-      } catch (e) { }
-    }
-  }
-
-  // Fall of next wickets (always show 1st..4th Wkt, plus next upcoming wickets beyond 4th)
-  const nextWicket1 = st.wickets + 1;
-  const nextWicket2 = st.wickets + 2;
-  const ordSuffix = (n) => (n === 1 ? '1st' : n === 2 ? '2nd' : n === 3 ? '3rd' : `${n}th`);
-
-  const wktList = [
-    { n: 1, label: `Fall of 1st Wkt ${shortBatting}` },
-    { n: 2, label: `Fall of 2nd Wkt ${shortBatting}` },
-    { n: 3, label: `Fall of 3rd Wkt ${shortBatting}` },
-    { n: 4, label: `Fall of 4th Wkt ${shortBatting}` },
-  ];
-  if (nextWicket1 > 4 && nextWicket1 <= 10) {
-    wktList.push({ n: nextWicket1, label: `Fall of ${ordSuffix(nextWicket1)} Wkt ${shortBatting}` });
-  }
-  if (nextWicket2 > 4 && nextWicket2 <= 10) {
-    wktList.push({ n: nextWicket2, label: `Fall of ${ordSuffix(nextWicket2)} Wkt ${shortBatting}` });
+        statsByMarket.set(singleLabel, { stats: singleStats, pEarlyEnd: singleSim.pEarlyEnd });
+      }
+    } catch (e) { }
   }
 
   for (const wItem of wktList) {
@@ -523,12 +565,8 @@ export function computeMatchOdds(match, options = {}) {
       });
     } else {
       try {
-        const wktSim = O.simulate(st, fmt, { kind: 'runsAtWicket', n: wItem.n }, {
-          nSims: 8000,
-          seed: (baseSeed + wItem.n * 1013) | 0,
-          lambda
-        });
-        const wktStats = O.distStats(wktSim.samples);
+        const wktSim = batchSim.wickets.get(wItem.n);
+        const wktStats = wktSim ? O.distStats(wktSim.samples) : null;
         if (!wktStats) {
           fancyMarkets.push({
             name: wItem.label,

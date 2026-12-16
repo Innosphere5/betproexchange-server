@@ -91,7 +91,7 @@ class FancyMarketsService {
     const scoreKey = `${match.status}_${match.score?.overs}_${match.score?.runs}_${match.score?.wickets}_${match.score?.battingTeam}_${bfAnchorSig}`;
 
     const cached = this.computedOddsCache.get(matchId);
-    if (cached && cached.scoreKey === scoreKey && (now - cached.time < 5000)) {
+    if (cached && cached.scoreKey === scoreKey && (now - cached.time < 30000)) {
       return cached.computed;
     }
 
