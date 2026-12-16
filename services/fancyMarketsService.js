@@ -854,7 +854,7 @@ class FancyMarketsService {
       } catch (e) { }
     }
 
-    if (isStumpsBreak) {
+    if (isStumpsBreak || match.ballChaloo) {
       if (match.bookmakerMarketStatus !== 'SUSPENDED') {
         match.bookmakerMarketStatus = 'SUSPENDED';
         hasChanges = true;
@@ -883,7 +883,7 @@ class FancyMarketsService {
     }
 
     if ((match.bookmakerBackA || match.backOddsA) && match.status !== 'completed' && match.status !== 'resulted') {
-      if (isStumpsBreak) {
+      if (isStumpsBreak || match.ballChaloo) {
         if (match.bookmakerMarketStatus !== 'SUSPENDED') {
           match.bookmakerMarketStatus = 'SUSPENDED';
           hasChanges = true;
@@ -984,7 +984,8 @@ class FancyMarketsService {
       if (se && se.evaluateMatch) {
         await se.evaluateMatch(match.matchId, {
           match,
-          statsMap: computed?.statsByMarket || null
+          statsMap: computed?.statsByMarket || null,
+          ballChaloo: Boolean(match.ballChaloo),
         });
       }
     } catch (sErr) { }
@@ -997,7 +998,7 @@ class FancyMarketsService {
    * Extracts or computes Tied Match, Even/Odd, Fancy 2, and Figure markets,
    * throttles DB writes & suspension evaluation, and emits WebSocket events to the frontend.
    */
-  async processLiveMarkets({ matchId, normalizedOdds, io = null, isLive = true }) {
+  async processLiveMarkets({ matchId, normalizedOdds, io = null, isLive = true, ballChaloo = null }) {
     try {
       const now = Date.now();
       const altMatchId = String(matchId).startsWith('id') ? String(matchId).replace(/^id/, '') : ('id' + String(matchId));
@@ -1113,9 +1114,19 @@ class FancyMarketsService {
         ).catch(e => console.warn(`[FancyMarketsService] DB update warning for ${matchId}:`, e.message));
       }
 
-      // Evaluate suspension with pricing stats
+      // Evaluate suspension with pricing stats (bypass throttle immediately on explicit BALL CHALOO toggle)
+      let effectiveBallChaloo = typeof ballChaloo === 'boolean' ? ballChaloo : Boolean(match.ballChaloo);
+      try {
+        const oddsApiLiveService = require('./oddsApiLiveService');
+        if (typeof ballChaloo !== 'boolean' && typeof oddsApiLiveService?.isBallChalooActive === 'function') {
+          effectiveBallChaloo = oddsApiLiveService.isBallChalooActive(match.matchId);
+        }
+      } catch (_) {}
+      match.ballChaloo = effectiveBallChaloo;
+
       const lastSuspension = this.lastSuspensionTime.get(matchId) || 0;
-      if (now - lastSuspension >= 2000) {
+      const forceEval = typeof ballChaloo === 'boolean';
+      if (forceEval || now - lastSuspension >= 2000) {
         this.lastSuspensionTime.set(matchId, now);
         this.lastSuspensionTime.set(altMatchId, now);
         try {
@@ -1123,7 +1134,8 @@ class FancyMarketsService {
           if (se && se.evaluateMatch) {
             const evaluated = await se.evaluateMatch(match.matchId, {
               match,
-              statsMap: computed?.statsByMarket || null
+              statsMap: computed?.statsByMarket || null,
+              ballChaloo: effectiveBallChaloo,
             });
             if (evaluated) {
               if (evaluated.fancyMarkets) match.fancyMarkets = evaluated.fancyMarkets;
@@ -1134,6 +1146,17 @@ class FancyMarketsService {
         } catch (e) {
           console.error(`[FancyMarketsService] Suspension evaluation error:`, e.message);
         }
+      }
+
+      if (effectiveBallChaloo) {
+        match.fancyMarkets = (match.fancyMarkets || []).map((fm) => ({
+          ...fm,
+          status: 'SUSPENDED',
+          topReason: fm.topReason || 'BALL_CHALOO',
+          reasons: Array.isArray(fm.reasons) && fm.reasons.includes('BALL_CHALOO')
+            ? fm.reasons
+            : ['BALL_CHALOO', ...(fm.reasons || [])],
+        }));
       }
 
       // Emit live updates via Socket.IO immediately
@@ -1150,7 +1173,7 @@ class FancyMarketsService {
           targetIo.emit('tied_match_market_update', { matchId: tId, tiedMatchMarket });
           targetIo.emit('betfair_fancy_market_update', { matchId: tId, betfairFancyMarkets: match.betfairFancyMarkets || [] });
           targetIo.emit('even_odd_market_update', { matchId: tId, evenOddMarkets: match.evenOddMarkets });
-          targetIo.emit('fancy_market_update', { matchId: tId, fancyMarkets: match.fancyMarkets });
+          targetIo.emit('fancy_market_update', { matchId: tId, fancyMarkets: match.fancyMarkets, ballChaloo: effectiveBallChaloo });
           targetIo.emit('figure_market_update', { matchId: tId, figureMarkets: match.figureMarkets });
         }
       }

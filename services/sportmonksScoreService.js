@@ -1130,12 +1130,17 @@ class SportmonksScoreService {
                   const oldest = lastEmittedSportmonksBallKeys.keys().next().value;
                   lastEmittedSportmonksBallKeys.delete(oldest);
                 }
+                try {
+                  const oddsApiLiveService = require('./oddsApiLiveService');
+                  oddsApiLiveService.clearBallChaloo(matchDbId, { emit: false, reason: 'sportmonks_delivery' });
+                } catch (_) {}
                 const ballPayload = {
                   matchId: String(matchDbId),
                   altMatchId: altId,
                   event: parsed.lastBallEvent || '',
                   speakText: parsed.lastBallSpeakText || '',
                   audioClip: getAudioClipForLabel(parsed.lastBallEvent),
+                  ballChaloo: false,
                   ballKey: parsed.lastBallKey,
                   overs: parsed.overs,
                   thisOver: parsed.thisOver,

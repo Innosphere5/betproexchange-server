@@ -2,7 +2,7 @@
 // but must keep behaviour and keep every test in suspension.reference.test.js passing.
 
 export const REASON_PRIORITY = [
-  'AWAITING_SETTLEMENT', 'MANUAL', 'NOT_LIVE', 'INNINGS_NOT_ACTIVE', 'VALIDATION_FAILED',
+  'AWAITING_SETTLEMENT', 'MANUAL', 'BALL_CHALOO', 'NOT_LIVE', 'INNINGS_NOT_ACTIVE', 'VALIDATION_FAILED',
   'FEED_STALE', 'FEED_RECOVERING', 'EVENT_HOLD', 'END_ZONE', 'DECIDED', 'EARLY_END_RISK',
   'EXPOSURE', 'QUOTE_INVALID',
 ];
@@ -110,6 +110,7 @@ export function step(sm, market, ctx, cfg = DEFAULT_CONFIG) {
   if (next.awaiting) reasons.add('AWAITING_SETTLEMENT');
 
   if (ctx.manualHold) reasons.add('MANUAL');
+  if (ctx.ballChaloo && ctx.matchStatus === 'live') reasons.add('BALL_CHALOO');
   if (ctx.matchStatus !== 'live') reasons.add('NOT_LIVE');
   if (market.innings > st.innings && !(cfg.allowEarlyFutureInnings && ctx.quote && ctx.stats)) {
     reasons.add('INNINGS_NOT_ACTIVE');

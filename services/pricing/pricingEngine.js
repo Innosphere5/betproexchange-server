@@ -233,8 +233,8 @@ export function computeMatchOdds(match, options = {}) {
       maxBalls: 300,
       pseudoBalls: 54,
       phases: [
-        { from: 0, rpo: 5.5, wkt: 0.020 },
-        { from: 60, rpo: 5.5, wkt: 0.024 },
+        { from: 0, rpo: 5.5, wkt: 0.024 },
+        { from: 60, rpo: 5.5, wkt: 0.026 },
         { from: 240, rpo: 8.6, wkt: 0.045 }
       ]
     },
@@ -263,6 +263,7 @@ export function computeMatchOdds(match, options = {}) {
   // Optional Betfair Exchange market anchoring: when real Betfair Fancy quotes exist for
   // an active over/innings line, solve the implied scoring multiplier so Fancy 2 stays in lockstep.
   const bfList = Array.isArray(options.betfairFancyMarkets) ? options.betfairFancyMarkets : [];
+  const bfByOver = new Map();
   let primaryAnchor = null;
   for (const bf of bfList) {
     if (!bf || bf.status === 'SUSPENDED') continue;
@@ -272,6 +273,14 @@ export function computeMatchOdds(match, options = {}) {
     if (!Number.isFinite(resolvedOv) || resolvedOv <= 0 || resolvedOv * 6 <= st.legalBalls) continue;
     const bPx = Number(bf.backOdds?.[0]?.price);
     const lPx = Number(bf.layOdds?.[0]?.price);
+    if (Number.isFinite(bPx) && Number.isFinite(lPx) && bPx >= lPx && bPx > st.runs) {
+      const bfYes = Math.round(bPx);
+      const bfNo = Math.max(st.runs, Math.min(bfYes, Math.round(lPx)));
+      bfByOver.set(resolvedOv, {
+        yesLine: bfYes,
+        noLine: bfYes - bfNo > 1 ? bfYes - 1 : bfNo,
+      });
+    }
     // When Betfair displays Back=187 / Lay=186, Fancy 2 same-line trades at 187 (90/110),
     // which corresponds to p(X >= 187) ~= 0.525 (distribution mean slightly above 187).
     const center = (Number.isFinite(bPx) && Number.isFinite(lPx))
@@ -384,7 +393,8 @@ export function computeMatchOdds(match, options = {}) {
       const useSameLine = (ov === maxOvers && ballsLeft >= 18);
       const sameLine = useSameLine ? pickBpexchSameLine(overRes.stats) : null;
 
-      if (sameLine) {
+      const bfDirect = bfByOver.get(ov);
+      if (sameLine && !bfDirect) {
         fancyMarkets.push({
           name: label,
           overN: ov,
@@ -396,15 +406,31 @@ export function computeMatchOdds(match, options = {}) {
           status: isLive ? 'OPEN' : 'SUSPENDED',
           maxBet: 2000000
         });
-      } else {
-        const spread = O.fancySpread(overRes.stats, { margin: 0.02 });
+      } else if (bfDirect) {
+        const bfYes = bfDirect.yesLine;
+        const bfNo = bfDirect.yesLine === bfDirect.noLine ? Math.max(st.runs, bfYes - 1) : bfDirect.noLine;
         fancyMarkets.push({
           name: label,
           overN: ov,
           innings: curInnings,
-          backPrice: spread.yesLine,
+          backPrice: bfYes,
           backVol: '100',
-          layPrice: spread.noLine,
+          layPrice: bfNo,
+          layVol: '100',
+          status: isLive ? 'OPEN' : 'SUSPENDED',
+          maxBet: 2000000
+        });
+      } else {
+        const spread = O.fancySpread(overRes.stats, { margin: 0.006 });
+        const yesLine = spread.yesLine;
+        const noLine = (yesLine - spread.noLine > 1) ? Math.max(st.runs, yesLine - 1) : spread.noLine;
+        fancyMarkets.push({
+          name: label,
+          overN: ov,
+          innings: curInnings,
+          backPrice: yesLine,
+          backVol: '100',
+          layPrice: noLine,
           layVol: '100',
           status: isLive ? 'OPEN' : 'SUSPENDED',
           maxBet: 2000000
@@ -427,15 +453,17 @@ export function computeMatchOdds(match, options = {}) {
         });
         const singleStats = O.distStats(singleSim.samples);
         if (singleStats) {
-          const singleSpread = O.fancySpread(singleStats, { margin: 0.02 });
+          const singleSpread = O.fancySpread(singleStats, { margin: 0.006 });
+          const singleYes = singleSpread.yesLine;
+          const singleNo = (singleYes - singleSpread.noLine > 1) ? Math.max(0, singleYes - 1) : singleSpread.noLine;
           fancyMarkets.push({
             name: singleLabel,
             overN: singleOv,
             innings: curInnings,
             isSingleOver: true,
-            backPrice: singleSpread.yesLine,
+            backPrice: singleYes,
             backVol: '100',
-            layPrice: singleSpread.noLine,
+            layPrice: singleNo,
             layVol: '100',
             status: 'OPEN',
             maxBet: 2000000
@@ -481,11 +509,10 @@ export function computeMatchOdds(match, options = {}) {
       });
     } else {
       try {
-        const wktLambda = formatKey === 'TEST' ? lambda : lambda * (1 + Math.min(Math.max(wItem.n - 1, 0), 3) * 0.032);
         const wktSim = O.simulate(st, fmt, { kind: 'runsAtWicket', n: wItem.n }, {
           nSims: 8000,
           seed: (baseSeed + wItem.n * 1013) | 0,
-          lambda: wktLambda
+          lambda
         });
         const wktStats = O.distStats(wktSim.samples);
         if (!wktStats) {

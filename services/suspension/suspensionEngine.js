@@ -16,16 +16,17 @@ import {
 
 /**
  * Production engine configuration:
- * - 45s staleMs: prevents market fluttering/blinking between cricket deliveries (bowler walk-back)
- * - freshStreakToReopen 1: reopens immediately upon fresh score delivery
- * - pEarlyEndMax 0.65: prevents premature suspension of future overs
+ * - 300s staleMs: prevents premature FEED_STALE suspensions during normal cricket play/polling gaps
+ * - freshStreakToReopen 1: reopens immediately upon fresh score delivery or BALL CHALOO clear
+ * - pEarlyEndMax 0.98 / decidedProb 0.995: keeps Fancy 2 open unless BALL CHALOO!! or genuinely ended
  */
 const ENGINE_CONFIG = {
   ...DEFAULT_CONFIG,
-  staleMs: 45000,
+  staleMs: 300000,
   freshStreakToReopen: 1,
-  pEarlyEndMax: 0.65,
-  holdMs: { ...DEFAULT_CONFIG.holdMs, newInnings: 2000 },
+  decidedProb: 0.995,
+  pEarlyEndMax: 0.98,
+  holdMs: { ...DEFAULT_CONFIG.holdMs, wicket: 1000, noball: 500, overEnd: 0, newInnings: 1500 },
   endZoneBalls: { line: 1, fancy2: 1, evenodd: 2, lastfigure: 1 },
 };
 
@@ -261,6 +262,7 @@ export async function evaluateMatch(matchId, options = {}) {
         : (match.lastUpdated ? new Date(match.lastUpdated).getTime() : now));
 
     const validatorOk = options.validatorOk !== undefined ? options.validatorOk : true;
+    const isBallChaloo = effectiveMatchStatus === 'live' && Boolean(options.ballChaloo ?? match.ballChaloo);
 
     const sections = [
       { key: 'fancyMarkets', type: 'fancy2' },
@@ -332,6 +334,7 @@ export async function evaluateMatch(matchId, options = {}) {
           pEarlyEnd: marketStats?.pEarlyEnd || 0,
           exposureRatio,
           manualHold: isManuallyHeld,
+          ballChaloo: isBallChaloo,
           runsAtOverEndKnown,
         };
 

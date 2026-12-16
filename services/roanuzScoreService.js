@@ -1097,18 +1097,27 @@ class RoanuzScoreService {
 
               this.io.emit('live_score_update', socketPayload);
 
+              const altId = String(matchDbId).startsWith('id')
+                ? String(matchDbId).replace(/^id/, '')
+                : ('id' + String(matchDbId));
+
               if (parsed.lastBallKey && lastEmittedBallKeys.get(String(matchDbId)) !== parsed.lastBallKey) {
                 lastEmittedBallKeys.set(String(matchDbId), parsed.lastBallKey);
                 if (lastEmittedBallKeys.size > 500) {
                   const oldest = lastEmittedBallKeys.keys().next().value;
                   lastEmittedBallKeys.delete(oldest);
                 }
+                try {
+                  const oddsApiLiveService = require('./oddsApiLiveService');
+                  oddsApiLiveService.clearBallChaloo(matchDbId, { emit: false, reason: 'roanuz_delivery' });
+                } catch (_) {}
                 const ballPayload = {
                   matchId: String(matchDbId),
                   altMatchId: altId,
                   event: parsed.lastBallEvent || '',
                   speakText: parsed.lastBallSpeakText || '',
                   audioClip: getAudioClipForLabel(parsed.lastBallEvent),
+                  ballChaloo: false,
                   ballKey: parsed.lastBallKey,
                   overs: parsed.overs,
                   thisOver: parsed.thisOver,
@@ -1128,9 +1137,6 @@ class RoanuzScoreService {
               }
 
               // Emit with alternate 'id' prefix so no frontend check fails
-              const altId = String(matchDbId).startsWith('id')
-                ? String(matchDbId).replace(/^id/, '')
-                : ('id' + String(matchDbId));
               this.io.emit('live_score_update', { ...socketPayload, matchId: altId });
 
               // Emit for Roanuz key if different

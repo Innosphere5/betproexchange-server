@@ -72,6 +72,7 @@ function mergeHotOddsIntoMatch(target, hotOdds, isTestDoc) {
         }
     }
     if (hotOdds.bookmakerMarketStatus) target.bookmakerMarketStatus = hotOdds.bookmakerMarketStatus;
+    if (typeof hotOdds.ballChaloo === 'boolean') target.ballChaloo = hotOdds.ballChaloo;
     if (hotOdds.updatedAt) target.lastUpdated = hotOdds.updatedAt;
 }
 

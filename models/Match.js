@@ -90,6 +90,8 @@ const matchSchema = new mongoose.Schema({
   bookmakerDepthBackDraw: { type: String, default: '100' },
   bookmakerDepthLayDraw: { type: String, default: '100' },
   bookmakerMarketStatus: { type: String, enum: ['OPEN', 'SUSPENDED', 'CLOSED'], default: 'OPEN' },
+  ballChaloo: { type: Boolean, default: false },
+  ballChalooAt: { type: Date, default: null },
 
   // ─── Fancy Markets Fields ─────────────────────────────────────────────────
   fancyMarkets: {

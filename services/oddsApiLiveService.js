@@ -192,6 +192,71 @@ class OddsApiLiveService {
 
     // Soft-delete grace period tracking: eventId → setTimeout handle
     this.deletedGraceTimers = new Map();
+
+    // Live "BALL CHALOO!!" (bowler ready / exchange ball-in-play suspension) state per matchId
+    this.ballChalooState = new Map();
+  }
+
+  isBallChalooActive(matchId) {
+    if (!matchId) return false;
+    const sid = String(matchId);
+    const altId = sid.startsWith("id") ? sid.replace(/^id/, "") : ("id" + sid);
+    return Boolean(this.ballChalooState.get(sid)?.active || this.ballChalooState.get(altId)?.active);
+  }
+
+  clearBallChaloo(matchId, { emit = true, reason = "delivery_completed" } = {}) {
+    if (!matchId) return false;
+    const sid = String(matchId);
+    const altId = sid.startsWith("id") ? sid.replace(/^id/, "") : ("id" + sid);
+    const entry = this.ballChalooState.get(sid) || this.ballChalooState.get(altId);
+    if (!entry || !entry.active) return false;
+
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+    }
+    this.ballChalooState.set(sid, { active: false, since: Date.now(), timer: null });
+    this.ballChalooState.set(altId, { active: false, since: Date.now(), timer: null });
+
+    for (const id of [sid, altId]) {
+      const cached = this.oddsCache.get(id);
+      if (cached) {
+        this.oddsCache.set(id, { ...cached, ballChaloo: false, bookmakerMarketStatus: "OPEN" });
+      }
+    }
+
+    if (Match.db?.readyState === 1) {
+      Match.updateMany(
+        { $or: [{ matchId: sid }, { matchId: altId }, { roanuzMatchKey: sid }, { roanuzMatchKey: altId }] },
+        { $set: { ballChaloo: false, ballChalooAt: null, bookmakerMarketStatus: "OPEN" } }
+      ).catch(() => {});
+    }
+
+    if (emit && this.io) {
+      for (const id of [sid, altId]) {
+        this.io.emit("ball_event_update", {
+          matchId: id,
+          event: "",
+          speakText: "",
+          audioClip: "",
+          ballChaloo: false,
+          reason,
+          emittedAt: Date.now(),
+        });
+        this.io.emit("market_odds_update", {
+          matchId: id,
+          bookmakerMarketStatus: "OPEN",
+          ballChaloo: false,
+          updatedAt: new Date(),
+        });
+      }
+      fancyMarketsService.processLiveMarkets({
+        matchId: sid,
+        io: this.io,
+        isLive: true,
+        ballChaloo: false,
+      });
+    }
+    return true;
   }
 
   init(io) {
@@ -1069,6 +1134,32 @@ class OddsApiLiveService {
       teamB: metadata?.away,
     });
 
+    // Detect Betfair Exchange ball-in-play suspension ("BALL CHALOO!!" when bowler starts run-up)
+    let exchangeBallSuspended = false;
+    for (const bookieKey of allowedKeys) {
+      const outcomes = normalizedOdds[bookieKey];
+      const lowerBk = bookieKey.toLowerCase();
+      const isExchange =
+        lowerBk.includes("exchange") ||
+        /\bex\b|_ex|-ex/.test(lowerBk) ||
+        lowerBk === "betfair";
+      if (!isExchange || !outcomes || Array.isArray(outcomes)) continue;
+      const allQuotes = Object.values(outcomes).filter(Boolean);
+      const targetMid = isTestMatchEarly ? "273" : "271";
+      const matchOddsQuotes = allQuotes.filter(
+        (q) => String(q.marketId ?? "") === targetMid || (!q.marketId && !resolveBetfairFancyMeta(q))
+      );
+      if (matchOddsQuotes.length > 0) {
+        const hasAnyActive = matchOddsQuotes.some(
+          (q) => q.active !== false && q.marketActive !== false && (Number(q.price) > 0 || q.meta?.availableToBack?.length > 0 || q.meta?.availableToLay?.length > 0)
+        );
+        if (!hasAnyActive) {
+          exchangeBallSuspended = true;
+        }
+        break;
+      }
+    }
+
     for (const bookieKey of allowedKeys) {
       const outcomes = normalizedOdds[bookieKey];
       const lowerBk = bookieKey.toLowerCase();
@@ -1237,6 +1328,7 @@ class OddsApiLiveService {
         drawLadderBack,
         drawLadderLay,
         usedBookie,
+        exchangeBallSuspended,
       });
     }
   }
@@ -1335,7 +1427,29 @@ class OddsApiLiveService {
       prevBkLower !== 'synthetic-implied' &&
       (prevBkLower.includes('exchange') || /\bex\b|_ex|-ex/.test(prevBkLower) || prevBkLower === 'betfair')
     );
-    if (!reconciledFromLiveScore && !isExchangeFeed && prevWasRealExchange && this.hasFreshExchangeQuotes(matchId, 45000)) {
+    if (snapshot.exchangeBallSuspended && prevWasRealExchange && prevCachedOdds) {
+      homeBack = prevCachedOdds.teamABack;
+      homeLay = prevCachedOdds.teamALay;
+      awayBack = prevCachedOdds.teamBBack;
+      awayLay = prevCachedOdds.teamBLay;
+      homeBackVol = prevCachedOdds.depthBackA || "100";
+      homeLayVol = prevCachedOdds.depthLayA || "100";
+      awayBackVol = prevCachedOdds.depthBackB || "100";
+      awayLayVol = prevCachedOdds.depthLayB || "100";
+      drawBack = prevCachedOdds.backOddsDraw || 0;
+      drawLay = prevCachedOdds.layOddsDraw || 0;
+      drawBackVol = prevCachedOdds.depthBackDraw || "0";
+      drawLayVol = prevCachedOdds.depthLayDraw || "0";
+      homeLadderBack = prevCachedOdds.matchOddsDepth?.teamABack || [];
+      homeLadderLay = prevCachedOdds.matchOddsDepth?.teamALay || [];
+      awayLadderBack = prevCachedOdds.matchOddsDepth?.teamBBack || [];
+      awayLadderLay = prevCachedOdds.matchOddsDepth?.teamBLay || [];
+      drawLadderBack = prevCachedOdds.matchOddsDepth?.drawBack || [];
+      drawLadderLay = prevCachedOdds.matchOddsDepth?.drawLay || [];
+      bestHomePrice = homeBack;
+      bestAwayPrice = awayBack;
+      usedBookie = prevCachedOdds.bookmaker || "betfair-ex";
+    } else if (!reconciledFromLiveScore && !isExchangeFeed && prevWasRealExchange && this.hasFreshExchangeQuotes(matchId, 45000)) {
       return;
     }
 
@@ -1703,9 +1817,11 @@ class OddsApiLiveService {
       statusLower.includes('lunch') ||
       statusLower.includes('tea') ||
       statusLower.includes('rain') ||
-      statusLower.includes('bad light')
+      statusLower.includes('bad light') ||
+      statusLower.includes('innings break')
     );
-    const bmMarketStatus = isAtStumps ? "SUSPENDED" : "OPEN";
+    const isBallChaloo = Boolean(isLiveNow && !isAtStumps && snapshot.exchangeBallSuspended);
+    const bmMarketStatus = (isAtStumps || isBallChaloo) ? "SUSPENDED" : "OPEN";
 
     // ─── Extract Market 278 (To Win the Coin Toss) from OddsPapi quotes ──
     let tossHomeBack = null, tossHomeLay = null, tossHomeBackVol = "100", tossHomeLayVol = "100";
@@ -1771,6 +1887,7 @@ class OddsApiLiveService {
       bookmakerDepthBackDraw: "100",
       bookmakerDepthLayDraw: "100",
       bookmakerMarketStatus: bmMarketStatus,
+      ballChaloo: isBallChaloo,
       tossBackA: tossBackA || 1.98,
       tossLayA: tossLayA || 2.02,
       tossBackB: tossBackB || 1.98,
@@ -1798,6 +1915,7 @@ class OddsApiLiveService {
       cached.backOddsDraw !== oddsPayload.backOddsDraw ||
       cached.layOddsDraw !== oddsPayload.layOddsDraw ||
       cached.bookmakerMarketStatus !== oddsPayload.bookmakerMarketStatus ||
+      Boolean(cached.ballChaloo) !== Boolean(oddsPayload.ballChaloo) ||
       JSON.stringify(cached.matchOddsDepth) !== JSON.stringify(oddsPayload.matchOddsDepth);
 
     if (!changed) {
@@ -1806,7 +1924,8 @@ class OddsApiLiveService {
           matchId,
           normalizedOdds,
           io: this.io,
-          isLive: metadata.isLive
+          isLive: metadata.isLive,
+          ballChaloo: isBallChaloo,
         });
       }
       return;
@@ -1899,6 +2018,7 @@ class OddsApiLiveService {
         runners: runnersList,
         matchOddsDepth,
         bookmakerMarketStatus: bmMarketStatus,
+        ballChaloo: isBallChaloo,
         bookmakerRunners: bmRunnersList,
         tossBackA: oddsPayload.tossBackA,
         tossLayA: oddsPayload.tossLayA,
@@ -1912,20 +2032,31 @@ class OddsApiLiveService {
         this.io.to(`match:${matchId}`).emit("market_odds_update", marketUpdatePayload);
       }
 
-      // Sync BALL CHALOO!! audio/visual cue when a live market enters SUSPENDED mid-play
-      if (
-        isLiveNow &&
-        (bmMarketStatus === "SUSPENDED" || marketUpdatePayload.marketStatus === "SUSPENDED") &&
-        (!cached || cached.bookmakerMarketStatus !== "SUSPENDED")
-      ) {
+      // Sync BALL CHALOO!! audio/visual cue & Fancy 2 suspension when a live market suspends for ball-in-play
+      const wasBallChaloo = Boolean(cached?.ballChaloo || this.isBallChalooActive(matchId));
+      const sid = String(matchId);
+      const altId = sid.startsWith("id") ? sid.replace(/^id/, "") : ("id" + sid);
+
+      if (isBallChaloo && !wasBallChaloo) {
+        const existingEntry = this.ballChalooState.get(sid) || this.ballChalooState.get(altId);
+        if (existingEntry?.timer) clearTimeout(existingEntry.timer);
+        const safetyTimer = setTimeout(() => {
+          this.clearBallChaloo(sid, { emit: true, reason: "chaloo_timeout" });
+        }, 22000);
+        const newState = { active: true, since: Date.now(), timer: safetyTimer };
+        this.ballChalooState.set(sid, newState);
+        this.ballChalooState.set(altId, newState);
+
         const chalooOvers = String(dbMatch?.score?.overs || "0").trim();
         const chalooInn = Number(dbMatch?.score?.innings) || 1;
         const chalooPayload = {
-          matchId: String(matchId),
+          matchId: sid,
+          altMatchId: altId,
           event: "BALL CHALOO!!",
-          speakText: "Ball chalo",
+          speakText: "Ball chaloo",
           audioClip: "ball-chaloo",
-          ballKey: `chaloo:inn:${chalooInn}:ov:${chalooOvers}`,
+          ballChaloo: true,
+          ballKey: `chaloo:inn:${chalooInn}:ov:${chalooOvers}:${Date.now()}`,
           overs: chalooOvers,
           innings: chalooInn,
           emittedAt: Date.now(),
@@ -1933,6 +2064,26 @@ class OddsApiLiveService {
         this.io.emit("ball_event_update", chalooPayload);
         if (this.io.to) {
           this.io.to(`match:${matchId}`).emit("ball_event_update", chalooPayload);
+        }
+      } else if (!isBallChaloo && wasBallChaloo) {
+        const existingEntry = this.ballChalooState.get(sid) || this.ballChalooState.get(altId);
+        if (existingEntry?.timer) clearTimeout(existingEntry.timer);
+        const clearedState = { active: false, since: Date.now(), timer: null };
+        this.ballChalooState.set(sid, clearedState);
+        this.ballChalooState.set(altId, clearedState);
+
+        const clearPayload = {
+          matchId: sid,
+          altMatchId: altId,
+          event: "",
+          speakText: "",
+          audioClip: "",
+          ballChaloo: false,
+          emittedAt: Date.now(),
+        };
+        this.io.emit("ball_event_update", clearPayload);
+        if (this.io.to) {
+          this.io.to(`match:${matchId}`).emit("ball_event_update", clearPayload);
         }
       }
 
@@ -1951,7 +2102,8 @@ class OddsApiLiveService {
         matchId,
         normalizedOdds,
         io: this.io,
-        isLive: metadata.isLive
+        isLive: metadata.isLive,
+        ballChaloo: isBallChaloo,
       });
 
       // Match any open bets immediately using fresh live odds payload (bypass DB writeQueue lag)
@@ -2295,6 +2447,8 @@ class OddsApiLiveService {
             bookmakerDepthBackDraw: update.bookmakerDepthBackDraw || "100",
             bookmakerDepthLayDraw: update.bookmakerDepthLayDraw || "100",
             bookmakerMarketStatus: update.bookmakerMarketStatus || "OPEN",
+            ballChaloo: Boolean(update.ballChaloo),
+            ballChalooAt: update.ballChaloo ? update.updatedAt : null,
             tossBackA: update.tossBackA || 1.98,
             tossLayA: update.tossLayA || 2.02,
             tossBackB: update.tossBackB || 1.98,
