@@ -196,6 +196,56 @@ class OddsApiLiveService {
     // Live "BALL CHALOO!!" (bowler ready / exchange ball-in-play suspension) state per matchId
     this.ballChalooState = new Map();
     this.lastUnchangedFancyAt = new Map();
+
+    // High-frequency WS flood guards & zero-latency serialization
+    this.dbMatchCache = new Map();       // matchId -> { doc, fetchedAt }
+    this.eventQueues = new Map();        // eventId -> Promise chain
+    this.lastDepthEmitAt = new Map();    // matchId -> timestamp of last depth-only emit
+    this.lastFancyTriggerAt = new Map(); // matchId -> timestamp of last Fancy recalc on price change
+    this.lastOpenBetMatchAt = new Map(); // matchId -> timestamp of last in-tick open-bet check
+    this.apiKeyInvalid = false;
+    this.apiKeyError = null;
+  }
+
+  _enqueueEventTask(eventId, fn) {
+    const key = String(eventId || 'default');
+    const prev = this.eventQueues.get(key) || Promise.resolve();
+    const next = prev
+      .then(() => fn())
+      .catch((err) => {
+        console.warn(`[OddsApiLive] Event queue task error (${key}):`, err?.message || err);
+      });
+    const tracked = next.finally(() => {
+      if (this.eventQueues.get(key) === tracked) {
+        this.eventQueues.delete(key);
+      }
+    });
+    this.eventQueues.set(key, tracked);
+    return tracked;
+  }
+
+  async _getCachedDbMatch(matchId) {
+    const sid = String(matchId || '');
+    if (!sid) return null;
+    const now = Date.now();
+    const cached = this.dbMatchCache.get(sid);
+    if (cached && now - cached.fetchedAt < 5000) {
+      return cached.doc;
+    }
+    if (Match.db?.readyState !== 1 && !Object.prototype.hasOwnProperty.call(Match, 'findOne')) {
+      return null;
+    }
+    try {
+      const doc = await Match.findOne({ matchId: sid }).lean();
+      this.dbMatchCache.set(sid, { doc: doc || null, fetchedAt: now });
+      if (this.dbMatchCache.size > 200) {
+        const oldest = this.dbMatchCache.keys().next().value;
+        this.dbMatchCache.delete(oldest);
+      }
+      return doc || null;
+    } catch (_) {
+      return cached?.doc || null;
+    }
   }
 
   isBallChalooActive(matchId) {
@@ -370,10 +420,11 @@ class OddsApiLiveService {
   scheduleReconnect() {
     if (this.reconnectTimer) return;
 
-    const delay = Math.min(
+    const baseDelay = Math.min(
       Math.pow(2, this.reconnectAttempts) * 1000,
       this.maxReconnectDelay,
     );
+    const delay = this.apiKeyInvalid ? Math.max(baseDelay, 60000) : baseDelay;
     this.reconnectAttempts++;
 
     console.log(
@@ -390,8 +441,23 @@ class OddsApiLiveService {
     if (msg.serverEpoch) this.lastSeq = msg.serverEpoch;
 
     // 1. Handle system message types
+    if (msg.type === "error") {
+      const errMsg = String(msg.message || msg.error || "Unknown WebSocket error");
+      if (msg.error === "login_failed" || /apikey|api key|inactive|unauthorized/i.test(errMsg)) {
+        if (!this.apiKeyInvalid) {
+          console.error(`[OddsApiLive] ❌ WebSocket auth rejected: ${errMsg}`);
+        }
+        this.apiKeyInvalid = true;
+        this.apiKeyError = errMsg;
+      } else {
+        console.warn(`[OddsApiLive] ⚠️ WebSocket server error: ${errMsg}`);
+      }
+      return;
+    }
     if (msg.type === "login_ok") {
       this.reconnectAttempts = 0;
+      this.apiKeyInvalid = false;
+      this.apiKeyError = null;
       console.log(
         "[OddsApiLive] ✅ Received login_ok. Triggering bootstrap...",
       );
@@ -989,17 +1055,17 @@ class OddsApiLiveService {
       );
     }
 
-    await this.processOddsForEvent(msg.payload || msg);
+    await this._enqueueEventTask(eventId, () => this.processOddsForEvent(msg.payload || msg));
 
     // WS UPDATE packets often arrive one runner/outcome at a time; seed full REST snapshot on first WS event
-    if (!this.wsSeededEvents.has(eventId)) {
+    if (!this.wsSeededEvents.has(eventId) && !this.apiKeyInvalid) {
       this.wsSeededEvents.add(eventId);
       oddsApiRest.getFixtureOdds(eventId, BOOKMAKERS)
         .then(async (oddsData) => {
           if (!oddsData) return;
           const dataArray = Array.isArray(oddsData) ? oddsData : [oddsData];
           for (const odd of dataArray) {
-            await this.processOddsForEvent(odd, { isFullSnapshot: true });
+            await this._enqueueEventTask(eventId, () => this.processOddsForEvent(odd, { isFullSnapshot: true }));
           }
         })
         .catch(() => {});
@@ -1384,8 +1450,8 @@ class OddsApiLiveService {
     // clear soft-bookie capped quotes so the exchange-calibrated probability engine computes 100..1000 cleanly.
     if (isLiveNow && bestHomePrice > 0 && bestAwayPrice > 0 && !isExchangeFeed && usedBookie !== 'synthetic-implied') {
       try {
-        if (!dbMatch && Match.db?.readyState === 1) {
-          dbMatch = await Match.findOne({ matchId });
+        if (!dbMatch) {
+          dbMatch = await this._getCachedDbMatch(matchId);
         }
         if (dbMatch && !dbMatch.isTestMatch) {
           const scoreProviderManager = require('./scoreProviderManager');
@@ -1456,10 +1522,8 @@ class OddsApiLiveService {
 
     // If no exchange/bookmaker odds found, check if DB has genuinely fresh/break exchange odds
     if (bestHomePrice === 0 || bestAwayPrice === 0) {
-      if (!dbMatch && Match.db?.readyState === 1) {
-        try {
-          dbMatch = await Match.findOne({ matchId });
-        } catch (e) {}
+      if (!dbMatch) {
+        dbMatch = await this._getCachedDbMatch(matchId);
       }
 
       const rawStText = String(dbMatch?.score?.statusText || metadata?.statusText || '').toLowerCase();
@@ -1719,8 +1783,8 @@ class OddsApiLiveService {
         needsSwap = this.swapCache.get(matchId);
       } else {
         try {
-          if (!dbMatch && (Match.db?.readyState === 1 || Object.prototype.hasOwnProperty.call(Match, 'findOne'))) {
-            dbMatch = await Match.findOne({ matchId });
+          if (!dbMatch) {
+            dbMatch = await this._getCachedDbMatch(matchId);
           }
           if (dbMatch) {
             const dbTeamA = this.normalize(dbMatch.teamA);
@@ -1905,26 +1969,41 @@ class OddsApiLiveService {
     };
 
     const cached = this.oddsCache.get(matchId);
-    const changed =
+    const ballChalooChanged = Boolean(cached?.ballChaloo) !== Boolean(oddsPayload.ballChaloo);
+    const corePriceChanged =
       !cached ||
       cached.teamABack !== oddsPayload.teamABack ||
       cached.teamALay !== oddsPayload.teamALay ||
       cached.teamBBack !== oddsPayload.teamBBack ||
       cached.teamBLay !== oddsPayload.teamBLay ||
-      cached.depthBackA !== oddsPayload.depthBackA ||
-      cached.depthLayA !== oddsPayload.depthLayA ||
       cached.backOddsDraw !== oddsPayload.backOddsDraw ||
       cached.layOddsDraw !== oddsPayload.layOddsDraw ||
+      cached.bookmakerBackA !== oddsPayload.bookmakerBackA ||
+      cached.bookmakerLayA !== oddsPayload.bookmakerLayA ||
+      cached.bookmakerBackB !== oddsPayload.bookmakerBackB ||
+      cached.bookmakerLayB !== oddsPayload.bookmakerLayB ||
       cached.bookmakerMarketStatus !== oddsPayload.bookmakerMarketStatus ||
-      Boolean(cached.ballChaloo) !== Boolean(oddsPayload.ballChaloo) ||
-      JSON.stringify(cached.matchOddsDepth) !== JSON.stringify(oddsPayload.matchOddsDepth);
+      ballChalooChanged;
+
+    const nowMs = Date.now();
+    const prevDepthEmitAt = this.lastDepthEmitAt.get(String(matchId)) || 0;
+    const depthChanged =
+      !corePriceChanged &&
+      (
+        cached.depthBackA !== oddsPayload.depthBackA ||
+        cached.depthLayA !== oddsPayload.depthLayA ||
+        cached.depthBackB !== oddsPayload.depthBackB ||
+        cached.depthLayB !== oddsPayload.depthLayB ||
+        JSON.stringify(cached.matchOddsDepth) !== JSON.stringify(oddsPayload.matchOddsDepth)
+      );
+    const shouldEmitDepth = depthChanged && (nowMs - prevDepthEmitAt >= 400);
+    const changed = corePriceChanged || shouldEmitDepth;
 
     if (!changed) {
       if (hasSideQuotes || metadata.isLive) {
-        const nowTick = Date.now();
         const prevTick = this.lastUnchangedFancyAt.get(String(matchId)) || 0;
-        if (nowTick - prevTick >= 3000) {
-          this.lastUnchangedFancyAt.set(String(matchId), nowTick);
+        if (nowMs - prevTick >= 3000) {
+          this.lastUnchangedFancyAt.set(String(matchId), nowMs);
           fancyMarketsService.processLiveMarkets({
             matchId,
             normalizedOdds,
@@ -1937,6 +2016,9 @@ class OddsApiLiveService {
       return;
     }
 
+    if (corePriceChanged || shouldEmitDepth) {
+      this.lastDepthEmitAt.set(String(matchId), nowMs);
+    }
     this.oddsCache.set(matchId, oddsPayload);
 
     // ✅ AUTO-RECOVERY: Cancel any pending soft-delete grace timer for this event
@@ -2034,9 +2116,6 @@ class OddsApiLiveService {
       };
 
       this.io.emit("market_odds_update", marketUpdatePayload);
-      if (this.io.to) {
-        this.io.to(`match:${matchId}`).emit("market_odds_update", marketUpdatePayload);
-      }
 
       // Sync BALL CHALOO!! audio/visual cue & Fancy 2 suspension when a live market suspends for ball-in-play
       const wasBallChaloo = Boolean(cached?.ballChaloo || this.isBallChalooActive(matchId));
@@ -2068,9 +2147,6 @@ class OddsApiLiveService {
           emittedAt: Date.now(),
         };
         this.io.emit("ball_event_update", chalooPayload);
-        if (this.io.to) {
-          this.io.to(`match:${matchId}`).emit("ball_event_update", chalooPayload);
-        }
       } else if (!isBallChaloo && wasBallChaloo) {
         const existingEntry = this.ballChalooState.get(sid) || this.ballChalooState.get(altId);
         if (existingEntry?.timer) clearTimeout(existingEntry.timer);
@@ -2088,40 +2164,50 @@ class OddsApiLiveService {
           emittedAt: Date.now(),
         };
         this.io.emit("ball_event_update", clearPayload);
-        if (this.io.to) {
-          this.io.to(`match:${matchId}`).emit("ball_event_update", clearPayload);
-        }
       }
 
       // ⚡ Fast Upstash Redis Cache for Market Odds
       try {
         const redisCache = require('./upstashRedisCache');
-        redisCache.setOdds(String(matchId), marketUpdatePayload, 60000).catch(() => {});
-        redisCache.setOdds(String(matchId).toLowerCase(), marketUpdatePayload, 60000).catch(() => {});
-        const altId = String(matchId).startsWith('id') ? String(matchId).replace(/^id/, '') : ('id' + String(matchId));
+        redisCache.setOdds(sid, marketUpdatePayload, 60000).catch(() => {});
+        redisCache.setOdds(sid.toLowerCase(), marketUpdatePayload, 60000).catch(() => {});
         redisCache.setOdds(altId, marketUpdatePayload, 60000).catch(() => {});
         redisCache.setOdds(altId.toLowerCase(), marketUpdatePayload, 60000).catch(() => {});
+        if (corePriceChanged) {
+          redisCache.del(`bpx:match:${sid}`).catch(() => {});
+          redisCache.del(`bpx:match:${sid.toLowerCase()}`).catch(() => {});
+          redisCache.del(`bpx:match:${altId}`).catch(() => {});
+        }
       } catch (rErr) {}
 
       // Seamlessly trigger real-time Tied Match, Fancy 2, Figure, and Even-Odd markets update
-      fancyMarketsService.processLiveMarkets({
-        matchId,
-        normalizedOdds,
-        io: this.io,
-        isLive: metadata.isLive,
-        ballChaloo: isBallChaloo,
-      });
-
-      // Match any open bets immediately using fresh live odds payload (bypass DB writeQueue lag)
-      try {
-        const { checkAndMatchOpenBets } = require('./openBetMatcher');
-        checkAndMatchOpenBets(
+      // Instant on BALL CHALOO!! toggles; throttled to >=1000ms on rapid WS ticks to keep event loop fast
+      const prevFancyAt = this.lastFancyTriggerAt.get(sid) || 0;
+      if (ballChalooChanged || nowMs - prevFancyAt >= 1000) {
+        this.lastFancyTriggerAt.set(sid, nowMs);
+        fancyMarketsService.processLiveMarkets({
           matchId,
-          this.io,
-          { ...oddsPayload, teamA: dbTeamAName, teamB: dbTeamBName, matchId },
-          { bypassThrottle: true }
-        ).catch(() => {});
-      } catch (err) { }
+          normalizedOdds,
+          io: this.io,
+          isLive: metadata.isLive,
+          ballChaloo: isBallChaloo,
+        });
+      }
+
+      // Match any open bets immediately when core prices change (throttled >=500ms)
+      const prevOpenMatchAt = this.lastOpenBetMatchAt.get(sid) || 0;
+      if (corePriceChanged && nowMs - prevOpenMatchAt >= 500) {
+        this.lastOpenBetMatchAt.set(sid, nowMs);
+        try {
+          const { checkAndMatchOpenBets } = require('./openBetMatcher');
+          checkAndMatchOpenBets(
+            matchId,
+            this.io,
+            { ...oddsPayload, teamA: dbTeamAName, teamB: dbTeamBName, matchId },
+            { bypassThrottle: true }
+          ).catch(() => {});
+        } catch (err) { }
+      }
     }
 
     this.writeQueue.set(matchId, {
@@ -2477,6 +2563,15 @@ class OddsApiLiveService {
       if (marketOddsOps.length > 0) await MarketOdds.bulkWrite(marketOddsOps);
       if (oddsMarketOps.length > 0) await OddsMarket.bulkWrite(oddsMarketOps);
       if (matchOps.length > 0) await Match.bulkWrite(matchOps);
+      const redisCache = require('./upstashRedisCache');
+      for (const update of updates) {
+        const sid = String(update.matchId || '');
+        if (!sid) continue;
+        const altId = sid.startsWith('id') ? sid.replace(/^id/, '') : ('id' + sid);
+        redisCache.del(`bpx:match:${sid}`).catch(() => {});
+        redisCache.del(`bpx:match:${sid.toLowerCase()}`).catch(() => {});
+        redisCache.del(`bpx:match:${altId}`).catch(() => {});
+      }
     } catch (err) {
       console.error("[OddsApiLive] Bulk write error:", err.message);
     }
@@ -2597,7 +2692,8 @@ class OddsApiLiveService {
 
   async pollLinkedFixtures() {
     try {
-      const liveMatches = await Match.find({ status: "live" });
+      if (this.apiKeyInvalid) return;
+      const liveMatches = await Match.find({ status: "live" }).select("matchId oddsApiEventId").lean();
       if (liveMatches.length === 0) return;
 
       // Ensure every live match with oddsApiEventId or matching unlinked live doc is linked immediately
@@ -2659,10 +2755,14 @@ class OddsApiLiveService {
             );
             const dataArray = Array.isArray(oddsData) ? oddsData : [oddsData];
             for (const odd of dataArray) {
-              await this.processOddsForEvent(odd, { isFullSnapshot: true });
+              await this._enqueueEventTask(eventId, () => this.processOddsForEvent(odd, { isFullSnapshot: true }));
             }
           }
         } catch (err) {
+          if (err?.response?.status === 401 || /invalid_api_key|invalid apiKey/i.test(String(err?.response?.data?.message || err?.message || ''))) {
+            this.apiKeyInvalid = true;
+            this.apiKeyError = err?.response?.data?.message || err.message;
+          }
           console.error(
             `[OddsApiLive] ❌ REST live poll failed for event ${eventId}:`,
             err.message,
