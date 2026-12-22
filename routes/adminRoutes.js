@@ -520,7 +520,7 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
     }
 
     // Compute BOTH betting (isDailyReport=true) and settlement (isDailyReport=false) sheets in ONE DB round-trip
-    const targetDescendants = await getAllDescendants(targetParent._id, '_id username role share parentId status');
+    const targetDescendants = await getAllDescendants(targetParent._id, '_id username role share parentId status walletBalance credit');
     const targetAllowedUsernames = [targetParent.username, ...targetDescendants.map(d => d.username)];
     const allSheetTypes = ['COMMISSION_SHARE', 'PLATFORM_COMMISSION', 'BOOK_SHARE', 'SETTLEMENT', 'CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'LOAD_BALANCE', 'WITHDRAW'];
     const allTargetTxs = await Transaction.find({
@@ -534,7 +534,7 @@ router.get('/downline', auth, isAuthorized, async (req, res) => {
 
     const [targetParentBettingSheet, targetParentSettlementSheet] = await Promise.all([
       generateFinalSheet(targetParent, bettingOnlyTxs, true, { allUsersInDb: targetDescendants }),
-      generateFinalSheet(targetParent, allTargetTxs, false, { allUsersInDb: targetDescendants })
+      generateFinalSheet(targetParent, allTargetTxs, false, { allUsersInDb: targetDescendants, bettorExposureMap })
     ]);
 
     const bettingPlMap = extractPlMapFromFinalSheet(targetParentBettingSheet);

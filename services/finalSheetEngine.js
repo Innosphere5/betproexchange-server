@@ -10,7 +10,9 @@ const User = require('../models/User');
 async function generateFinalSheet(currentUser, txs, isDailyReport = false, preloaded = null) {
   const PLATFORM_FEE_RATE = 0.015; // 1.5% platform fee
 
-  const USER_PROJECTION = '_id username role share parentId status';
+  const USER_PROJECTION = '_id username role share parentId status walletBalance credit';
+  const bettorExposureMap = preloaded?.bettorExposureMap || {};
+  const isDateFiltered = Boolean(preloaded?.isDateFiltered);
   let allUsersInDb = Array.isArray(preloaded?.allUsersInDb) ? preloaded.allUsersInDb : null;
   let uniqueUsersInDb = Array.isArray(preloaded?.uniqueUsersInDb) ? preloaded.uniqueUsersInDb : null;
 
@@ -413,6 +415,7 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
           if (aPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, aPortion, 'admin');
           if (adminParentPortion > 0) addEntry(otherSide, parentName, parentName, adminParentPortion, 'superadmin');
         } else {
+          addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
           if (aPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, aPortion, 'admin');
           if (adminParentPortion > 0) addEntry(otherSide, parentName, parentName, adminParentPortion, 'superadmin');
         }
@@ -450,6 +453,7 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
           if (saPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
           if (bookPortion > 0) addEntry(otherSide, 'BOOK', 'BOOK', bookPortion, 'book');
         } else {
+          addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
           if (saPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
           if (bookPortion > 0) addEntry(otherSide, 'BOOK', 'BOOK', bookPortion, 'book');
         }
@@ -535,8 +539,11 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
   const finalRed = [];
   let calculatedTotalGreen = 0;
   let calculatedTotalRed = 0;
+  let cashReconcileDelta = 0;
 
   for (const id of allAccountIds) {
+    if (id === 'cash') continue;
+
     const greenEntry = greenTotalsMap[id];
     const redEntry = redTotalsMap[id];
 
@@ -544,7 +551,31 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
     const redAmt = redEntry ? redEntry.amount : 0;
 
     const diff = greenAmt - redAmt;
-    const roundedDiff = Math.round(diff * 100) / 100;
+    let roundedDiff = Math.round(diff * 100) / 100;
+
+    // Pipeline invariant: in the full Final Sheet, if a direct child bettor's Client (P/L) is 0,
+    // their Final Sheet balance must also be 0. Offset any historical ledger mismatch against cash
+    // so double-entry totals (totalGreen === totalRed) remain balanced.
+    if (!isDailyReport && !isDateFiltered && roundedDiff !== 0) {
+      const uDoc = userMap[id];
+      const isDirectChildBettor = uDoc &&
+        uDoc.role === 'user' &&
+        uDoc.parentId &&
+        uDoc.parentId.toString() === currentUser._id.toString();
+      const hasLiveWalletFields = uDoc &&
+        typeof uDoc.walletBalance === 'number' && Number.isFinite(uDoc.walletBalance) &&
+        typeof uDoc.credit === 'number' && Number.isFinite(uDoc.credit);
+
+      if (isDirectChildBettor && hasLiveWalletFields) {
+        const activeExp = Number(bettorExposureMap[id] || 0);
+        const grossWallet = uDoc.walletBalance + activeExp;
+        const bettorClientPL = Math.round((grossWallet - uDoc.credit) * 100) / 100;
+        if (bettorClientPL === 0) {
+          cashReconcileDelta += roundedDiff;
+          roundedDiff = 0;
+        }
+      }
+    }
 
     if (roundedDiff > 0) {
       const baseEntry = greenEntry || redEntry;
@@ -557,9 +588,9 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
     } else {
       if (!isDailyReport) {
         const baseEntry = greenEntry || redEntry;
-        if (baseEntry && baseEntry.accountId !== 'cash' && baseEntry.accountId !== 'BOOK') {
+        if (baseEntry && baseEntry.accountId !== 'BOOK') {
           finalGreen.push({ ...baseEntry, amount: 0 });
-        } else if (id !== 'cash' && id !== 'BOOK' && id !== currentUser.username) {
+        } else if (id !== 'BOOK' && id !== currentUser.username) {
           const uDoc = userMap[id];
           const uRole = uDoc ? uDoc.role : 'user';
           let parentName = null;
@@ -576,6 +607,24 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
           });
         }
       }
+    }
+  }
+
+  // Finalize cash entry after all non-cash accounts (including any zero-Client-PL reconciliation delta)
+  if (allAccountIds.has('cash') || cashReconcileDelta !== 0) {
+    const cashGreenEntry = greenTotalsMap['cash'];
+    const cashRedEntry = redTotalsMap['cash'];
+    const cashGreenAmt = cashGreenEntry ? cashGreenEntry.amount : 0;
+    const cashRedAmt = cashRedEntry ? cashRedEntry.amount : 0;
+    const cashRoundedDiff = Math.round(((cashGreenAmt - cashRedAmt) + cashReconcileDelta) * 100) / 100;
+    const cashBase = cashGreenEntry || cashRedEntry || { accountId: 'cash', accountName: 'cash', role: 'cash' };
+
+    if (cashRoundedDiff > 0) {
+      finalGreen.push({ ...cashBase, amount: cashRoundedDiff });
+      calculatedTotalGreen += cashRoundedDiff;
+    } else if (cashRoundedDiff < 0) {
+      finalRed.push({ ...cashBase, amount: Math.abs(cashRoundedDiff) });
+      calculatedTotalRed += Math.abs(cashRoundedDiff);
     }
   }
 

@@ -139,13 +139,27 @@ router.post('/change-password', auth, async (req, res) => {
 // Save Settings
 router.post('/settings', auth, async (req, res) => {
   try {
-    const { settings } = req.body || {};
+    const raw = (req.body && req.body.settings) || {};
+    const settingKeys = ['stake1', 'stake2', 'stake3', 'stake4', 'plus1', 'plus2', 'plus3', 'plus4'];
+    const defaults = {
+      stake1: 2000, stake2: 5000, stake3: 10000, stake4: 25000,
+      plus1: 1000, plus2: 5000, plus3: 10000, plus4: 25000,
+    };
+    const sanitizedSettings = {};
+    for (const key of settingKeys) {
+      const val = Number(raw[key]);
+      sanitizedSettings[key] = Number.isFinite(val) && val >= 0 ? Math.round(val) : defaults[key];
+    }
+
     const user = await User.findOneAndUpdate(
       { username: req.user.userId },
-      { $set: { settings: settings } },
+      { $set: { settings: sanitizedSettings } },
       { new: true }
     );
-    res.json({ success: true, settings: user?.settings });
+    if (user) {
+      authCacheService.cacheUserAuth(user).catch(() => {});
+    }
+    res.json({ success: true, settings: user?.settings || sanitizedSettings });
   } catch (err) {
     res.status(500).json({ error: 'Server error' });
   }

@@ -1,11 +1,14 @@
 'use strict';
 
+const Bet = require('../models/Bet');
+const Match = require('../models/Match');
 const User = require('../models/User');
 const Transaction = require('../models/Transaction');
 const redisCache = require('./upstashRedisCache');
 const userCreationPipeline = require('./userCreationPipeline');
 const { generateFinalSheet } = require('./finalSheetEngine');
 const { getAllDescendants } = require('./hierarchyHelper');
+const { getExposureGroup, computeGroupExposure } = require('./exposureEngine');
 
 const REPORT_TYPES = [
   'COMMISSION_SHARE',
@@ -30,7 +33,7 @@ function buildReportKey(kind, username, params = {}) {
     params.month ||
     params.year ||
     (params.startDate && params.endDate ? `${params.startDate}_${params.endDate}` : 'default');
-  return `${userKey}:${kind}:${reportType}:${dateKey}`;
+  return `v2:${userKey}:${kind}:${reportType}:${dateKey}`;
 }
 
 function buildFinalSheetDateFilter(params = {}) {
@@ -109,6 +112,59 @@ async function buildSharesMap(txs, descendants = []) {
   return sharesMap;
 }
 
+async function computeDirectBettorExposureMap(currentUser, descendants) {
+  const directBettors = (descendants || [])
+    .filter((u) => u && u.role === 'user' && u.parentId && u.parentId.toString() === currentUser._id.toString())
+    .map((u) => u.username)
+    .filter(Boolean);
+
+  const bettorExposureMap = {};
+  if (directBettors.length === 0) return bettorExposureMap;
+
+  const activeBets = await Bet.find({
+    userId: { $in: directBettors },
+    status: { $in: ['MATCHED', 'matched', 'pending', 'OPEN', 'open', 'unmatched'] },
+  }).lean();
+  if (activeBets.length === 0) return bettorExposureMap;
+
+  const activeMatchIds = [...new Set(activeBets.map((b) => b.matchId).filter(Boolean))];
+  const matchDocs = activeMatchIds.length > 0
+    ? await Match.find({ matchId: { $in: activeMatchIds } })
+        .select('matchId teamA teamB isTestMatch backOddsDraw bookmakerBackDraw')
+        .lean()
+    : [];
+  const matchMap = {};
+  for (const m of matchDocs) matchMap[String(m.matchId)] = m;
+
+  const byUserGroups = {};
+  const openLockedByUser = {};
+  for (const b of activeBets) {
+    const uname = b.userId;
+    const stLower = String(b.status || '').toLowerCase();
+    if (stLower === 'open' || stLower === 'unmatched') {
+      openLockedByUser[uname] = (openLockedByUser[uname] || 0) + Math.max(0, Number(b.lockedAmount || 0));
+    } else {
+      const mDoc = matchMap[String(b.matchId)] || null;
+      const grp = b.exposureGroup || getExposureGroup(b.matchId, b.marketType, b.runner, mDoc);
+      const fullKey = `${b.matchId}::${grp}`;
+      if (!byUserGroups[uname]) byUserGroups[uname] = {};
+      if (!byUserGroups[uname][fullKey]) byUserGroups[uname][fullKey] = { grp, mDoc, bets: [] };
+      byUserGroups[uname][fullKey].bets.push(b);
+    }
+  }
+
+  for (const uname of directBettors) {
+    let totalExp = openLockedByUser[uname] || 0;
+    const userGroups = byUserGroups[uname] || {};
+    for (const entry of Object.values(userGroups)) {
+      totalExp += computeGroupExposure(entry.bets, entry.grp, entry.mDoc);
+    }
+    bettorExposureMap[uname] = Math.round(totalExp * 100) / 100;
+  }
+
+  return bettorExposureMap;
+}
+
 async function getCachedFinalSheet(currentUser, params = {}, options = {}) {
   const key = buildReportKey('final-sheet', currentUser.username, params);
   if (!options.forceRefresh) {
@@ -116,7 +172,7 @@ async function getCachedFinalSheet(currentUser, params = {}, options = {}) {
     if (cached) return { ...cached, fromCache: true };
   }
 
-  const descendants = await getAllDescendants(currentUser._id, '_id username role share parentId status');
+  const descendants = await getAllDescendants(currentUser._id, '_id username role share parentId status walletBalance credit');
   const allowedUsernames = [currentUser.username, ...descendants.map((d) => d.username)];
   const query = {
     $or: [
@@ -128,9 +184,16 @@ async function getCachedFinalSheet(currentUser, params = {}, options = {}) {
   const dateFilter = buildFinalSheetDateFilter(params);
   if (dateFilter) query.createdAt = dateFilter;
 
-  const txs = await Transaction.find(query).sort({ createdAt: -1 }).lean();
+  const [txs, bettorExposureMap] = await Promise.all([
+    Transaction.find(query).sort({ createdAt: -1 }).lean(),
+    dateFilter ? Promise.resolve({}) : computeDirectBettorExposureMap(currentUser, descendants),
+  ]);
   const [finalSheetData, sharesMap] = await Promise.all([
-    generateFinalSheet(currentUser, txs, false, { allUsersInDb: descendants }),
+    generateFinalSheet(currentUser, txs, false, {
+      allUsersInDb: descendants,
+      bettorExposureMap,
+      isDateFiltered: Boolean(dateFilter),
+    }),
     buildSharesMap(txs, descendants),
   ]);
 
