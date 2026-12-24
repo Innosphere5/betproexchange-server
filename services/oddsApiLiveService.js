@@ -69,6 +69,47 @@ function computeBookmakerOdds({
   const dB = Number(drawBack) || 0;
   const dL = Number(drawLay) || 0;
 
+  if (!isTestMatch) {
+    // BPExch.live winning-stage extreme favourite handling:
+    // When a team is at overwhelming winning probability (Match Odds floor 1.01 with empty Back,
+    // or underdog at 1000 ceiling with empty Lay):
+    //   - Favourite Bookmaker: Back = null (blank), Lay = 1.005
+    //   - Underdog  Bookmaker: Back = 201 (1 / (1 - 1/1.005)), Lay = null (blank)
+    const aOneSidedFloor = aB <= 0 && aL > 1 && aL <= 1.01;
+    const bOneSidedFloor = bB <= 0 && bL > 1 && bL <= 1.01;
+    const aOneSidedCeil = aB >= 1000 && bL <= 0;
+    const bOneSidedCeil = bB >= 1000 && aL <= 0;
+    const aExtremeFav =
+      aOneSidedFloor ||
+      (bB >= 1000 && bL <= 0 && aL > 1 && aL <= 1.02) ||
+      (aB > 1 && aB <= 1.01 && (!aL || aL <= 1.02));
+    const bExtremeFav =
+      bOneSidedFloor ||
+      (aB >= 1000 && aL <= 0 && bL > 1 && bL <= 1.02) ||
+      (bB > 1 && bB <= 1.01 && (!bL || bL <= 1.02));
+
+    if (aExtremeFav && !bExtremeFav) {
+      return {
+        bmBackA: null,
+        bmLayA: 1.005,
+        bmBackB: 201,
+        bmLayB: null,
+        bmBackDraw: null,
+        bmLayDraw: null,
+      };
+    }
+    if (bExtremeFav && !aExtremeFav) {
+      return {
+        bmBackA: 201,
+        bmLayA: null,
+        bmBackB: null,
+        bmLayB: 1.005,
+        bmBackDraw: null,
+        bmLayDraw: null,
+      };
+    }
+  }
+
   if (!isTestMatch && aB > 1 && bB > 1) {
     const isAFav = aB <= bB;
     const favBack = isAFav ? aB : bB;
@@ -79,11 +120,18 @@ function computeBookmakerOdds({
     if (favBack >= 100) {
       bmFavBack = snapToBetfairTick(favBack);
       bmFavLay = bmFavBack >= 1000
-        ? 1000
+        ? null
         : snapToBetfairTick(Math.min(1000, bmFavBack + tickForPrice(bmFavBack)));
     } else if (favBack <= 1.01) {
-      bmFavBack = 1.01;
-      bmFavLay = Math.max(1.02, roundFav(favLay || 1.02));
+      // Extreme favourite at 1.01 floor: BPExch hides Back & offers only Lay 1.005 vs Underdog Back 201
+      return {
+        bmBackA: isAFav ? null : 201,
+        bmLayA: isAFav ? 1.005 : null,
+        bmBackB: isAFav ? 201 : null,
+        bmLayB: isAFav ? null : 1.005,
+        bmBackDraw: null,
+        bmLayDraw: null,
+      };
     } else if (favBack < 1.20) {
       const effLay = favLay > favBack ? favLay : Number((favBack + 0.01).toFixed(2));
       if (effLay - favBack <= 0.025) {
@@ -100,14 +148,14 @@ function computeBookmakerOdds({
       bmFavLay = Number(Math.min(1000, effLay).toFixed(2));
     }
 
-    const pFavLay = 1 / Math.max(1.005, bmFavLay);
-    const pFavBack = 1 / Math.max(1.005, bmFavBack);
-    const rawDogBack = pFavLay < 0.999 ? 1 / Math.max(0.001, 1 - pFavLay) : 1000;
-    const rawDogLay = pFavBack < 0.999 ? 1 / Math.max(0.001, 1 - pFavBack) : 1000;
-    const bmDogBack = roundDog(rawDogBack);
-    const minDogStep = bmDogBack >= 100 ? tickForPrice(bmDogBack) : 0.01;
-    let bmDogLay = roundDog(rawDogLay);
-    if (bmDogBack && bmDogBack < 1000 && (!bmDogLay || bmDogLay <= bmDogBack)) {
+    const pFavLay = bmFavLay ? 1 / Math.max(1.005, bmFavLay) : 0;
+    const pFavBack = bmFavBack ? 1 / Math.max(1.005, bmFavBack) : 0;
+    const rawDogBack = bmFavLay ? (pFavLay < 0.999 ? 1 / Math.max(0.001, 1 - pFavLay) : 1000) : null;
+    const rawDogLay = bmFavBack ? (pFavBack < 0.999 ? 1 / Math.max(0.001, 1 - pFavBack) : 1000) : null;
+    const bmDogBack = rawDogBack ? roundDog(rawDogBack) : null;
+    const minDogStep = bmDogBack && bmDogBack >= 100 ? tickForPrice(bmDogBack) : 0.01;
+    let bmDogLay = rawDogLay ? roundDog(rawDogLay) : null;
+    if (bmDogBack && bmDogBack < 1000 && bmDogLay && bmDogLay <= bmDogBack) {
       bmDogLay = roundDog(Math.min(1000, bmDogBack + minDogStep));
     }
 
@@ -122,10 +170,11 @@ function computeBookmakerOdds({
   }
 
   // Fallback / 3-way Test match runner pricing
-  const singleBack = (px) => (!px ? null : (px >= 100 ? snapToBetfairTick(px) : roundFav(px)));
+  const singleBack = (px) => (!px || px <= 1.01 ? null : (px >= 100 ? snapToBetfairTick(px) : roundFav(px)));
   const singleLay = (bPx, lPx) => {
+    if (lPx && lPx <= 1.01 && (!bPx || bPx <= 1.01)) return 1.01;
     if (!bPx) return null;
-    if (bPx >= 1000) return 1000;
+    if (bPx >= 1000) return null;
     if (bPx >= 100) return snapToBetfairTick(Math.min(1000, bPx + tickForPrice(bPx)));
     if (bPx <= 1.02) return 1.02;
     const base = lPx ? Math.max(lPx, bPx + 0.01) : (bPx + 0.02);
@@ -137,7 +186,7 @@ function computeBookmakerOdds({
   const bmBackB = singleBack(bB);
   const bmLayB = singleLay(bmBackB, bL);
   const bmBackDraw = isTestMatch && dB ? singleBack(dB) : null;
-  const bmLayDraw = isTestMatch && bmBackDraw ? singleLay(bmBackDraw, dL) : null;
+  const bmLayDraw = isTestMatch && (bmBackDraw || dL) ? singleLay(bmBackDraw, dL) : null;
 
   return { bmBackA, bmLayA, bmBackB, bmLayB, bmBackDraw, bmLayDraw };
 }
@@ -236,7 +285,8 @@ class OddsApiLiveService {
       return null;
     }
     try {
-      const doc = await Match.findOne({ matchId: sid }).lean();
+      const q = Match.findOne({ matchId: sid });
+      const doc = q && typeof q.lean === 'function' ? await q.lean() : await q;
       this.dbMatchCache.set(sid, { doc: doc || null, fetchedAt: now });
       if (this.dbMatchCache.size > 200) {
         const oldest = this.dbMatchCache.keys().next().value;
@@ -1292,18 +1342,51 @@ class OddsApiLiveService {
             const q1 = allRaw271[1];
             const d0 = extractRunnerDepthFromQuote(q0, true, "100");
             const d1 = extractRunnerDepthFromQuote(q1, true, "100");
-            if (d0.back > 1 && d0.back <= 1.15 && (!d1.back || d1.back <= 1)) {
-              const pFav = 1 / d0.back;
-              const compProb = Math.max(0.001, (1 - pFav) * (d0.back <= 1.02 ? 0.25 : 0.65));
-              const compPx = snapToBetfairTick(1 / compProb);
+            const d0HasAny = d0.back > 1 || d0.lay > 1;
+            const d1HasAny = d1.back > 1 || d1.lay > 1;
+            if (d0.back <= 0 && d0.lay > 1 && d0.lay <= 1.01 && !d1HasAny) {
+              // Winning stage floor on q0: Back empty, Lay 1.01 vs underdog Back 1000, Lay empty
               homeOutcome = q0;
-              awayOutcome = { ...q1, price: compPx, meta: { availableToBack: [{ price: compPx, size: 100 }], availableToLay: [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }] } };
-            } else if (d1.back > 1 && d1.back <= 1.15 && (!d0.back || d0.back <= 1)) {
-              const pFav = 1 / d1.back;
-              const compProb = Math.max(0.001, (1 - pFav) * (d1.back <= 1.02 ? 0.25 : 0.65));
-              const compPx = snapToBetfairTick(1 / compProb);
-              homeOutcome = { ...q0, price: compPx, meta: { availableToBack: [{ price: compPx, size: 100 }], availableToLay: [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }] } };
+              awayOutcome = { ...q1, price: 1000, meta: { availableToBack: [{ price: 1000, size: 100 }], availableToLay: [] } };
+            } else if (d1.back <= 0 && d1.lay > 1 && d1.lay <= 1.01 && !d0HasAny) {
+              homeOutcome = { ...q0, price: 1000, meta: { availableToBack: [{ price: 1000, size: 100 }], availableToLay: [] } };
               awayOutcome = q1;
+            } else if (d0.back > 1 && d0.back <= 1.15 && !d1HasAny) {
+              if (d0.back <= 1.01) {
+                homeOutcome = { ...q0, price: 0, meta: { availableToBack: [], availableToLay: [{ price: 1.01, size: q0.limit || 100 }] } };
+                awayOutcome = { ...q1, price: 1000, meta: { availableToBack: [{ price: 1000, size: 100 }], availableToLay: [] } };
+              } else {
+                const pFav = 1 / d0.back;
+                const compProb = Math.max(0.001, (1 - pFav) * (d0.back <= 1.02 ? 0.25 : 0.65));
+                const compPx = snapToBetfairTick(1 / compProb);
+                homeOutcome = q0;
+                awayOutcome = {
+                  ...q1,
+                  price: compPx,
+                  meta: {
+                    availableToBack: [{ price: compPx, size: 100 }],
+                    availableToLay: compPx >= 1000 ? [] : [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }],
+                  },
+                };
+              }
+            } else if (d1.back > 1 && d1.back <= 1.15 && !d0HasAny) {
+              if (d1.back <= 1.01) {
+                homeOutcome = { ...q0, price: 1000, meta: { availableToBack: [{ price: 1000, size: 100 }], availableToLay: [] } };
+                awayOutcome = { ...q1, price: 0, meta: { availableToBack: [], availableToLay: [{ price: 1.01, size: q1.limit || 100 }] } };
+              } else {
+                const pFav = 1 / d1.back;
+                const compProb = Math.max(0.001, (1 - pFav) * (d1.back <= 1.02 ? 0.25 : 0.65));
+                const compPx = snapToBetfairTick(1 / compProb);
+                homeOutcome = {
+                  ...q0,
+                  price: compPx,
+                  meta: {
+                    availableToBack: [{ price: compPx, size: 100 }],
+                    availableToLay: compPx >= 1000 ? [] : [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }],
+                  },
+                };
+                awayOutcome = q1;
+              }
             }
           }
         }
@@ -1329,39 +1412,40 @@ class OddsApiLiveService {
       if (
         homeOutcome &&
         awayOutcome &&
-        (homeOutcome.price || homeOutcome.meta?.availableToBack?.[0]?.price || (isExchange && homeOutcome.meta?.availableToLay?.[0]?.price >= 100)) &&
-        (awayOutcome.price || awayOutcome.meta?.availableToBack?.[0]?.price || (isExchange && awayOutcome.meta?.availableToLay?.[0]?.price >= 100))
+        (homeOutcome.price || homeOutcome.meta?.availableToBack?.[0]?.price || (isExchange && homeOutcome.meta?.availableToLay?.[0]?.price > 1)) &&
+        (awayOutcome.price || awayOutcome.meta?.availableToBack?.[0]?.price || (isExchange && awayOutcome.meta?.availableToLay?.[0]?.price > 1))
       ) {
         usedBookie = bookieKey;
 
         const homeD = extractRunnerDepthFromQuote(homeOutcome, isExchange, "100");
-        homeBack = homeD.back;
+        homeBack = homeD.back || null;
         homeBackVol = homeD.backVol;
-        homeLay = homeD.lay;
+        homeLay = homeD.lay || null;
         homeLayVol = homeD.layVol;
         homeLadderBack = homeD.backOdds;
         homeLadderLay = homeD.layOdds;
 
         const awayD = extractRunnerDepthFromQuote(awayOutcome, isExchange, "100");
-        awayBack = awayD.back;
+        awayBack = awayD.back || null;
         awayBackVol = awayD.backVol;
-        awayLay = awayD.lay;
+        awayLay = awayD.lay || null;
         awayLayVol = awayD.layVol;
         awayLadderBack = awayD.backOdds;
         awayLadderLay = awayD.layOdds;
 
         if (drawOutcome) {
           const drawD = extractRunnerDepthFromQuote(drawOutcome, isExchange, "100");
-          drawBack = drawD.back;
+          drawBack = drawD.back || null;
           drawBackVol = drawD.backVol;
-          drawLay = drawD.lay;
+          drawLay = drawD.lay || null;
           drawLayVol = drawD.layVol;
           drawLadderBack = drawD.backOdds;
           drawLadderLay = drawD.layOdds;
         }
 
-        bestHomePrice = homeBack;
-        bestAwayPrice = awayBack;
+        // Track presence of valid runner quotes (including one-sided winning-stage Lay 1.01 / Back 1000)
+        bestHomePrice = homeBack || homeLay || 0;
+        bestAwayPrice = awayBack || awayLay || 0;
 
         // If we found a valid match odds market, we break out and use it
         break;
@@ -1488,8 +1572,8 @@ class OddsApiLiveService {
     const prevBkLower = String(prevCachedOdds?.bookmaker || '').toLowerCase();
     const prevWasRealExchange = Boolean(
       prevCachedOdds &&
-      prevCachedOdds.teamABack > 1 &&
-      prevCachedOdds.teamBBack > 1 &&
+      (prevCachedOdds.teamABack > 1 || prevCachedOdds.teamALay > 1) &&
+      (prevCachedOdds.teamBBack > 1 || prevCachedOdds.teamBLay > 1) &&
       prevBkLower &&
       prevBkLower !== 'synthetic-implied' &&
       (prevBkLower.includes('exchange') || /\bex\b|_ex|-ex/.test(prevBkLower) || prevBkLower === 'betfair')
@@ -1544,28 +1628,28 @@ class OddsApiLiveService {
       // were received recently (<3m) instead of overwriting real exchange quotes with synthetic odds
       const isLegacySyntheticBug = dbMatch && dbMatch.backOddsA === 1.6 && dbMatch.backOddsB === 2.4;
       const hasRealExchangeDbOdds = !reconciledFromLiveScore && dbMatch &&
-        dbMatch.backOddsA > 1 &&
-        dbMatch.backOddsB > 1 &&
+        (dbMatch.backOddsA > 1 || dbMatch.layOddsA > 1) &&
+        (dbMatch.backOddsB > 1 || dbMatch.layOddsB > 1) &&
         dbMatch.bookmaker &&
         dbMatch.bookmaker !== 'synthetic-implied' &&
         !isLegacySyntheticBug &&
         (isBreakPaused || hasFreshRealExchange || dbUpdatedRecently);
 
       if (hasRealExchangeDbOdds) {
-        homeBack = dbMatch.backOddsA;
-        homeLay = dbMatch.layOddsA || Number((dbMatch.backOddsA + 0.02).toFixed(2));
-        awayBack = dbMatch.backOddsB;
-        awayLay = dbMatch.layOddsB || Number((dbMatch.backOddsB + 0.02).toFixed(2));
+        homeBack = dbMatch.backOddsA || null;
+        homeLay = dbMatch.layOddsA || (homeBack && homeBack < 1000 && homeBack > 1.01 ? Number((homeBack + 0.02).toFixed(2)) : null);
+        awayBack = dbMatch.backOddsB || null;
+        awayLay = dbMatch.layOddsB || (awayBack && awayBack < 1000 && awayBack > 1.01 ? Number((awayBack + 0.02).toFixed(2)) : null);
         drawBack = dbMatch.backOddsDraw || 0;
         drawLay = dbMatch.layOddsDraw || 0;
-        homeBackVol = dbMatch.depthBackA || "100";
-        homeLayVol = dbMatch.depthLayA || "100";
-        awayBackVol = dbMatch.depthBackB || "100";
-        awayLayVol = dbMatch.depthLayB || "100";
-        drawBackVol = dbMatch.depthBackDraw || "100";
-        drawLayVol = dbMatch.depthLayDraw || "100";
-        bestHomePrice = homeBack;
-        bestAwayPrice = awayBack;
+        homeBackVol = homeBack ? (dbMatch.depthBackA || "100") : "0";
+        homeLayVol = homeLay ? (dbMatch.depthLayA || "100") : "0";
+        awayBackVol = awayBack ? (dbMatch.depthBackB || "100") : "0";
+        awayLayVol = awayLay ? (dbMatch.depthLayB || "100") : "0";
+        drawBackVol = dbMatch.depthBackDraw || "0";
+        drawLayVol = dbMatch.depthLayDraw || "0";
+        bestHomePrice = homeBack || homeLay || 0;
+        bestAwayPrice = awayBack || awayLay || 0;
         usedBookie = dbMatch.bookmaker || "cached-exchange";
       } else {
         const isLiveMatch = metadata.isLive ||
@@ -1704,16 +1788,51 @@ class OddsApiLiveService {
 
           const buildLadderPair = (backPx, baseVols) => {
             const b0 = snapToBetfairTick(backPx);
+
+            // BPExch.live winning-stage behaviour:
+            // - At the 1.01 floor (favourite overwhelmingly winning): Back is EMPTY (null), only Lay 1.01 is shown.
+            // - At the 1000 ceiling (underdog overwhelmingly losing): Back 1000 is shown, Lay is EMPTY (null).
+            if (b0 <= 1.01) {
+              return {
+                back: null,
+                lay: 1.01,
+                backVol: "0",
+                layVol: baseVols.l0,
+                backOdds: [],
+                layOdds: [
+                  { price: 1.01, volume: baseVols.l0 },
+                  { price: 1.02, volume: baseVols.l1 },
+                  { price: 1.03, volume: baseVols.l2 },
+                ],
+              };
+            }
+            if (b0 >= 1000) {
+              return {
+                back: 1000,
+                lay: null,
+                backVol: baseVols.b0,
+                layVol: "0",
+                backOdds: [
+                  { price: 1000, volume: baseVols.b0 },
+                  { price: 990, volume: baseVols.b1 },
+                  { price: 980, volume: baseVols.b2 },
+                ],
+                layOdds: [],
+              };
+            }
+
             const t0 = tickForPrice(b0);
             const b1 = snapToBetfairTick(Math.max(1.01, b0 - tickForPrice(Math.max(1.01, b0 - 0.01))));
             const b2 = snapToBetfairTick(Math.max(1.01, b1 - tickForPrice(Math.max(1.01, b1 - 0.01))));
-            const rawL0 = b0 >= 1000 ? 1000 : Math.min(1000, b0 + (b0 >= 10 ? 2 * t0 : (b0 >= 3 ? 2 * t0 : t0)));
+            const rawL0 = Math.min(1000, b0 + (b0 >= 10 ? 2 * t0 : (b0 >= 3 ? 2 * t0 : t0)));
             const l0 = snapToBetfairTick(rawL0);
             const l1 = snapToBetfairTick(Math.min(1000, l0 + tickForPrice(l0)));
             const l2 = snapToBetfairTick(Math.min(1000, l1 + tickForPrice(l1)));
             return {
               back: b0,
               lay: l0,
+              backVol: baseVols.b0,
+              layVol: baseVols.l0,
               backOdds: [
                 { price: b0, volume: baseVols.b0 },
                 { price: b1, volume: baseVols.b1 },
@@ -1738,19 +1857,19 @@ class OddsApiLiveService {
             ? { b0: "44.0K", b1: "7.4K", b2: "101.0K", l0: "12.6K", l1: "15.0K", l2: "16.5K" }
             : { b0: "95K", b1: "64K", b2: "32K", l0: "110K", l1: "70K", l2: "45K" });
 
-          bestHomePrice = homePair.back;
-          bestAwayPrice = awayPair.back;
+          bestHomePrice = homePair.back || homePair.lay || 0;
+          bestAwayPrice = awayPair.back || awayPair.lay || 0;
           homeBack = homePair.back;
           homeLay = homePair.lay;
-          homeBackVol = isTestFormat ? "63.1K" : "100";
-          homeLayVol = isTestFormat ? "400.0K" : "100";
+          homeBackVol = homePair.back ? (isTestFormat ? "63.1K" : "100") : "0";
+          homeLayVol = homePair.lay ? (isTestFormat ? "400.0K" : "100") : "0";
           homeLadderBack = homePair.backOdds;
           homeLadderLay = homePair.layOdds;
 
           awayBack = awayPair.back;
           awayLay = awayPair.lay;
-          awayBackVol = isTestFormat ? "44.0K" : "100";
-          awayLayVol = isTestFormat ? "12.6K" : "100";
+          awayBackVol = awayPair.back ? (isTestFormat ? "44.0K" : "100") : "0";
+          awayLayVol = awayPair.lay ? (isTestFormat ? "12.6K" : "100") : "0";
           awayLadderBack = awayPair.backOdds;
           awayLadderLay = awayPair.layOdds;
 

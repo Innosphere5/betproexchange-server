@@ -261,6 +261,7 @@ class FancyMarketsService {
           ? this.formatDepthSlots(tieOutcome.meta.availableToLay, 'lay')
           : [];
 
+        const isYesExtremeCeil = yesBack.length > 0 && Number(yesBack[0].price) >= 1000 && yesLay.length === 0;
         return {
           name: 'TIED MATCH',
           maxBet: 500000,
@@ -273,8 +274,8 @@ class FancyMarketsService {
             },
             {
               name: 'No',
-              backOdds: [{ price: 1.01, volume: '1.5M' }],
-              layOdds: [{ price: 1.02, volume: '1.5M' }]
+              backOdds: isYesExtremeCeil ? [] : [{ price: 1.01, volume: '1.5M' }],
+              layOdds: [{ price: 1.01, volume: '1.5M' }]
             }
           ]
         };
@@ -859,7 +860,14 @@ class FancyMarketsService {
         match.bookmakerMarketStatus = 'SUSPENDED';
         hasChanges = true;
       }
-    } else if (!match.bookmakerBackA && match.backOddsA && match.bookmakerMarketStatus !== 'SUSPENDED') {
+    } else if (
+      !match.bookmakerBackA &&
+      !match.bookmakerLayA &&
+      !match.bookmakerBackB &&
+      !match.bookmakerLayB &&
+      (match.backOddsA || match.layOddsA || match.backOddsB || match.layOddsB) &&
+      match.bookmakerMarketStatus !== 'SUSPENDED'
+    ) {
       const { computeBookmakerOdds } = require('./oddsApiLiveService');
       const bm = computeBookmakerOdds({
         teamABack: match.backOddsA,
@@ -870,19 +878,23 @@ class FancyMarketsService {
         drawLay: match.layOddsDraw,
         isTestMatch: Boolean(match.isTestMatch || isTestFmt),
       });
-      match.bookmakerBackA = bm.bmBackA || match.backOddsA;
-      match.bookmakerLayA = bm.bmLayA || Number((match.backOddsA + 0.02).toFixed(2));
-      match.bookmakerBackB = bm.bmBackB || match.backOddsB || 2.05;
-      match.bookmakerLayB = bm.bmLayB || match.layOddsB || 2.08;
-      if ((match.isTestMatch || isTestFmt) && match.backOddsDraw) {
-        match.bookmakerBackDraw = bm.bmBackDraw || match.backOddsDraw;
-        match.bookmakerLayDraw = bm.bmLayDraw || Number((match.backOddsDraw + 0.02).toFixed(2));
+      match.bookmakerBackA = bm.bmBackA ?? null;
+      match.bookmakerLayA = bm.bmLayA ?? null;
+      match.bookmakerBackB = bm.bmBackB ?? null;
+      match.bookmakerLayB = bm.bmLayB ?? null;
+      if ((match.isTestMatch || isTestFmt) && (match.backOddsDraw || match.layOddsDraw)) {
+        match.bookmakerBackDraw = bm.bmBackDraw ?? null;
+        match.bookmakerLayDraw = bm.bmLayDraw ?? null;
       }
       match.bookmakerMarketStatus = 'OPEN';
       hasChanges = true;
     }
 
-    if ((match.bookmakerBackA || match.backOddsA) && match.status !== 'completed' && match.status !== 'resulted') {
+    if (
+      (match.bookmakerBackA || match.bookmakerLayA || match.bookmakerBackB || match.bookmakerLayB || match.backOddsA || match.layOddsA) &&
+      match.status !== 'completed' &&
+      match.status !== 'resulted'
+    ) {
       if (isStumpsBreak || match.ballChaloo) {
         if (match.bookmakerMarketStatus !== 'SUSPENDED') {
           match.bookmakerMarketStatus = 'SUSPENDED';

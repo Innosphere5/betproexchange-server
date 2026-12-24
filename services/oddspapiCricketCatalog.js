@@ -334,8 +334,10 @@ function extractRunnerDepthFromQuote(quote, isExchange = true, defaultVol = '100
   }
 
   if (isExchange && quote.meta) {
-    const rawBacks = Array.isArray(quote.meta.availableToBack) ? [...quote.meta.availableToBack] : [];
-    const rawLays = Array.isArray(quote.meta.availableToLay) ? [...quote.meta.availableToLay] : [];
+    const hasExplicitBack = Array.isArray(quote.meta.availableToBack);
+    const hasExplicitLay = Array.isArray(quote.meta.availableToLay);
+    const rawBacks = hasExplicitBack ? [...quote.meta.availableToBack] : [];
+    const rawLays = hasExplicitLay ? [...quote.meta.availableToLay] : [];
 
     // Sort exchange ladder cleanly: highest price first for Back, lowest price first for Lay
     const backOdds = rawBacks
@@ -356,28 +358,48 @@ function extractRunnerDepthFromQuote(quote, isExchange = true, defaultVol = '100
         volume: formatLiquidityVolume(l.size, defaultVol),
       }));
 
-    const fallbackLayExtreme = (backOdds.length === 0 && !quote.price && layOdds[0]?.price >= 100)
-      ? Math.min(1000, layOdds[0].price)
-      : 0;
-    const bestBack = backOdds[0]?.price || (quote.price ? Number(quote.price) : fallbackLayExtreme);
-    const bestBackVol =
-      backOdds[0]?.volume ||
-      (quote.limit !== undefined ? formatLiquidityVolume(quote.limit, defaultVol) : defaultVol);
-    const bestLay =
-      layOdds[0]?.price ||
-      (bestBack >= 1000 ? 1000 : (bestBack > 0 ? Number(Math.min(1000, bestBack + (bestBack >= 10 ? 2 : 0.02)).toFixed(bestBack >= 10 ? 0 : 2)) : 0));
-    const bestLayVol = layOdds[0]?.volume || defaultVol;
+    // When the exchange explicitly sends ladder arrays (even empty []), NEVER fabricate
+    // the missing opposite side from last-traded quote.price or synthetic spreads.
+    // On Betfair/BPExch at winning stage (1.01 floor / 1000 ceiling), one side is intentionally blank.
+    if (hasExplicitBack || hasExplicitLay) {
+      const bestBack = backOdds[0]?.price || (hasExplicitBack ? 0 : (quote.price ? Number(quote.price) : 0));
+      const bestBackVol = backOdds[0]?.volume || (bestBack > 0 && quote.limit !== undefined ? formatLiquidityVolume(quote.limit, defaultVol) : '0');
+      const bestLay = layOdds[0]?.price || 0;
+      const bestLayVol = layOdds[0]?.volume || '0';
 
-    if (backOdds.length === 0 && bestBack > 0) {
+      if (backOdds.length === 0 && !hasExplicitBack && bestBack > 0) {
+        backOdds.push({ price: bestBack, volume: bestBackVol });
+      }
+
+      return {
+        back: bestBack,
+        backVol: bestBackVol,
+        lay: bestLay,
+        layVol: bestLayVol,
+        backOdds,
+        layOdds,
+      };
+    }
+
+    const bestBack = quote.price ? Number(quote.price) : 0;
+    const bestBackVol = quote.limit !== undefined ? formatLiquidityVolume(quote.limit, defaultVol) : defaultVol;
+    const bestLay = bestBack >= 1000
+      ? 0
+      : (bestBack > 0 && bestBack <= 1.01
+          ? 1.01
+          : (bestBack > 0 ? Number(Math.min(1000, bestBack + (bestBack >= 10 ? 2 : 0.02)).toFixed(bestBack >= 10 ? 0 : 2)) : 0));
+    const bestLayVol = bestLay > 0 ? defaultVol : '0';
+
+    if (bestBack > 1.01) {
       backOdds.push({ price: bestBack, volume: bestBackVol });
     }
-    if (layOdds.length === 0 && bestLay > 0) {
+    if (bestLay > 0) {
       layOdds.push({ price: bestLay, volume: bestLayVol });
     }
 
     return {
-      back: bestBack,
-      backVol: bestBackVol,
+      back: bestBack > 1.01 ? bestBack : 0,
+      backVol: bestBack > 1.01 ? bestBackVol : '0',
       lay: bestLay,
       layVol: bestLayVol,
       backOdds,
