@@ -266,6 +266,35 @@ class RoanuzClient {
     if (!matchKey) throw new Error('matchKey is required');
     return this.request(`match/${matchKey}/ball-by-ball/`, { timeout: 3500 });
   }
+
+  /**
+   * Subscribe a match to Roanuz v5 Push notifications (WebSocket / Webhook / Firebase).
+   * Idempotent per Roanuz documentation.
+   * @param {string} matchKey
+   * @param {'web_socket'|'web_hook'|'google:firebase'} method
+   */
+  async subscribeMatch(matchKey, method = 'web_socket') {
+    if (!matchKey) throw new Error('matchKey is required');
+    return this.request(`match/${matchKey}/subscribe/`, {
+      method: 'POST',
+      data: { method },
+      timeout: 5000,
+    });
+  }
+
+  /**
+   * Subscribe a match to confirmed ball-by-ball updates push stream.
+   * @param {string} matchKey
+   * @param {'web_socket'|'web_hook'|'google:firebase'} method
+   */
+  async subscribeMatchUpdates(matchKey, method = 'web_socket') {
+    if (!matchKey) throw new Error('matchKey is required');
+    return this.request(`match/${matchKey}/updates-subscribe/`, {
+      method: 'POST',
+      data: { method },
+      timeout: 5000,
+    });
+  }
 }
 
 module.exports = new RoanuzClient();

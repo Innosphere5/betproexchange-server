@@ -107,8 +107,8 @@ const io = new Server(server, {
     methods: ["GET", "POST"],
     credentials: true
   },
-  // Support both WebSocket and polling transports
-  transports: ['polling', 'websocket'],
+  // WebSocket-first for lowest latency; long-polling strictly as fallback
+  transports: ['websocket', 'polling'],
   // ─── Keep-alive / heartbeat tuning ───────────────────────────────────────
   pingInterval: 10000,
   pingTimeout: 20000,
@@ -350,6 +350,27 @@ const auth = require('./middleware/auth');
 const { getEffectiveWalletBalance, isSuperAdminRole } = require('./utils/superAdminWallet');
 
 app.use(compression());
+
+// Instant Roanuz v5 Webhook Push receiver (handles raw gzipped binary or plain JSON)
+app.post('/api/webhooks/roanuz', express.raw({ type: '*/*', limit: '2mb' }), (req, res) => {
+  res.status(200).json({ ok: true });
+  setImmediate(() => {
+    try {
+      const { decodeRoanuzPayload, unwrapRoanuzMatchData } = require('./services/roanuzWebsocketService');
+      const { roanuzScoreService } = require('./services/roanuzScoreService');
+      const decoded = decodeRoanuzPayload(req.body);
+      const matchData = unwrapRoanuzMatchData(decoded);
+      if (matchData && matchData.key) {
+        roanuzScoreService.processMatchSnapshot(matchData, null, 'webhook').catch((err) => {
+          console.warn('[RoanuzWebhook] Processing error:', err.message);
+        });
+      }
+    } catch (err) {
+      console.warn('[RoanuzWebhook] Decode error:', err.message);
+    }
+  });
+});
+
 app.use(express.json({ limit: '1mb' }));
 
 // Static human-voice cricket commentary MP3 clips (cached 24h for instant 0ms playback)

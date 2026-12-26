@@ -277,8 +277,11 @@ class ScoreProviderManager {
     this.isRunning = true;
     const sportmonksLabel = this._hasSportmonksKeys() ? 'Sportmonks ENABLED' : 'Sportmonks DISABLED';
     console.log(
-      `⚡ [ScoreOrchestrator] Live Score Engine started (Primary: Roanuz | ${sportmonksLabel})`
+      `⚡ [ScoreOrchestrator] Live Score Engine started (Primary: Roanuz WS + REST Safety Net | ${sportmonksLabel})`
     );
+    if (this._getMode() !== 'sportmonks') {
+      this.roanuz.startWebSocket?.(io);
+    }
 
     const scheduleNext = (delayMs) => {
       if (!this.isRunning) return;
@@ -388,6 +391,7 @@ class ScoreProviderManager {
         lastSuccessAt: this.lastRoanuzSuccessAt ? new Date(this.lastRoanuzSuccessAt).toISOString() : null,
         lastSyncError: this.roanuz.lastSyncError || null,
         lastSyncErrorStatus: this.roanuz.lastSyncErrorStatus || this.roanuzClient.lastErrorStatus || null,
+        websocket: this.roanuz.getWebSocketStatus?.() || null,
         lastErrorCode: this.roanuzClient.lastErrorCode || null,
         lastAuthError: this.roanuzClient.lastErrorMessage || null,
         usingFallbackCredentials: Boolean(this.roanuzClient.usingFallbackCredentials),
