@@ -45,7 +45,7 @@ test('extractRunnerDepthFromQuote preserves blank Back/Lay sides on exchange win
   assert.deepEqual(dogDepth.layOdds, []);
 });
 
-test('computeBookmakerOdds matches bpexch.live at winning stage (empty/1.005 vs 201/empty)', () => {
+test('computeBookmakerOdds suspends Bookmaker at winning stage / one-sided book (matches bpexch.live)', () => {
   const { computeBookmakerOdds } = oddsApiLiveService;
 
   // One-sided winning stage (Adelaide Strikers fav, Sydney Thunder underdog)
@@ -56,9 +56,10 @@ test('computeBookmakerOdds matches bpexch.live at winning stage (empty/1.005 vs 
     teamBLay: null,
     isTestMatch: false,
   });
+  assert.equal(oneSidedA.bmStatus, 'SUSPENDED');
   assert.equal(oneSidedA.bmBackA, null);
-  assert.equal(oneSidedA.bmLayA, 1.005);
-  assert.equal(oneSidedA.bmBackB, 201);
+  assert.equal(oneSidedA.bmLayA, null);
+  assert.equal(oneSidedA.bmBackB, null);
   assert.equal(oneSidedA.bmLayB, null);
 
   // Reversed: Team B is overwhelming favourite
@@ -69,12 +70,13 @@ test('computeBookmakerOdds matches bpexch.live at winning stage (empty/1.005 vs 
     teamBLay: 1.01,
     isTestMatch: false,
   });
-  assert.equal(oneSidedB.bmBackA, 201);
+  assert.equal(oneSidedB.bmStatus, 'SUSPENDED');
+  assert.equal(oneSidedB.bmBackA, null);
   assert.equal(oneSidedB.bmLayA, null);
   assert.equal(oneSidedB.bmBackB, null);
-  assert.equal(oneSidedB.bmLayB, 1.005);
+  assert.equal(oneSidedB.bmLayB, null);
 
-  // Two-sided 1.01 / 1.02 legacy input also collapses cleanly to BPExch winning stage
+  // Two-sided 1.01 / 1.02 end-game input also suspends under BM_MIN_FAV_PRICE=1.05 guard
   const floorTwoSided = computeBookmakerOdds({
     teamABack: 1.01,
     teamALay: 1.02,
@@ -82,9 +84,10 @@ test('computeBookmakerOdds matches bpexch.live at winning stage (empty/1.005 vs 
     teamBLay: 1000,
     isTestMatch: false,
   });
+  assert.equal(floorTwoSided.bmStatus, 'SUSPENDED');
   assert.equal(floorTwoSided.bmBackA, null);
-  assert.equal(floorTwoSided.bmLayA, 1.005);
-  assert.equal(floorTwoSided.bmBackB, 201);
+  assert.equal(floorTwoSided.bmLayA, null);
+  assert.equal(floorTwoSided.bmBackB, null);
   assert.equal(floorTwoSided.bmLayB, null);
 });
 
@@ -175,10 +178,11 @@ test('processOddsForEvent emits bpexch.live blank sides at extreme favourite sta
     assert.equal(last.matchOddsDepth.teamBBack[0].price, 1000);
     assert.deepEqual(last.matchOddsDepth.teamBLay, []);
 
-    // Bookmaker: Adelaide blank Back / Lay 1.005; Sydney Back 201 / blank Lay
+    // Bookmaker: SUSPENDED with null prices on one-sided / end-game exchange books
+    assert.equal(last.bookmakerMarketStatus, 'SUSPENDED');
     assert.equal(last.bookmakerRunners[0].back, null);
-    assert.equal(last.bookmakerRunners[0].lay, 1.005);
-    assert.equal(last.bookmakerRunners[1].back, 201);
+    assert.equal(last.bookmakerRunners[0].lay, null);
+    assert.equal(last.bookmakerRunners[1].back, null);
     assert.equal(last.bookmakerRunners[1].lay, null);
   } finally {
     Match.findOne = origFindOne;

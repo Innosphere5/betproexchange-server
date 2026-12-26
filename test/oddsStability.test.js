@@ -216,7 +216,7 @@ test('hasFreshExchangeQuotes normalizes id prefixes and blocks premature synthet
   }
 });
 
-test('computeBookmakerOdds matches BPExch complementary zero-overround rates (0.5-paisa fav & exact inverse underdog)', () => {
+test('computeBookmakerOdds derives guarded probability-space rates (BM_MARGIN=0.005, BM_MIN_FAV_PRICE=1.05)', () => {
   const { computeBookmakerOdds } = oddsApiLiveService;
 
   const bm1 = computeBookmakerOdds({
@@ -226,10 +226,11 @@ test('computeBookmakerOdds matches BPExch complementary zero-overround rates (0.
     teamBLay: 12.0,
     isTestMatch: false,
   });
-  assert.equal(bm1.bmBackA, 1.095);
-  assert.equal(bm1.bmLayA, 1.105);
-  assert.equal(bm1.bmBackB, 10.52);
-  assert.equal(bm1.bmLayB, 11.53);
+  assert.equal(bm1.bmStatus, 'OPEN');
+  assert.equal(bm1.bmBackA, 1.09);
+  assert.equal(bm1.bmLayA, 1.10);
+  assert.equal(bm1.bmBackB, 11.08);
+  assert.equal(bm1.bmLayB, 12.46);
 
   const bm2 = computeBookmakerOdds({
     teamABack: 1.48,
@@ -238,10 +239,11 @@ test('computeBookmakerOdds matches BPExch complementary zero-overround rates (0.
     teamBLay: 3.10,
     isTestMatch: false,
   });
-  assert.equal(bm2.bmBackA, 1.48);
-  assert.equal(bm2.bmLayA, 1.50);
-  assert.equal(bm2.bmBackB, 3.0);
-  assert.equal(bm2.bmLayB, 3.08);
+  assert.equal(bm2.bmStatus, 'OPEN');
+  assert.equal(bm2.bmBackA, 1.47);
+  assert.equal(bm2.bmLayA, 1.49);
+  assert.equal(bm2.bmBackB, 3.02);
+  assert.equal(bm2.bmLayB, 3.12);
 
   const bm3 = computeBookmakerOdds({
     teamABack: 11.5,
@@ -250,10 +252,11 @@ test('computeBookmakerOdds matches BPExch complementary zero-overround rates (0.
     teamBLay: 1.10,
     isTestMatch: false,
   });
-  assert.equal(bm3.bmBackA, 10.52);
-  assert.equal(bm3.bmLayA, 11.53);
-  assert.equal(bm3.bmBackB, 1.095);
-  assert.equal(bm3.bmLayB, 1.105);
+  assert.equal(bm3.bmStatus, 'OPEN');
+  assert.equal(bm3.bmBackA, 11.08);
+  assert.equal(bm3.bmLayA, 12.46);
+  assert.equal(bm3.bmBackB, 1.09);
+  assert.equal(bm3.bmLayB, 1.10);
 });
 
 test('processOddsForEvent emits and queues exact complementary Bookmaker odds', async () => {
@@ -291,10 +294,11 @@ test('processOddsForEvent emits and queues exact complementary Bookmaker odds', 
     }, { isFullSnapshot: true });
 
     const cached = oddsApiLiveService.oddsCache.get(matchId);
-    assert.equal(cached.bookmakerBackA, 1.095);
-    assert.equal(cached.bookmakerLayA, 1.105);
-    assert.equal(cached.bookmakerBackB, 10.52);
-    assert.equal(cached.bookmakerLayB, 11.53);
+    assert.equal(cached.bookmakerMarketStatus, 'OPEN');
+    assert.equal(cached.bookmakerBackA, 1.09);
+    assert.equal(cached.bookmakerLayA, 1.10);
+    assert.equal(cached.bookmakerBackB, 11.08);
+    assert.equal(cached.bookmakerLayB, 12.46);
   } finally {
     Match.findOne = origFindOne;
     Match.updateOne = origUpdateOne;

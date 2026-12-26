@@ -1260,68 +1260,7 @@ class OddsApiLiveService {
           winnerMarket = null;
         }
 
-        // One-sided Exchange Tail Reconstruction:
-        // When an exchange runner drops to 1.01-1.08 on Betfair Exchange, the underdog often loses active quotes (>100-1000).
-        // Do NOT drop betfair-ex in favor of capped sportsbook (Pinnacle 6..9); reconstruct the complementary 100-1000 leg cleanly.
-        if (!winnerMarket && isExchange) {
-          const allRaw271 = Object.values(outcomes).filter(
-            (q) => q && (String(q.marketId) === '271' || (!isTestMatchEarly && !q.marketId))
-          );
-          if (allRaw271.length >= 2) {
-            allRaw271.sort((a, b) => (Number(a.outcomeId) || 0) - (Number(b.outcomeId) || 0));
-            const q0 = allRaw271[0];
-            const q1 = allRaw271[1];
-            const d0 = extractRunnerDepthFromQuote(q0, true, "100");
-            const d1 = extractRunnerDepthFromQuote(q1, true, "100");
-            const d0HasAny = d0.back > 1 || d0.lay > 1;
-            const d1HasAny = d1.back > 1 || d1.lay > 1;
-            if (d0.back <= 0 && d0.lay > 1 && d0.lay <= 1.01 && !d1HasAny) {
-              // Winning stage floor on q0: Back empty, Lay 1.01 vs underdog Back 1000, Lay empty
-              homeOutcome = q0;
-              awayOutcome = { ...q1, price: 1000, meta: { availableToBack: [{ price: 1000, size: 100 }], availableToLay: [] } };
-            } else if (d1.back <= 0 && d1.lay > 1 && d1.lay <= 1.01 && !d0HasAny) {
-              homeOutcome = { ...q0, price: 1000, meta: { availableToBack: [{ price: 1000, size: 100 }], availableToLay: [] } };
-              awayOutcome = q1;
-            } else if (d0.back > 1 && d0.back <= 1.15 && !d1HasAny) {
-              if (d0.back <= 1.01) {
-                homeOutcome = { ...q0, price: 0, meta: { availableToBack: [], availableToLay: [{ price: 1.01, size: q0.limit || 100 }] } };
-                awayOutcome = { ...q1, price: 1000, meta: { availableToBack: [{ price: 1000, size: 100 }], availableToLay: [] } };
-              } else {
-                const pFav = 1 / d0.back;
-                const compProb = Math.max(0.001, (1 - pFav) * (d0.back <= 1.02 ? 0.25 : 0.65));
-                const compPx = snapToBetfairTick(1 / compProb);
-                homeOutcome = q0;
-                awayOutcome = {
-                  ...q1,
-                  price: compPx,
-                  meta: {
-                    availableToBack: [{ price: compPx, size: 100 }],
-                    availableToLay: compPx >= 1000 ? [] : [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }],
-                  },
-                };
-              }
-            } else if (d1.back > 1 && d1.back <= 1.15 && !d0HasAny) {
-              if (d1.back <= 1.01) {
-                homeOutcome = { ...q0, price: 1000, meta: { availableToBack: [{ price: 1000, size: 100 }], availableToLay: [] } };
-                awayOutcome = { ...q1, price: 0, meta: { availableToBack: [], availableToLay: [{ price: 1.01, size: q1.limit || 100 }] } };
-              } else {
-                const pFav = 1 / d1.back;
-                const compProb = Math.max(0.001, (1 - pFav) * (d1.back <= 1.02 ? 0.25 : 0.65));
-                const compPx = snapToBetfairTick(1 / compProb);
-                homeOutcome = {
-                  ...q0,
-                  price: compPx,
-                  meta: {
-                    availableToBack: [{ price: compPx, size: 100 }],
-                    availableToLay: compPx >= 1000 ? [] : [{ price: Math.min(1000, compPx + tickForPrice(compPx)), size: 100 }],
-                  },
-                };
-                awayOutcome = q1;
-              }
-            }
-          }
-        }
-
+        // Render the exchange book strictly as it is: never synthesize missing prices or sizes.
         if (winnerMarket) {
           if (winnerMarket.length === 3 || winnerMarket.some(q => q.outcomeId === 274 || String(q.name || q.outcomeName || '').trim().toLowerCase() === 'the draw' || String(q.name || q.outcomeName || '').trim().toLowerCase() === 'draw')) {
             drawOutcome = winnerMarket.find(q => {
@@ -1348,7 +1287,7 @@ class OddsApiLiveService {
       ) {
         usedBookie = bookieKey;
 
-        const homeD = extractRunnerDepthFromQuote(homeOutcome, isExchange, "100");
+        const homeD = extractRunnerDepthFromQuote(homeOutcome, isExchange, "");
         homeBack = homeD.back || null;
         homeBackVol = homeD.backVol;
         homeLay = homeD.lay || null;
@@ -1356,7 +1295,7 @@ class OddsApiLiveService {
         homeLadderBack = homeD.backOdds;
         homeLadderLay = homeD.layOdds;
 
-        const awayD = extractRunnerDepthFromQuote(awayOutcome, isExchange, "100");
+        const awayD = extractRunnerDepthFromQuote(awayOutcome, isExchange, "");
         awayBack = awayD.back || null;
         awayBackVol = awayD.backVol;
         awayLay = awayD.lay || null;
@@ -1365,7 +1304,7 @@ class OddsApiLiveService {
         awayLadderLay = awayD.layOdds;
 
         if (drawOutcome) {
-          const drawD = extractRunnerDepthFromQuote(drawOutcome, isExchange, "100");
+          const drawD = extractRunnerDepthFromQuote(drawOutcome, isExchange, "");
           drawBack = drawD.back || null;
           drawBackVol = drawD.backVol;
           drawLay = drawD.lay || null;
@@ -1514,10 +1453,10 @@ class OddsApiLiveService {
       homeLay = prevCachedOdds.teamALay;
       awayBack = prevCachedOdds.teamBBack;
       awayLay = prevCachedOdds.teamBLay;
-      homeBackVol = prevCachedOdds.depthBackA || "100";
-      homeLayVol = prevCachedOdds.depthLayA || "100";
-      awayBackVol = prevCachedOdds.depthBackB || "100";
-      awayLayVol = prevCachedOdds.depthLayB || "100";
+      homeBackVol = prevCachedOdds.depthBackA || "";
+      homeLayVol = prevCachedOdds.depthLayA || "";
+      awayBackVol = prevCachedOdds.depthBackB || "";
+      awayLayVol = prevCachedOdds.depthLayB || "";
       drawBack = prevCachedOdds.backOddsDraw || 0;
       drawLay = prevCachedOdds.layOddsDraw || 0;
       drawBackVol = prevCachedOdds.depthBackDraw || "0";
@@ -1573,10 +1512,10 @@ class OddsApiLiveService {
         awayLay = dbMatch.layOddsB || (awayBack && awayBack < 1000 && awayBack > 1.01 ? Number((awayBack + 0.02).toFixed(2)) : null);
         drawBack = dbMatch.backOddsDraw || 0;
         drawLay = dbMatch.layOddsDraw || 0;
-        homeBackVol = homeBack ? (dbMatch.depthBackA || "100") : "0";
-        homeLayVol = homeLay ? (dbMatch.depthLayA || "100") : "0";
-        awayBackVol = awayBack ? (dbMatch.depthBackB || "100") : "0";
-        awayLayVol = awayLay ? (dbMatch.depthLayB || "100") : "0";
+        homeBackVol = homeBack ? (dbMatch.depthBackA || "") : "";
+        homeLayVol = homeLay ? (dbMatch.depthLayA || "") : "";
+        awayBackVol = awayBack ? (dbMatch.depthBackB || "") : "";
+        awayLayVol = awayLay ? (dbMatch.depthLayB || "") : "";
         drawBackVol = dbMatch.depthBackDraw || "0";
         drawLayVol = dbMatch.depthLayDraw || "0";
         bestHomePrice = homeBack || homeLay || 0;
@@ -1792,15 +1731,15 @@ class OddsApiLiveService {
           bestAwayPrice = awayPair.back || awayPair.lay || 0;
           homeBack = homePair.back;
           homeLay = homePair.lay;
-          homeBackVol = homePair.back ? (isTestFormat ? "63.1K" : "100") : "0";
-          homeLayVol = homePair.lay ? (isTestFormat ? "400.0K" : "100") : "0";
+          homeBackVol = homePair.back ? (isTestFormat ? "63.1K" : "") : "";
+          homeLayVol = homePair.lay ? (isTestFormat ? "400.0K" : "") : "";
           homeLadderBack = homePair.backOdds;
           homeLadderLay = homePair.layOdds;
 
           awayBack = awayPair.back;
           awayLay = awayPair.lay;
-          awayBackVol = awayPair.back ? (isTestFormat ? "44.0K" : "100") : "0";
-          awayLayVol = awayPair.lay ? (isTestFormat ? "12.6K" : "100") : "0";
+          awayBackVol = awayPair.back ? (isTestFormat ? "44.0K" : "") : "";
+          awayLayVol = awayPair.lay ? (isTestFormat ? "12.6K" : "") : "";
           awayLadderBack = awayPair.backOdds;
           awayLadderLay = awayPair.layOdds;
 
@@ -1893,10 +1832,10 @@ class OddsApiLiveService {
       const probDraw = Math.max(0.20, (1 + margin) - (probA + probB));
       drawBack = Number((1 / probDraw).toFixed(2));
       drawLay = Number((drawBack + 0.02).toFixed(2));
-      drawBackVol = "900K";
-      drawLayVol = "200K";
-      drawLadderBack = [{ price: drawBack, volume: drawBackVol }];
-      drawLadderLay = [{ price: drawLay, volume: drawLayVol }];
+      drawBackVol = "";
+      drawLayVol = "";
+      drawLadderBack = [{ price: drawBack, volume: "" }];
+      drawLadderLay = [{ price: drawLay, volume: "" }];
     }
 
     const matchOddsDepth = {
@@ -1977,23 +1916,23 @@ class OddsApiLiveService {
     }
 
     // ─── Extract Market 278 (To Win the Coin Toss) from OddsPapi quotes ──
-    let tossHomeBack = null, tossHomeLay = null, tossHomeBackVol = "100", tossHomeLayVol = "100";
-    let tossAwayBack = null, tossAwayLay = null, tossAwayBackVol = "100", tossAwayLayVol = "100";
+    let tossHomeBack = null, tossHomeLay = null, tossHomeBackVol = "", tossHomeLayVol = "";
+    let tossAwayBack = null, tossAwayLay = null, tossAwayBackVol = "", tossAwayLayVol = "";
     for (const [bkKey, outcomes] of Object.entries(normalizedOdds)) {
       const quoteList = Array.isArray(outcomes) ? outcomes : Object.values(outcomes);
       const tossQuotes = quoteList.filter(q => q && (q.marketId === 278 || String(q.marketName || '').toLowerCase().includes('coin toss')));
       if (tossQuotes.length >= 2) {
         tossQuotes.sort((a, b) => (Number(a.outcomeId) || 0) - (Number(b.outcomeId) || 0));
-        const tA = extractRunnerDepthFromQuote(tossQuotes[0], true, "100");
-        const tB = extractRunnerDepthFromQuote(tossQuotes[1], true, "100");
+        const tA = extractRunnerDepthFromQuote(tossQuotes[0], true, "");
+        const tB = extractRunnerDepthFromQuote(tossQuotes[1], true, "");
         tossHomeBack = tA.back || null;
         tossHomeLay = tA.lay || (tossHomeBack ? Number((tossHomeBack + 0.04).toFixed(2)) : null);
-        tossHomeBackVol = tA.backVol || "100";
-        tossHomeLayVol = tA.layVol || "100";
+        tossHomeBackVol = tA.backVol || "";
+        tossHomeLayVol = tA.layVol || "";
         tossAwayBack = tB.back || null;
         tossAwayLay = tB.lay || (tossAwayBack ? Number((tossAwayBack + 0.04).toFixed(2)) : null);
-        tossAwayBackVol = tB.backVol || "100";
-        tossAwayLayVol = tB.layVol || "100";
+        tossAwayBackVol = tB.backVol || "";
+        tossAwayLayVol = tB.layVol || "";
         break;
       }
     }
@@ -2071,6 +2010,7 @@ class OddsApiLiveService {
       cached.bookmakerLayA !== oddsPayload.bookmakerLayA ||
       cached.bookmakerBackB !== oddsPayload.bookmakerBackB ||
       cached.bookmakerLayB !== oddsPayload.bookmakerLayB ||
+      cached.marketStatus !== oddsPayload.marketStatus ||
       cached.bookmakerMarketStatus !== oddsPayload.bookmakerMarketStatus ||
       ballChalooChanged;
 
@@ -2638,8 +2578,8 @@ class OddsApiLiveService {
             bookmakerDepthLayA: update.bookmakerDepthLayA,
             bookmakerDepthBackB: update.bookmakerDepthBackB,
             bookmakerDepthLayB: update.bookmakerDepthLayB,
-            bookmakerDepthBackDraw: update.bookmakerDepthBackDraw || "100",
-            bookmakerDepthLayDraw: update.bookmakerDepthLayDraw || "100",
+            bookmakerDepthBackDraw: update.bookmakerDepthBackDraw || "",
+            bookmakerDepthLayDraw: update.bookmakerDepthLayDraw || "",
             bookmakerMarketStatus: update.bookmakerMarketStatus || "OPEN",
             ballChaloo: Boolean(update.ballChaloo),
             ballChalooAt: update.ballChaloo ? update.updatedAt : null,
@@ -2647,14 +2587,14 @@ class OddsApiLiveService {
             tossLayA: update.tossLayA || 2.02,
             tossBackB: update.tossBackB || 1.98,
             tossLayB: update.tossLayB || 2.02,
-            tossDepthBackA: update.tossDepthBackA || "100",
-            tossDepthLayA: update.tossDepthLayA || "100",
-            tossDepthBackB: update.tossDepthBackB || "100",
-            tossDepthLayB: update.tossDepthLayB || "100",
+            tossDepthBackA: update.tossDepthBackA || "",
+            tossDepthLayA: update.tossDepthLayA || "",
+            tossDepthBackB: update.tossDepthBackB || "",
+            tossDepthLayB: update.tossDepthLayB || "",
             tossMarketStatus: update.tossMarketStatus || "OPEN",
             isTestMatch: Boolean(update.isTestMatch),
             bookmaker: update.bookmaker || undefined,
-            marketStatus: "OPEN",
+            marketStatus: update.marketStatus || "OPEN",
             lastUpdated: update.updatedAt,
           },
         },
@@ -2971,6 +2911,13 @@ class OddsApiLiveService {
               const bmBackB = needsSwap ? sibling.bookmakerBackA : sibling.bookmakerBackB;
               const bmLayB = needsSwap ? sibling.bookmakerLayA : sibling.bookmakerLayB;
 
+              const depthBackA = needsSwap ? (sibling.depthBackB || "") : (sibling.depthBackA || "");
+              const depthLayA = needsSwap ? (sibling.depthLayB || "") : (sibling.depthLayA || "");
+              const depthBackB = needsSwap ? (sibling.depthBackA || "") : (sibling.depthBackB || "");
+              const depthLayB = needsSwap ? (sibling.depthLayA || "") : (sibling.depthLayB || "");
+              const sibMarketStatus = sibling.marketStatus || "OPEN";
+              const sibBmStatus = sibling.bookmakerMarketStatus || "OPEN";
+
               await Match.updateOne(
                 { matchId: noOdds.matchId },
                 {
@@ -2979,20 +2926,20 @@ class OddsApiLiveService {
                     layOddsA: teamALay,
                     backOddsB: teamBBack,
                     layOddsB: teamBLay,
-                    depthBackA: sibling.depthBackA || "100",
-                    depthLayA: sibling.depthLayA || "100",
-                    depthBackB: sibling.depthBackB || "100",
-                    depthLayB: sibling.depthLayB || "100",
+                    depthBackA,
+                    depthLayA,
+                    depthBackB,
+                    depthLayB,
                     bookmakerBackA: bmBackA,
                     bookmakerLayA: bmLayA,
                     bookmakerBackB: bmBackB,
                     bookmakerLayB: bmLayB,
-                    bookmakerDepthBackA: "100",
-                    bookmakerDepthLayA: "100",
-                    bookmakerDepthBackB: "100",
-                    bookmakerDepthLayB: "100",
-                    bookmakerMarketStatus: "OPEN",
-                    marketStatus: "OPEN",
+                    bookmakerDepthBackA: "",
+                    bookmakerDepthLayA: "",
+                    bookmakerDepthBackB: "",
+                    bookmakerDepthLayB: "",
+                    bookmakerMarketStatus: sibBmStatus,
+                    marketStatus: sibMarketStatus,
                     lastUpdated: new Date(),
                   },
                 },
@@ -3006,8 +2953,8 @@ class OddsApiLiveService {
                   teamALay,
                   teamBBack,
                   teamBLay,
-                  marketStatus: "OPEN",
-                  bookmakerMarketStatus: "OPEN",
+                  marketStatus: sibMarketStatus,
+                  bookmakerMarketStatus: sibBmStatus,
                   updatedAt: new Date(),
                 },
                 { upsert: true },
@@ -3018,15 +2965,15 @@ class OddsApiLiveService {
                 this.io.emit("market_odds_update", {
                   matchId: String(noOdds.matchId),
                   updatedAt: new Date(),
-                  marketStatus: "OPEN",
+                  marketStatus: sibMarketStatus,
                   runners: [
-                    { name: noOdds.teamA, back: teamABack, lay: teamALay, depthBack: "100", depthLay: "100" },
-                    { name: noOdds.teamB, back: teamBBack, lay: teamBLay, depthBack: "100", depthLay: "100" },
+                    { name: noOdds.teamA, back: teamABack, lay: teamALay, depthBack: depthBackA, depthLay: depthLayA },
+                    { name: noOdds.teamB, back: teamBBack, lay: teamBLay, depthBack: depthBackB, depthLay: depthLayB },
                   ],
-                  bookmakerMarketStatus: "OPEN",
+                  bookmakerMarketStatus: sibBmStatus,
                   bookmakerRunners: [
-                    { name: noOdds.teamA, back: bmBackA, lay: bmLayA, depthBack: "100", depthLay: "100" },
-                    { name: noOdds.teamB, back: bmBackB, lay: bmLayB, depthBack: "100", depthLay: "100" },
+                    { name: noOdds.teamA, back: bmBackA, lay: bmLayA, depthBack: "", depthLay: "" },
+                    { name: noOdds.teamB, back: bmBackB, lay: bmLayB, depthBack: "", depthLay: "" },
                   ],
                 });
               }

@@ -171,7 +171,8 @@ class OddsSyncEngine {
       meta.isImmediate ||
       meta.isBallChaloo ||
       payload?.ballChaloo === true ||
-      payload?.marketStatus === 'SUSPENDED'
+      payload?.marketStatus === 'SUSPENDED' ||
+      (st.lastEmittedPayload?.bookmakerMarketStatus === 'OPEN' && payload?.bookmakerMarketStatus === 'SUSPENDED')
     );
 
     // 1. Pre-match, delayMs === 0, or safety-critical suspension -> emit immediately (0ms)

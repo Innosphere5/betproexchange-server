@@ -878,15 +878,25 @@ class FancyMarketsService {
         drawLay: match.layOddsDraw,
         isTestMatch: Boolean(match.isTestMatch || isTestFmt),
       });
-      match.bookmakerBackA = bm.bmBackA ?? null;
-      match.bookmakerLayA = bm.bmLayA ?? null;
-      match.bookmakerBackB = bm.bmBackB ?? null;
-      match.bookmakerLayB = bm.bmLayB ?? null;
-      if ((match.isTestMatch || isTestFmt) && (match.backOddsDraw || match.layOddsDraw)) {
-        match.bookmakerBackDraw = bm.bmBackDraw ?? null;
-        match.bookmakerLayDraw = bm.bmLayDraw ?? null;
+      if (bm.bmStatus === 'OPEN') {
+        match.bookmakerBackA = bm.bmBackA ?? null;
+        match.bookmakerLayA = bm.bmLayA ?? null;
+        match.bookmakerBackB = bm.bmBackB ?? null;
+        match.bookmakerLayB = bm.bmLayB ?? null;
+        if ((match.isTestMatch || isTestFmt) && (match.backOddsDraw || match.layOddsDraw)) {
+          match.bookmakerBackDraw = bm.bmBackDraw ?? null;
+          match.bookmakerLayDraw = bm.bmLayDraw ?? null;
+        }
+        match.bookmakerMarketStatus = 'OPEN';
+      } else {
+        match.bookmakerBackA = null;
+        match.bookmakerLayA = null;
+        match.bookmakerBackB = null;
+        match.bookmakerLayB = null;
+        match.bookmakerBackDraw = null;
+        match.bookmakerLayDraw = null;
+        match.bookmakerMarketStatus = 'SUSPENDED';
       }
-      match.bookmakerMarketStatus = 'OPEN';
       hasChanges = true;
     }
 
@@ -900,12 +910,20 @@ class FancyMarketsService {
           match.bookmakerMarketStatus = 'SUSPENDED';
           hasChanges = true;
         }
-      } else {
-        if (match.bookmakerMarketStatus !== 'OPEN') {
+      } else if (match.bookmakerBackA && match.bookmakerLayA && match.bookmakerBackB && match.bookmakerLayB) {
+        const minBmFav = Math.min(Number(match.bookmakerBackA) || 9999, Number(match.bookmakerBackB) || 9999);
+        const bmValid =
+          Number(match.bookmakerBackA) < Number(match.bookmakerLayA) &&
+          Number(match.bookmakerBackB) < Number(match.bookmakerLayB) &&
+          minBmFav > 1.05;
+        if (bmValid && match.bookmakerMarketStatus !== 'OPEN') {
           match.bookmakerMarketStatus = 'OPEN';
           hasChanges = true;
+        } else if (!bmValid && match.bookmakerMarketStatus !== 'SUSPENDED') {
+          match.bookmakerMarketStatus = 'SUSPENDED';
+          hasChanges = true;
         }
-        if (match.marketStatus === 'SUSPENDED') {
+        if (match.marketStatus === 'SUSPENDED' && match.backOddsA && match.layOddsA && Number(match.backOddsA) < Number(match.layOddsA)) {
           match.marketStatus = 'OPEN';
           hasChanges = true;
         }
