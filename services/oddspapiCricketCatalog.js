@@ -315,10 +315,10 @@ function selectAccurateMatchOddsMarket(byMarket, isTestMatch = false) {
   return null;
 }
 
-function formatLiquidityVolume(val, fallback = '100') {
+function formatLiquidityVolume(val, fallback = '') {
   if (val === null || val === undefined || val === '' || isNaN(Number(val))) return String(fallback);
   const num = Number(val);
-  if (num <= 0) return '0';
+  if (num <= 0) return '';
   if (num >= 1000000) return `${(num / 1000000).toFixed(1).replace(/\.0$/, '')}M`;
   if (num >= 1000) return `${(num / 1000).toFixed(1).replace(/\.0$/, '')}K`;
   if (num < 1) return '1';
@@ -327,10 +327,11 @@ function formatLiquidityVolume(val, fallback = '100') {
 
 /**
  * Extracts accurate best back/lay and up-to-3 ladder levels from an Oddspapi outcome quote.
+ * NEVER synthesizes missing prices or fake sizes (`100` / `500`).
  */
-function extractRunnerDepthFromQuote(quote, isExchange = true, defaultVol = '100') {
+function extractRunnerDepthFromQuote(quote, isExchange = true, defaultVol = '') {
   if (!quote) {
-    return { back: 0, backVol: '0', lay: 0, layVol: '0', backOdds: [], layOdds: [] };
+    return { back: 0, backVol: '', lay: 0, layVol: '', backOdds: [], layOdds: [] };
   }
 
   if (isExchange && quote.meta) {
@@ -341,65 +342,35 @@ function extractRunnerDepthFromQuote(quote, isExchange = true, defaultVol = '100
 
     // Sort exchange ladder cleanly: highest price first for Back, lowest price first for Lay
     const backOdds = rawBacks
-      .filter((b) => b && Number(b.price) > 0)
+      .filter((b) => b && Number(b.price) >= 1.01 && Number(b.price) <= 1000)
       .sort((a, b) => Number(b.price) - Number(a.price))
       .slice(0, 3)
       .map((b) => ({
         price: Number(b.price),
-        volume: formatLiquidityVolume(b.size, defaultVol),
+        volume: formatLiquidityVolume(b.size, ''),
       }));
 
     const layOdds = rawLays
-      .filter((l) => l && Number(l.price) > 0)
+      .filter((l) => l && Number(l.price) >= 1.01 && Number(l.price) <= 1000)
       .sort((a, b) => Number(a.price) - Number(b.price))
       .slice(0, 3)
       .map((l) => ({
         price: Number(l.price),
-        volume: formatLiquidityVolume(l.size, defaultVol),
+        volume: formatLiquidityVolume(l.size, ''),
       }));
 
-    // When the exchange explicitly sends ladder arrays (even empty []), NEVER fabricate
-    // the missing opposite side from last-traded quote.price or synthetic spreads.
-    // On Betfair/BPExch at winning stage (1.01 floor / 1000 ceiling), one side is intentionally blank.
-    if (hasExplicitBack || hasExplicitLay) {
-      const bestBack = backOdds[0]?.price || (hasExplicitBack ? 0 : (quote.price ? Number(quote.price) : 0));
-      const bestBackVol = backOdds[0]?.volume || (bestBack > 0 && quote.limit !== undefined ? formatLiquidityVolume(quote.limit, defaultVol) : '0');
-      const bestLay = layOdds[0]?.price || 0;
-      const bestLayVol = layOdds[0]?.volume || '0';
+    const bestBack = backOdds[0]?.price || (!hasExplicitBack && quote.price ? Number(quote.price) : 0);
+    const bestBackVol = backOdds[0]?.volume || (!hasExplicitBack && bestBack > 0 && quote.limit !== undefined ? formatLiquidityVolume(quote.limit, '') : '');
+    const bestLay = layOdds[0]?.price || 0;
+    const bestLayVol = layOdds[0]?.volume || '';
 
-      if (backOdds.length === 0 && !hasExplicitBack && bestBack > 0) {
-        backOdds.push({ price: bestBack, volume: bestBackVol });
-      }
-
-      return {
-        back: bestBack,
-        backVol: bestBackVol,
-        lay: bestLay,
-        layVol: bestLayVol,
-        backOdds,
-        layOdds,
-      };
-    }
-
-    const bestBack = quote.price ? Number(quote.price) : 0;
-    const bestBackVol = quote.limit !== undefined ? formatLiquidityVolume(quote.limit, defaultVol) : defaultVol;
-    const bestLay = bestBack >= 1000
-      ? 0
-      : (bestBack > 0 && bestBack <= 1.01
-          ? 1.01
-          : (bestBack > 0 ? Number(Math.min(1000, bestBack + (bestBack >= 10 ? 2 : 0.02)).toFixed(bestBack >= 10 ? 0 : 2)) : 0));
-    const bestLayVol = bestLay > 0 ? defaultVol : '0';
-
-    if (bestBack > 1.01) {
+    if (backOdds.length === 0 && !hasExplicitBack && bestBack > 0) {
       backOdds.push({ price: bestBack, volume: bestBackVol });
-    }
-    if (bestLay > 0) {
-      layOdds.push({ price: bestLay, volume: bestLayVol });
     }
 
     return {
-      back: bestBack > 1.01 ? bestBack : 0,
-      backVol: bestBack > 1.01 ? bestBackVol : '0',
+      back: bestBack,
+      backVol: bestBackVol,
       lay: bestLay,
       layVol: bestLayVol,
       backOdds,
@@ -407,16 +378,15 @@ function extractRunnerDepthFromQuote(quote, isExchange = true, defaultVol = '100
     };
   }
 
-  const price = quote.price ? Number(quote.price) : 0;
-  const vol = quote.limit !== undefined ? formatLiquidityVolume(quote.limit, '500') : '500';
-  const lay = price > 0 ? Number((price + 0.01).toFixed(2)) : 0;
+  const price = quote.price && Number(quote.price) >= 1.01 && Number(quote.price) <= 1000 ? Number(quote.price) : 0;
+  const vol = quote.limit !== undefined ? formatLiquidityVolume(quote.limit, '') : (defaultVol ? String(defaultVol) : '');
   return {
     back: price,
     backVol: vol,
-    lay,
-    layVol: '500',
+    lay: 0,
+    layVol: '',
     backOdds: price > 0 ? [{ price, volume: vol }] : [],
-    layOdds: lay > 0 ? [{ price: lay, volume: '500' }] : [],
+    layOdds: [],
   };
 }
 

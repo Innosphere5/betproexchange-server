@@ -17,6 +17,10 @@ const {
   tickForPrice,
 } = require("./matchWinProbability");
 const oddsSyncEngine = require("./oddsSyncEngine");
+const {
+  validateMatchOddsBook,
+  deriveBookmaker,
+} = require("./oddsValidator");
 require("dotenv").config();
 
 // ─── Configuration ─────────────────────────────────────────────────────────────
@@ -33,11 +37,10 @@ const BOOKMAKERS = ["betfair-ex", "betfair_ex", "pinnacle"];
 const STALE_TIMEOUT_MS = 60 * 60 * 1000; // 60 minutes — cricket natural pauses (innings breaks ~30-45 min, rain delays)
 
 /**
- * Derive BPExch-accurate Indian Bookmaker odds from Match Odds:
- * - Short-priced heavy favourites (< 1.20) trade in 0.5-paisa (0.005) steps around Betfair mid (e.g. 1.095 / 1.105).
- * - Underdog Back & Lay in 2-way markets follow exact zero-overround complementary probabilities:
- *     bmDogBack = 1 / (1 - 1 / bmFavLay)
- *     bmDogLay  = 1 / (1 - 1 / bmFavBack)
+ * Derive guarded Bookmaker odds from validated exchange best back/lay prices
+ * using probability-space margin (`BM_MARGIN`) and end-game guard (`BM_MIN_FAV_PRICE`).
+ * Returns `bmStatus: 'SUSPENDED'` with null prices whenever the book is one-sided,
+ * invalid, inverted, or fav best back <= BM_MIN_FAV_PRICE.
  */
 function computeBookmakerOdds({
   teamABack,
@@ -47,149 +50,76 @@ function computeBookmakerOdds({
   drawBack = null,
   drawLay = null,
   isTestMatch = false,
+  cfg = {},
 }) {
-  const roundFav = (px) => {
-    if (!px || !Number.isFinite(px)) return null;
-    if (px >= 1000) return 1000;
-    if (px >= 100) return snapToBetfairTick(px);
-    if (px < 1.20) return Number(Math.max(1.01, Math.round(px * 200) / 200).toFixed(3));
-    return Number(Math.max(1.01, px).toFixed(2));
+  const numOrNull = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
   };
-
-  const roundDog = (px) => {
-    if (!px || !Number.isFinite(px)) return null;
-    if (px >= 1000) return 1000;
-    if (px >= 100) return snapToBetfairTick(px);
-    return Number(Math.max(1.01, px).toFixed(2));
-  };
-
-  const aB = Number(teamABack) || 0;
-  const aL = Number(teamALay) || 0;
-  const bB = Number(teamBBack) || 0;
-  const bL = Number(teamBLay) || 0;
-  const dB = Number(drawBack) || 0;
-  const dL = Number(drawLay) || 0;
+  const aB = numOrNull(teamABack);
+  const aL = numOrNull(teamALay);
+  const bB = numOrNull(teamBBack);
+  const bL = numOrNull(teamBLay);
+  const dB = numOrNull(drawBack);
+  const dL = numOrNull(drawLay);
 
   if (!isTestMatch) {
-    // BPExch.live winning-stage extreme favourite handling:
-    // When a team is at overwhelming winning probability (Match Odds floor 1.01 with empty Back,
-    // or underdog at 1000 ceiling with empty Lay):
-    //   - Favourite Bookmaker: Back = null (blank), Lay = 1.005
-    //   - Underdog  Bookmaker: Back = 201 (1 / (1 - 1/1.005)), Lay = null (blank)
-    const aOneSidedFloor = aB <= 0 && aL > 1 && aL <= 1.01;
-    const bOneSidedFloor = bB <= 0 && bL > 1 && bL <= 1.01;
-    const aOneSidedCeil = aB >= 1000 && bL <= 0;
-    const bOneSidedCeil = bB >= 1000 && aL <= 0;
-    const aExtremeFav =
-      aOneSidedFloor ||
-      (bB >= 1000 && bL <= 0 && aL > 1 && aL <= 1.02) ||
-      (aB > 1 && aB <= 1.01 && (!aL || aL <= 1.02));
-    const bExtremeFav =
-      bOneSidedFloor ||
-      (aB >= 1000 && aL <= 0 && bL > 1 && bL <= 1.02) ||
-      (bB > 1 && bB <= 1.01 && (!bL || bL <= 1.02));
+    const isAFav = (aB && bB) ? (aB <= bB) : Boolean(aB && !bB);
+    const fav = isAFav ? { back: aB, lay: aL } : { back: bB, lay: bL };
+    const dog = isAFav ? { back: bB, lay: bL } : { back: aB, lay: aL };
+    const res = deriveBookmaker(fav, dog, cfg);
 
-    if (aExtremeFav && !bExtremeFav) {
+    if (res.status !== 'OPEN') {
       return {
         bmBackA: null,
-        bmLayA: 1.005,
-        bmBackB: 201,
+        bmLayA: null,
+        bmBackB: null,
         bmLayB: null,
         bmBackDraw: null,
         bmLayDraw: null,
+        bmStatus: 'SUSPENDED',
+        bmReason: res.reason,
       };
-    }
-    if (bExtremeFav && !aExtremeFav) {
-      return {
-        bmBackA: 201,
-        bmLayA: null,
-        bmBackB: null,
-        bmLayB: 1.005,
-        bmBackDraw: null,
-        bmLayDraw: null,
-      };
-    }
-  }
-
-  if (!isTestMatch && aB > 1 && bB > 1) {
-    const isAFav = aB <= bB;
-    const favBack = isAFav ? aB : bB;
-    const favLay = isAFav ? aL : bL;
-
-    let bmFavBack;
-    let bmFavLay;
-    if (favBack >= 100) {
-      bmFavBack = snapToBetfairTick(favBack);
-      bmFavLay = bmFavBack >= 1000
-        ? null
-        : snapToBetfairTick(Math.min(1000, bmFavBack + tickForPrice(bmFavBack)));
-    } else if (favBack <= 1.01) {
-      // Extreme favourite at 1.01 floor: BPExch hides Back & offers only Lay 1.005 vs Underdog Back 201
-      return {
-        bmBackA: isAFav ? null : 201,
-        bmLayA: isAFav ? 1.005 : null,
-        bmBackB: isAFav ? 201 : null,
-        bmLayB: isAFav ? null : 1.005,
-        bmBackDraw: null,
-        bmLayDraw: null,
-      };
-    } else if (favBack < 1.20) {
-      const effLay = favLay > favBack ? favLay : Number((favBack + 0.01).toFixed(2));
-      if (effLay - favBack <= 0.025) {
-        bmFavBack = roundFav((favBack + effLay) / 2);
-        bmFavLay = Number(Math.min(1000, bmFavBack + 0.01).toFixed(3));
-      } else {
-        bmFavBack = roundFav(favBack + 0.005);
-        bmFavLay = roundFav(Math.max(effLay, bmFavBack + 0.015));
-      }
-    } else {
-      bmFavBack = Number(favBack.toFixed(2));
-      const minLay = bmFavBack < 2 ? bmFavBack + 0.02 : bmFavBack + 0.02;
-      const effLay = favLay > bmFavBack ? Math.max(favLay, minLay) : minLay;
-      bmFavLay = Number(Math.min(1000, effLay).toFixed(2));
-    }
-
-    const pFavLay = bmFavLay ? 1 / Math.max(1.005, bmFavLay) : 0;
-    const pFavBack = bmFavBack ? 1 / Math.max(1.005, bmFavBack) : 0;
-    const rawDogBack = bmFavLay ? (pFavLay < 0.999 ? 1 / Math.max(0.001, 1 - pFavLay) : 1000) : null;
-    const rawDogLay = bmFavBack ? (pFavBack < 0.999 ? 1 / Math.max(0.001, 1 - pFavBack) : 1000) : null;
-    const bmDogBack = rawDogBack ? roundDog(rawDogBack) : null;
-    const minDogStep = bmDogBack && bmDogBack >= 100 ? tickForPrice(bmDogBack) : 0.01;
-    let bmDogLay = rawDogLay ? roundDog(rawDogLay) : null;
-    if (bmDogBack && bmDogBack < 1000 && bmDogLay && bmDogLay <= bmDogBack) {
-      bmDogLay = roundDog(Math.min(1000, bmDogBack + minDogStep));
     }
 
     return {
-      bmBackA: isAFav ? bmFavBack : bmDogBack,
-      bmLayA: isAFav ? bmFavLay : bmDogLay,
-      bmBackB: isAFav ? bmDogBack : bmFavBack,
-      bmLayB: isAFav ? bmDogLay : bmFavLay,
+      bmBackA: isAFav ? res.fav.back : res.dog.back,
+      bmLayA: isAFav ? res.fav.lay : res.dog.lay,
+      bmBackB: isAFav ? res.dog.back : res.fav.back,
+      bmLayB: isAFav ? res.dog.lay : res.fav.lay,
       bmBackDraw: null,
       bmLayDraw: null,
+      bmStatus: 'OPEN',
+      bmReason: null,
     };
   }
 
-  // Fallback / 3-way Test match runner pricing
-  const singleBack = (px) => (!px || px <= 1.01 ? null : (px >= 100 ? snapToBetfairTick(px) : roundFav(px)));
-  const singleLay = (bPx, lPx) => {
-    if (lPx && lPx <= 1.01 && (!bPx || bPx <= 1.01)) return 1.01;
-    if (!bPx) return null;
-    if (bPx >= 1000) return null;
-    if (bPx >= 100) return snapToBetfairTick(Math.min(1000, bPx + tickForPrice(bPx)));
-    if (bPx <= 1.02) return 1.02;
-    const base = lPx ? Math.max(lPx, bPx + 0.01) : (bPx + 0.02);
-    return roundFav(Math.min(1000, base));
+  // 3-way Test match runner pricing with strict range & ordering guards
+  const validPair = (b, l) =>
+    Boolean(b && l && b >= 1.01 && b <= 1000 && l >= 1.01 && l <= 1000 && b < l);
+  if (!validPair(aB, aL) || !validPair(bB, bL) || (dB && dL && !validPair(dB, dL))) {
+    return {
+      bmBackA: null,
+      bmLayA: null,
+      bmBackB: null,
+      bmLayB: null,
+      bmBackDraw: null,
+      bmLayDraw: null,
+      bmStatus: 'SUSPENDED',
+      bmReason: 'invalid test book',
+    };
+  }
+  return {
+    bmBackA: Number(aB.toFixed(2)),
+    bmLayA: Number(aL.toFixed(2)),
+    bmBackB: Number(bB.toFixed(2)),
+    bmLayB: Number(bL.toFixed(2)),
+    bmBackDraw: dB ? Number(dB.toFixed(2)) : null,
+    bmLayDraw: dL ? Number(dL.toFixed(2)) : null,
+    bmStatus: 'OPEN',
+    bmReason: null,
   };
-
-  const bmBackA = singleBack(aB);
-  const bmLayA = singleLay(bmBackA, aL);
-  const bmBackB = singleBack(bB);
-  const bmLayB = singleLay(bmBackB, bL);
-  const bmBackDraw = isTestMatch && dB ? singleBack(dB) : null;
-  const bmLayDraw = isTestMatch && (bmBackDraw || dL) ? singleLay(bmBackDraw, dL) : null;
-
-  return { bmBackA, bmLayA, bmBackB, bmLayB, bmBackDraw, bmLayDraw };
 }
 
 class OddsApiLiveService {
@@ -1970,15 +1900,31 @@ class OddsApiLiveService {
     }
 
     const matchOddsDepth = {
-      teamABack: teamALadderBack.length > 0 ? teamALadderBack : (teamABack ? [{ price: teamABack, volume: depthBackA }] : []),
-      teamALay: teamALadderLay.length > 0 ? teamALadderLay : (teamALay ? [{ price: teamALay, volume: depthLayA }] : []),
-      teamBBack: teamBLadderBack.length > 0 ? teamBLadderBack : (teamBBack ? [{ price: teamBBack, volume: depthBackB }] : []),
-      teamBLay: teamBLadderLay.length > 0 ? teamBLadderLay : (teamBLay ? [{ price: teamBLay, volume: depthLayB }] : []),
-      drawBack: isTestMatch ? (drawLadderBack.length > 0 ? drawLadderBack : (drawBack ? [{ price: drawBack, volume: drawBackVol || "100" }] : [])) : [],
-      drawLay: isTestMatch ? (drawLadderLay.length > 0 ? drawLadderLay : (drawLay ? [{ price: drawLay, volume: drawLayVol || "100" }] : [])) : [],
+      teamABack: teamALadderBack.length > 0 ? teamALadderBack : (teamABack ? [{ price: teamABack, volume: depthBackA || "" }] : []),
+      teamALay: teamALadderLay.length > 0 ? teamALadderLay : (teamALay ? [{ price: teamALay, volume: depthLayA || "" }] : []),
+      teamBBack: teamBLadderBack.length > 0 ? teamBLadderBack : (teamBBack ? [{ price: teamBBack, volume: depthBackB || "" }] : []),
+      teamBLay: teamBLadderLay.length > 0 ? teamBLadderLay : (teamBLay ? [{ price: teamBLay, volume: depthLayB || "" }] : []),
+      drawBack: isTestMatch ? (drawLadderBack.length > 0 ? drawLadderBack : (drawBack ? [{ price: drawBack, volume: drawBackVol || "" }] : [])) : [],
+      drawLay: isTestMatch ? (drawLadderLay.length > 0 ? drawLadderLay : (drawLay ? [{ price: drawLay, volume: drawLayVol || "" }] : [])) : [],
     };
 
-    // ─── Calculate Bookmaker Odds (BPExch zero-overround complementary pricing) ──
+    // ─── Validate Match Odds Exchange Book before release ────────────────────
+    const dbTeamANameEarly = needsSwap ? metadata.away : metadata.home;
+    const dbTeamBNameEarly = needsSwap ? metadata.home : metadata.away;
+    const bookToValidate = [
+      { name: dbTeamANameEarly, back: teamABack, lay: teamALay, backOdds: matchOddsDepth.teamABack, layOdds: matchOddsDepth.teamALay },
+      { name: dbTeamBNameEarly, back: teamBBack, lay: teamBLay, backOdds: matchOddsDepth.teamBBack, layOdds: matchOddsDepth.teamBLay },
+    ];
+    if (isTestMatch && (drawBack || drawLay)) {
+      bookToValidate.push({ name: "The Draw", back: drawBack, lay: drawLay, backOdds: matchOddsDepth.drawBack, layOdds: matchOddsDepth.drawLay });
+    }
+    const validation = validateMatchOddsBook(bookToValidate, { isExchange: isExchangeFeed });
+    const validatedMarketStatus = validation.valid ? "OPEN" : "SUSPENDED";
+    if (!validation.valid) {
+      console.warn(`[BookValidator] ⛔ Suspending Match Odds for ${matchId}: ${validation.reason}`);
+    }
+
+    // ─── Derive Guarded Bookmaker Odds (probability-space margin + end-game guard) ──
     const {
       bmBackA,
       bmLayA,
@@ -1986,15 +1932,28 @@ class OddsApiLiveService {
       bmLayB,
       bmBackDraw,
       bmLayDraw,
-    } = computeBookmakerOdds({
-      teamABack,
-      teamALay,
-      teamBBack,
-      teamBLay,
-      drawBack,
-      drawLay,
-      isTestMatch,
-    });
+      bmStatus,
+      bmReason,
+    } = validation.valid
+      ? computeBookmakerOdds({
+          teamABack,
+          teamALay,
+          teamBBack,
+          teamBLay,
+          drawBack,
+          drawLay,
+          isTestMatch,
+        })
+      : {
+          bmBackA: null,
+          bmLayA: null,
+          bmBackB: null,
+          bmLayB: null,
+          bmBackDraw: null,
+          bmLayDraw: null,
+          bmStatus: "SUSPENDED",
+          bmReason: `exchange validation failed: ${validation.reason}`,
+        };
 
     const statusLower = String(dbMatch?.score?.statusText || metadata?.statusText || metadata?.statusName || '').toLowerCase();
     const isAtStumps = Boolean(
@@ -2006,7 +1965,16 @@ class OddsApiLiveService {
       statusLower.includes('innings break')
     );
     const isBallChaloo = Boolean(isLiveNow && !isAtStumps && snapshot.exchangeBallSuspended);
-    const bmMarketStatus = (isAtStumps || isBallChaloo) ? "SUSPENDED" : "OPEN";
+    const bmMarketStatus = (isAtStumps || isBallChaloo || !validation.valid || bmStatus !== "OPEN") ? "SUSPENDED" : "OPEN";
+
+    // Diagnostic log on Bookmaker OPEN <-> SUSPENDED transitions for empirical threshold tuning
+    const prevBmStatus = this.oddsCache.get(matchId)?.bookmakerMarketStatus;
+    if (prevBmStatus && prevBmStatus !== bmMarketStatus) {
+      const isAFavLog = (Number(teamABack) || 9999) <= (Number(teamBBack) || 9999);
+      console.log(
+        `[BookmakerGuard] ${matchId} ${prevBmStatus} -> ${bmMarketStatus} | reason=${isBallChaloo ? 'ball_chaloo' : (isAtStumps ? 'break' : (bmReason || 'open'))} | fav=${isAFavLog ? `${teamABack}/${teamALay} (${depthBackA}/${depthLayA})` : `${teamBBack}/${teamBLay} (${depthBackB}/${depthLayB})`} | dog=${isAFavLog ? `${teamBBack}/${teamBLay}` : `${teamABack}/${teamALay}`}`
+      );
+    }
 
     // ─── Extract Market 278 (To Win the Coin Toss) from OddsPapi quotes ──
     let tossHomeBack = null, tossHomeLay = null, tossHomeBackVol = "100", tossHomeLayVol = "100";
@@ -2065,12 +2033,13 @@ class OddsApiLiveService {
       bookmakerLayB: bmLayB,
       bookmakerBackDraw: bmBackDraw,
       bookmakerLayDraw: bmLayDraw,
-      bookmakerDepthBackA: "100",
-      bookmakerDepthLayA: "100",
-      bookmakerDepthBackB: "100",
-      bookmakerDepthLayB: "100",
-      bookmakerDepthBackDraw: "100",
-      bookmakerDepthLayDraw: "100",
+      bookmakerDepthBackA: "",
+      bookmakerDepthLayA: "",
+      bookmakerDepthBackB: "",
+      bookmakerDepthLayB: "",
+      bookmakerDepthBackDraw: "",
+      bookmakerDepthLayDraw: "",
+      marketStatus: validatedMarketStatus,
       bookmakerMarketStatus: bmMarketStatus,
       ballChaloo: isBallChaloo,
       tossBackA: tossBackA || 1.98,
@@ -2195,26 +2164,26 @@ class OddsApiLiveService {
       const bmRunnersList = [
         {
           name: dbTeamAName,
-          back: bmBackA,
-          lay: bmLayA,
-          depthBack: "100",
-          depthLay: "100",
+          back: bmMarketStatus === "OPEN" ? bmBackA : null,
+          lay: bmMarketStatus === "OPEN" ? bmLayA : null,
+          depthBack: "",
+          depthLay: "",
         },
         {
           name: dbTeamBName,
-          back: bmBackB,
-          lay: bmLayB,
-          depthBack: "100",
-          depthLay: "100",
+          back: bmMarketStatus === "OPEN" ? bmBackB : null,
+          lay: bmMarketStatus === "OPEN" ? bmLayB : null,
+          depthBack: "",
+          depthLay: "",
         },
       ];
       if (isTestMatch && bmBackDraw) {
         bmRunnersList.push({
           name: "The Draw",
-          back: bmBackDraw,
-          lay: bmLayDraw,
-          depthBack: "100",
-          depthLay: "100",
+          back: bmMarketStatus === "OPEN" ? bmBackDraw : null,
+          lay: bmMarketStatus === "OPEN" ? bmLayDraw : null,
+          depthBack: "",
+          depthLay: "",
         });
       }
 
@@ -2222,7 +2191,7 @@ class OddsApiLiveService {
         matchId: String(matchId), // string for frontend Map lookup
         matchIdNum: Number(matchId), // number for legacy listeners
         updatedAt: now,
-        marketStatus: "OPEN",
+        marketStatus: validatedMarketStatus,
         runners: runnersList,
         matchOddsDepth,
         bookmakerMarketStatus: bmMarketStatus,
@@ -2348,7 +2317,7 @@ class OddsApiLiveService {
       oddsApiEventId: eventId,
       teamA: dbTeamAName,
       teamB: dbTeamBName,
-      marketStatus: "OPEN",
+      marketStatus: validatedMarketStatus,
     });
   }
 
