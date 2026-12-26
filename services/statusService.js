@@ -72,7 +72,14 @@ function evaluateMatchCompletion(match, now) {
         }
     }
 
-    // 1. Explicit API / statusText finished marker (skip if active Betfair Exchange markets are still open & trading)
+    const bothTeamsBatted = (p1Score > 0 || p1Wickets > 0) && (p2Score > 0 || p2Wickets > 0);
+    const isInningsBreak = Boolean(
+        statusText.includes('innings break') ||
+        statusText.includes('target ') ||
+        (target > 0 && ((p1Score > 0 && p2Score === 0 && p2Wickets === 0) || (p2Score > 0 && p1Score === 0 && p1Wickets === 0)))
+    );
+
+    // 1. Explicit API / statusText finished marker (skip during innings break or while exchange markets are open)
     const hasOpenExchangeTrading = Boolean(
         match.marketStatus === 'OPEN' &&
         match.backOddsA > 1.02 &&
@@ -80,13 +87,19 @@ function evaluateMatchCompletion(match, now) {
         match.backOddsA < 20 &&
         match.backOddsB < 20
     );
-    if ((statusText === 'finished' || statusText === 'ended' || statusText === 'completed' || oversStr === 'final') && !hasOpenExchangeTrading) {
+    if (
+        (statusText === 'finished' || statusText === 'ended' || statusText === 'completed' || oversStr === 'final') &&
+        !hasOpenExchangeTrading &&
+        !isInningsBreak &&
+        (bothTeamsBatted || innings >= 2)
+    ) {
         const winner = p1Score > p2Score ? match.teamA : (p2Score > p1Score ? match.teamB : (p1Score > 0 ? 'TIE' : 'VOID'));
         return { isCompleted: true, winner, reason: 'STATUS_TEXT_FINISHED' };
     }
 
-    // 2. Chasing target reached (2nd innings)
-    if (target > 0) {
+    // 2. Chasing milestones (strictly ONLY in 2nd innings after the chasing team has started batting)
+    const isTrueSecondInningsChase = target > 0 && innings >= 2 && bothTeamsBatted;
+    if (isTrueSecondInningsChase) {
         if (battingTeam === 'teamB' && p2Score >= target) {
             return { isCompleted: true, winner: match.teamB, reason: 'TARGET_CHASED_BY_TEAM_B' };
         }

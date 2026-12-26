@@ -281,12 +281,17 @@ const updateLiveScores = async (io) => {
                 liveData.status?.statusId === 2
             );
 
-            const isTargetReached = parsedScore.target > 0 && (
+            const p1Wkts = parseInt(String(teamA_score).split('/')[1], 10) || Number(parsedScore.teamA_wickets) || 0;
+            const p2Wkts = parseInt(String(teamB_score).split('/')[1], 10) || Number(parsedScore.teamB_wickets) || 0;
+            const bothTeamsBatted = (p1Total > 0 || p1Wkts > 0) && (p2Total > 0 || p2Wkts > 0);
+            const isSecondInningsChasing = parsedScore.target > 0 && (parsedScore.innings >= 2) && bothTeamsBatted;
+
+            const isTargetReached = isSecondInningsChasing && (
                 (parsedScore.battingTeam === 'teamB' && p2Total >= parsedScore.target) ||
                 (parsedScore.battingTeam === 'teamA' && p1Total >= parsedScore.target)
             );
 
-            const isBallsExhausted = parsedScore.target > 0 && parsedScore.remBalls === 0 && parsedScore.remRuns > 0;
+            const isBallsExhausted = isSecondInningsChasing && parsedScore.remBalls === 0 && parsedScore.remRuns > 0;
 
             let isApiConfirmedFinished = isApiFinished;
             if (isApiFinished) {
