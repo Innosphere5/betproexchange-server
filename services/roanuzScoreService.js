@@ -706,6 +706,9 @@ class RoanuzScoreService {
     this.fixturesRefreshPromise = null;
     this.roanuzDbMatchCache = new Map(); // roanuzKey -> { matches, fetchedAt }
     this.lastPreTossCheck = new Map(); // roanuzKey -> timestampMs
+    this.lastBallByBallCache = new Map(); // roanuzKey -> { data, fetchedAt }
+    this.lastScoreDbPersistAt = new Map(); // matchDbId -> timestampMs
+    this.lastScoreFancyAt = new Map(); // matchDbId -> timestampMs
     this.verifiedActiveEvicted = new Set(); // matchDbId -> ensures stale Supabase/Redis results are purged on startup
     this.lastSyncOk = null;
     this.lastSyncAt = 0;
@@ -956,10 +959,29 @@ class RoanuzScoreService {
 
       await Promise.all(activeMatches.map(async (activeMatch) => {
         try {
-          // Fetch full match detail & ball-by-ball in parallel
+          // Fetch full match detail & ball-by-ball in parallel, but cap ball-by-ball wait at 1500ms
+          // so a slow commentary payload never delays the live score emitted from getMatch().
+          const cachedBbb = this.lastBallByBallCache.get(activeMatch.key)?.data || null;
+          let bbbTimeoutId = null;
+          const bbbFastPromise = Promise.race([
+            roanuzClient.getBallByBall(activeMatch.key)
+              .then((res) => {
+                if (res) {
+                  this.lastBallByBallCache.set(activeMatch.key, { data: res, fetchedAt: Date.now() });
+                }
+                return res;
+              })
+              .catch(() => cachedBbb),
+            new Promise((resolve) => {
+              bbbTimeoutId = setTimeout(() => resolve(cachedBbb), 1500);
+            })
+          ]).finally(() => {
+            if (bbbTimeoutId) clearTimeout(bbbTimeoutId);
+          });
+
           const [matchDetail, ballByBall] = await Promise.all([
             roanuzClient.getMatch(activeMatch.key),
-            roanuzClient.getBallByBall(activeMatch.key).catch(() => null)
+            bbbFastPromise
           ]);
 
           const matchData = matchDetail?.data;
@@ -1032,11 +1054,113 @@ class RoanuzScoreService {
             if (!parsed) continue;
 
             const altDbId = String(matchDbId).startsWith('id') ? String(matchDbId).replace(/^id/, '') : ('id' + String(matchDbId));
+            const scoreSig = buildScoreSignature(parsed);
+            const scoreChanged = lastEmittedScoreSigs.get(String(matchDbId)) !== scoreSig;
+            const nowMs = Date.now();
+            const isNewDelivery = Boolean(parsed.lastBallKey && lastEmittedBallKeys.get(String(matchDbId)) !== parsed.lastBallKey);
+            const wasFalselyCompleted = Boolean(matchInDb && (matchInDb.status === 'completed' || matchInDb.status === 'resulted' || matchInDb.winner));
 
-            // Update memory cache for both IDs
+            // Update in-memory cache immediately
             this.memoryCache.set(matchDbId, parsed);
             this.memoryCache.set(altDbId, parsed);
             this.memoryCache.set(String(matchData.key), parsed);
+
+            // ⚡ ZERO-DELAY HOT PATH: Emit Socket.IO score & delivery events BEFORE Redis/DB/Fancy work
+            if (this.io && (scoreChanged || isNewDelivery)) {
+              const socketPayload = {
+                matchId: matchDbId,
+                status: parsed.status,
+                winner: parsed.winner || null,
+                teamA_runs: parsed.teamA_runs,
+                teamB_runs: parsed.teamB_runs,
+                teamA_wickets: parsed.teamA_wickets,
+                teamB_wickets: parsed.teamB_wickets,
+                overs: parsed.overs,
+                wickets: parsed.wickets,
+                target: parsed.target,
+                runRate: parsed.runRate,
+                reqRunRate: parsed.reqRunRate,
+                thisOver: parsed.thisOver,
+                prevOver: parsed.prevOver,
+                inningsStats: parsed.inningsStats,
+                remRuns: parsed.remRuns,
+                remBalls: parsed.remBalls,
+                battingTeam: parsed.battingTeam,
+                battingTeamName: parsed.battingTeamName,
+                bowlingTeamName: parsed.bowlingTeamName,
+                innings: parsed.innings,
+                statusText: parsed.statusText,
+                batsmen: parsed.batsmen,
+                bowler: parsed.bowler,
+                lastBall: parsed.lastBall,
+                lastBallEvent: parsed.lastBallEvent,
+                lastBallKey: parsed.lastBallKey,
+                lastBallSpeakText: parsed.lastBallSpeakText,
+                lastBallAudioClip: getAudioClipForLabel(parsed.lastBallEvent),
+                tossWinner: parsed.tossWinner,
+                tossDecision: parsed.tossDecision,
+                periods: parsed.periods,
+                emittedAt: nowMs
+              };
+
+              if (scoreChanged) {
+                lastEmittedScoreSigs.set(String(matchDbId), scoreSig);
+                if (lastEmittedScoreSigs.size > 500) {
+                  const oldest = lastEmittedScoreSigs.keys().next().value;
+                  lastEmittedScoreSigs.delete(oldest);
+                }
+                this.io.emit('live_score_update', socketPayload);
+                this.io.emit('live_score_update', { ...socketPayload, matchId: altDbId });
+                if (String(matchData.key) !== matchDbId && String(matchData.key) !== altDbId) {
+                  this.io.emit('live_score_update', { ...socketPayload, matchId: String(matchData.key) });
+                }
+              }
+
+              if (isNewDelivery) {
+                lastEmittedBallKeys.set(String(matchDbId), parsed.lastBallKey);
+                if (lastEmittedBallKeys.size > 500) {
+                  const oldest = lastEmittedBallKeys.keys().next().value;
+                  lastEmittedBallKeys.delete(oldest);
+                }
+                try {
+                  const oddsApiLiveService = require('./oddsApiLiveService');
+                  oddsApiLiveService.clearBallChaloo(matchDbId, { emit: false, reason: 'roanuz_delivery' });
+                  const oddsSyncEngine = require('./oddsSyncEngine');
+                  oddsSyncEngine.notifyBallEvent(matchDbId, parsed.lastBallEvent);
+                } catch (_) {}
+                const ballPayload = {
+                  matchId: String(matchDbId),
+                  altMatchId: altDbId,
+                  event: parsed.lastBallEvent || '',
+                  speakText: parsed.lastBallSpeakText || '',
+                  audioClip: getAudioClipForLabel(parsed.lastBallEvent),
+                  ballChaloo: false,
+                  ballKey: parsed.lastBallKey,
+                  overs: parsed.overs,
+                  thisOver: parsed.thisOver,
+                  lastBall: parsed.lastBall,
+                  innings: parsed.innings,
+                  teamA_runs: parsed.teamA_runs,
+                  teamB_runs: parsed.teamB_runs,
+                  teamA_wickets: parsed.teamA_wickets,
+                  teamB_wickets: parsed.teamB_wickets,
+                  wickets: parsed.wickets,
+                  emittedAt: nowMs,
+                };
+                this.io.emit('ball_event_update', ballPayload);
+                if (this.io.to) {
+                  this.io.to(`match:${matchDbId}`).emit('ball_event_update', ballPayload);
+                }
+              }
+            }
+
+            // Skip redundant Redis/MongoDB/Fancy churn when nothing changed (< 10s heartbeat)
+            const lastPersistAt = this.lastScoreDbPersistAt.get(matchDbId) || 0;
+            const shouldPersist = scoreChanged || isNewDelivery || wasFalselyCompleted || parsed.status === 'completed' || (nowMs - lastPersistAt >= 10000);
+            if (!shouldPersist) {
+              continue;
+            }
+            this.lastScoreDbPersistAt.set(matchDbId, nowMs);
 
             // Update Redis cache (12s) and evict stale match cache when score/ball changes
             redisCache.setScore(matchDbId, parsed, 12000).catch(() => { });
@@ -1106,8 +1230,6 @@ class RoanuzScoreService {
             if (parsed.tossWinner) dbPayload.tossWinner = parsed.tossWinner;
             if (parsed.tossDecision) dbPayload.tossDecision = parsed.tossDecision;
 
-            const wasFalselyCompleted = Boolean(matchInDb && (matchInDb.status === 'completed' || matchInDb.status === 'resulted' || matchInDb.winner));
-
             if (parsed.status === 'completed') {
               dbPayload.marketStatus = 'CLOSED';
               dbPayload.bookmakerMarketStatus = 'CLOSED';
@@ -1127,7 +1249,6 @@ class RoanuzScoreService {
                 console.error('[Roanuz] Settlement trigger error:', err.message);
               });
             } else if (wasFalselyCompleted) {
-              // Immediately reopen falsely-completed match and purge stale Redis/Supabase result cache
               dbPayload.status = 'live';
               dbPayload.winner = null;
               dbPayload.completedAt = null;
@@ -1161,127 +1282,37 @@ class RoanuzScoreService {
               this._scheduledDbWrite(matchDbId, dbPayload);
             }
 
-            // Emit real-time Socket.IO events to clients
+            // Trigger fancy markets pricing only on score changes (or >= 3s throttle) to keep Render CPU free
             if (this.io) {
-              const socketPayload = {
-                matchId: matchDbId,
-                status: parsed.status,
-                winner: parsed.winner || null,
-                teamA_runs: parsed.teamA_runs,
-                teamB_runs: parsed.teamB_runs,
-                teamA_wickets: parsed.teamA_wickets,
-                teamB_wickets: parsed.teamB_wickets,
-                overs: parsed.overs,
-                wickets: parsed.wickets,
-                target: parsed.target,
-                runRate: parsed.runRate,
-                reqRunRate: parsed.reqRunRate,
-                thisOver: parsed.thisOver,
-                prevOver: parsed.prevOver,
-                inningsStats: parsed.inningsStats,
-                remRuns: parsed.remRuns,
-                remBalls: parsed.remBalls,
-                battingTeam: parsed.battingTeam,
-                battingTeamName: parsed.battingTeamName,
-                bowlingTeamName: parsed.bowlingTeamName,
-                innings: parsed.innings,
-                statusText: parsed.statusText,
-                batsmen: parsed.batsmen,
-                bowler: parsed.bowler,
-                lastBall: parsed.lastBall,
-                lastBallEvent: parsed.lastBallEvent,
-                lastBallKey: parsed.lastBallKey,
-                lastBallSpeakText: parsed.lastBallSpeakText,
-                lastBallAudioClip: getAudioClipForLabel(parsed.lastBallEvent),
-                tossWinner: parsed.tossWinner,
-                tossDecision: parsed.tossDecision,
-                periods: parsed.periods
-              };
-
-              const altId = String(matchDbId).startsWith('id')
-                ? String(matchDbId).replace(/^id/, '')
-                : ('id' + String(matchDbId));
-              const scoreSig = buildScoreSignature(parsed);
-              const scoreChanged = lastEmittedScoreSigs.get(String(matchDbId)) !== scoreSig;
-              if (scoreChanged) {
-                lastEmittedScoreSigs.set(String(matchDbId), scoreSig);
-                if (lastEmittedScoreSigs.size > 500) {
-                  const oldest = lastEmittedScoreSigs.keys().next().value;
-                  lastEmittedScoreSigs.delete(oldest);
-                }
-                socketPayload.emittedAt = Date.now();
-                this.io.emit('live_score_update', socketPayload);
-                // Emit with alternate 'id' prefix so no frontend check fails
-                this.io.emit('live_score_update', { ...socketPayload, matchId: altId });
-                // Emit for Roanuz key if different
-                if (String(matchData.key) !== matchDbId && String(matchData.key) !== altId) {
-                  this.io.emit('live_score_update', { ...socketPayload, matchId: String(matchData.key) });
-                }
-              }
-
-              if (parsed.lastBallKey && lastEmittedBallKeys.get(String(matchDbId)) !== parsed.lastBallKey) {
-                lastEmittedBallKeys.set(String(matchDbId), parsed.lastBallKey);
-                if (lastEmittedBallKeys.size > 500) {
-                  const oldest = lastEmittedBallKeys.keys().next().value;
-                  lastEmittedBallKeys.delete(oldest);
-                }
+              const prevFancyAt = this.lastScoreFancyAt.get(matchDbId) || 0;
+              if (scoreChanged || isNewDelivery || (nowMs - prevFancyAt >= 3000)) {
+                this.lastScoreFancyAt.set(matchDbId, nowMs);
                 try {
+                  const fancyMarketsService = require('./fancyMarketsService');
+                  fancyMarketsService.handleLiveMatchOdds(matchDbId, this.io);
                   const oddsApiLiveService = require('./oddsApiLiveService');
-                  oddsApiLiveService.clearBallChaloo(matchDbId, { emit: false, reason: 'roanuz_delivery' });
-                  const oddsSyncEngine = require('./oddsSyncEngine');
-                  oddsSyncEngine.notifyBallEvent(matchDbId, parsed.lastBallEvent);
-                } catch (_) {}
-                const ballPayload = {
-                  matchId: String(matchDbId),
-                  altMatchId: altId,
-                  event: parsed.lastBallEvent || '',
-                  speakText: parsed.lastBallSpeakText || '',
-                  audioClip: getAudioClipForLabel(parsed.lastBallEvent),
-                  ballChaloo: false,
-                  ballKey: parsed.lastBallKey,
-                  overs: parsed.overs,
-                  thisOver: parsed.thisOver,
-                  lastBall: parsed.lastBall,
-                  innings: parsed.innings,
-                  teamA_runs: parsed.teamA_runs,
-                  teamB_runs: parsed.teamB_runs,
-                  teamA_wickets: parsed.teamA_wickets,
-                  teamB_wickets: parsed.teamB_wickets,
-                  wickets: parsed.wickets,
-                  emittedAt: Date.now(),
-                };
-                this.io.emit('ball_event_update', ballPayload);
-                if (this.io.to) {
-                  this.io.to(`match:${matchDbId}`).emit('ball_event_update', ballPayload);
-                }
-              }
-
-              // Trigger fancy markets pricing, live score-implied odds when exchange quotes are missing/stale, and suspension engine
-              try {
-                const fancyMarketsService = require('./fancyMarketsService');
-                fancyMarketsService.handleLiveMatchOdds(matchDbId, this.io);
-                const oddsApiLiveService = require('./oddsApiLiveService');
-                const hasRealExchangeInDb = Boolean(
-                  matchInDb?.backOddsA > 1 &&
-                  matchInDb?.backOddsB > 1 &&
-                  matchInDb?.bookmaker &&
-                  matchInDb.bookmaker !== 'synthetic-implied' &&
-                  !(matchInDb.backOddsA === 1.6 && matchInDb.backOddsB === 2.4)
-                );
-                const needsLiveScoreOdds =
-                  parsed.status === 'live' &&
-                  !oddsApiLiveService.hasFreshExchangeQuotes(matchDbId, 180000) &&
-                  (
-                    !matchInDb?.backOddsA ||
-                    !matchInDb?.backOddsB ||
-                    matchInDb?.bookmaker === 'synthetic-implied' ||
-                    (parsed.format === 'TEST' && !matchInDb?.backOddsDraw) ||
-                    !hasRealExchangeInDb
+                  const hasRealExchangeInDb = Boolean(
+                    matchInDb?.backOddsA > 1 &&
+                    matchInDb?.backOddsB > 1 &&
+                    matchInDb?.bookmaker &&
+                    matchInDb.bookmaker !== 'synthetic-implied' &&
+                    !(matchInDb.backOddsA === 1.6 && matchInDb.backOddsB === 2.4)
                   );
-                if (needsLiveScoreOdds) {
-                  oddsApiLiveService.syncSyntheticOddsForMatch(matchDbId, this.io).catch(() => { });
-                }
-              } catch (fErr) { }
+                  const needsLiveScoreOdds =
+                    parsed.status === 'live' &&
+                    !oddsApiLiveService.hasFreshExchangeQuotes(matchDbId, 180000) &&
+                    (
+                      !matchInDb?.backOddsA ||
+                      !matchInDb?.backOddsB ||
+                      matchInDb?.bookmaker === 'synthetic-implied' ||
+                      (parsed.format === 'TEST' && !matchInDb?.backOddsDraw) ||
+                      !hasRealExchangeInDb
+                    );
+                  if (needsLiveScoreOdds) {
+                    oddsApiLiveService.syncSyntheticOddsForMatch(matchDbId, this.io).catch(() => { });
+                  }
+                } catch (fErr) { }
+              }
             }
           }
         } catch (mErr) {
