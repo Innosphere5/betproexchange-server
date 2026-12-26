@@ -16,6 +16,7 @@ const {
   snapToBetfairTick,
   tickForPrice,
 } = require("./matchWinProbability");
+const oddsSyncEngine = require("./oddsSyncEngine");
 require("dotenv").config();
 
 // ─── Configuration ─────────────────────────────────────────────────────────────
@@ -2234,12 +2235,39 @@ class OddsApiLiveService {
         tossMarketStatus: oddsPayload.tossMarketStatus,
       };
 
-      this.io.emit("market_odds_update", marketUpdatePayload);
+      const sidEmit = String(matchId);
+      const altIdEmit = sidEmit.startsWith("id") ? sidEmit.replace(/^id/, "") : ("id" + sidEmit);
+      const emitMarketUpdate = (stampedPayload) => {
+        this.io.emit("market_odds_update", stampedPayload);
+        try {
+          const redisCache = require('./upstashRedisCache');
+          redisCache.setOdds(sidEmit, stampedPayload, 60000).catch(() => {});
+          redisCache.setOdds(sidEmit.toLowerCase(), stampedPayload, 60000).catch(() => {});
+          redisCache.setOdds(altIdEmit, stampedPayload, 60000).catch(() => {});
+          redisCache.setOdds(altIdEmit.toLowerCase(), stampedPayload, 60000).catch(() => {});
+          if (corePriceChanged) {
+            redisCache.del(`bpx:match:${sidEmit}`).catch(() => {});
+            redisCache.del(`bpx:match:${sidEmit.toLowerCase()}`).catch(() => {});
+            redisCache.del(`bpx:match:${altIdEmit}`).catch(() => {});
+          }
+        } catch (rErr) {}
+      };
+
+      oddsSyncEngine.schedule(
+        matchId,
+        marketUpdatePayload,
+        emitMarketUpdate,
+        {
+          isLive: isLiveNow,
+          isBallChaloo: isBallChaloo,
+          isImmediate: Boolean(isBallChaloo || marketUpdatePayload.marketStatus === "SUSPENDED"),
+        }
+      );
 
       // Sync BALL CHALOO!! audio/visual cue & Fancy 2 suspension when a live market suspends for ball-in-play
       const wasBallChaloo = Boolean(cached?.ballChaloo || this.isBallChalooActive(matchId));
-      const sid = String(matchId);
-      const altId = sid.startsWith("id") ? sid.replace(/^id/, "") : ("id" + sid);
+      const sid = sidEmit;
+      const altId = altIdEmit;
 
       if (isBallChaloo && !wasBallChaloo) {
         const existingEntry = this.ballChalooState.get(sid) || this.ballChalooState.get(altId);
@@ -2284,20 +2312,6 @@ class OddsApiLiveService {
         };
         this.io.emit("ball_event_update", clearPayload);
       }
-
-      // ⚡ Fast Upstash Redis Cache for Market Odds
-      try {
-        const redisCache = require('./upstashRedisCache');
-        redisCache.setOdds(sid, marketUpdatePayload, 60000).catch(() => {});
-        redisCache.setOdds(sid.toLowerCase(), marketUpdatePayload, 60000).catch(() => {});
-        redisCache.setOdds(altId, marketUpdatePayload, 60000).catch(() => {});
-        redisCache.setOdds(altId.toLowerCase(), marketUpdatePayload, 60000).catch(() => {});
-        if (corePriceChanged) {
-          redisCache.del(`bpx:match:${sid}`).catch(() => {});
-          redisCache.del(`bpx:match:${sid.toLowerCase()}`).catch(() => {});
-          redisCache.del(`bpx:match:${altId}`).catch(() => {});
-        }
-      } catch (rErr) {}
 
       // Seamlessly trigger real-time Tied Match, Fancy 2, Figure, and Even-Odd markets update
       // Instant on BALL CHALOO!! toggles; throttled to >=1000ms on rapid WS ticks to keep event loop fast

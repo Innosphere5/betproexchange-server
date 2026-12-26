@@ -3,8 +3,35 @@ const roanuzClient = require('./roanuzClient');
 const redisCache = require('./upstashRedisCache');
 const { classifyBallEvent, getAudioClipForLabel } = require('../utils/ballEventClassifier');
 
-// Track last emitted ballKey per match so synchronized `ball_event_update` fires at most once per delivery
+// Track last emitted ballKey & score signature per match so unchanged polls never spam WebSockets
 const lastEmittedBallKeys = new Map();
+const lastEmittedScoreSigs = new Map();
+
+function buildScoreSignature(parsed) {
+  if (!parsed) return '';
+  const batSig = Array.isArray(parsed.batsmen)
+    ? parsed.batsmen.map(b => `${b.name}:${b.runs}:${b.balls}`).join(',')
+    : '';
+  const bowlSig = parsed.bowler
+    ? `${parsed.bowler.name}:${parsed.bowler.overs}:${parsed.bowler.runs}:${parsed.bowler.wickets}`
+    : '';
+  const overSig = Array.isArray(parsed.thisOver) ? parsed.thisOver.join(' ') : '';
+  return [
+    parsed.status,
+    parsed.winner || '',
+    parsed.teamA_runs,
+    parsed.teamB_runs,
+    parsed.overs,
+    parsed.wickets,
+    parsed.target,
+    parsed.innings,
+    parsed.lastBallKey || '',
+    parsed.statusText || '',
+    overSig,
+    batSig,
+    bowlSig,
+  ].join('|');
+}
 
 /**
  * Normalizes team names for fuzzy matching between odds providers and Roanuz.
@@ -667,7 +694,8 @@ class RoanuzScoreService {
     this.syncStartedAt = 0;
     this.timer = null;
     this.io = null;
-    this.pollIntervalLive = 500;  // 500ms sub-second ball ticker during active live matches
+    const configuredPollMs = Number(process.env.ROANUZ_LIVE_POLL_MS);
+    this.pollIntervalLive = Number.isFinite(configuredPollMs) && configuredPollMs >= 250 ? configuredPollMs : 400; // 400ms low-latency ball ticker
     this.pollIntervalIdle = 6000;  // 6 seconds when idle / waiting
     this.SYNC_TIMEOUT_MS = 15000;  // Safety timeout
 
@@ -1170,11 +1198,26 @@ class RoanuzScoreService {
                 periods: parsed.periods
               };
 
-              this.io.emit('live_score_update', socketPayload);
-
               const altId = String(matchDbId).startsWith('id')
                 ? String(matchDbId).replace(/^id/, '')
                 : ('id' + String(matchDbId));
+              const scoreSig = buildScoreSignature(parsed);
+              const scoreChanged = lastEmittedScoreSigs.get(String(matchDbId)) !== scoreSig;
+              if (scoreChanged) {
+                lastEmittedScoreSigs.set(String(matchDbId), scoreSig);
+                if (lastEmittedScoreSigs.size > 500) {
+                  const oldest = lastEmittedScoreSigs.keys().next().value;
+                  lastEmittedScoreSigs.delete(oldest);
+                }
+                socketPayload.emittedAt = Date.now();
+                this.io.emit('live_score_update', socketPayload);
+                // Emit with alternate 'id' prefix so no frontend check fails
+                this.io.emit('live_score_update', { ...socketPayload, matchId: altId });
+                // Emit for Roanuz key if different
+                if (String(matchData.key) !== matchDbId && String(matchData.key) !== altId) {
+                  this.io.emit('live_score_update', { ...socketPayload, matchId: String(matchData.key) });
+                }
+              }
 
               if (parsed.lastBallKey && lastEmittedBallKeys.get(String(matchDbId)) !== parsed.lastBallKey) {
                 lastEmittedBallKeys.set(String(matchDbId), parsed.lastBallKey);
@@ -1185,6 +1228,8 @@ class RoanuzScoreService {
                 try {
                   const oddsApiLiveService = require('./oddsApiLiveService');
                   oddsApiLiveService.clearBallChaloo(matchDbId, { emit: false, reason: 'roanuz_delivery' });
+                  const oddsSyncEngine = require('./oddsSyncEngine');
+                  oddsSyncEngine.notifyBallEvent(matchDbId, parsed.lastBallEvent);
                 } catch (_) {}
                 const ballPayload = {
                   matchId: String(matchDbId),
@@ -1209,14 +1254,6 @@ class RoanuzScoreService {
                 if (this.io.to) {
                   this.io.to(`match:${matchDbId}`).emit('ball_event_update', ballPayload);
                 }
-              }
-
-              // Emit with alternate 'id' prefix so no frontend check fails
-              this.io.emit('live_score_update', { ...socketPayload, matchId: altId });
-
-              // Emit for Roanuz key if different
-              if (String(matchData.key) !== matchDbId && String(matchData.key) !== altId) {
-                this.io.emit('live_score_update', { ...socketPayload, matchId: String(matchData.key) });
               }
 
               // Trigger fancy markets pricing, live score-implied odds when exchange quotes are missing/stale, and suspension engine

@@ -255,7 +255,7 @@ class RoanuzClient {
    */
   async getMatch(matchKey) {
     if (!matchKey) throw new Error('matchKey is required');
-    return this.request(`match/${matchKey}/`);
+    return this.request(`match/${matchKey}/`, { timeout: 3500 });
   }
 
   /**
@@ -264,7 +264,7 @@ class RoanuzClient {
    */
   async getBallByBall(matchKey) {
     if (!matchKey) throw new Error('matchKey is required');
-    return this.request(`match/${matchKey}/ball-by-ball/`);
+    return this.request(`match/${matchKey}/ball-by-ball/`, { timeout: 3500 });
   }
 }
 
