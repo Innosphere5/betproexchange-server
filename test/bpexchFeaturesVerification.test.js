@@ -63,8 +63,8 @@ test('Feature 2: 30-minute absolute JWT expiration rejects expired tokens via au
   assert.equal(body.error, 'Token is not valid');
 });
 
-test('Feature 3a: Odds rate logic queues Back & Lay when exceeded above live rate, matches when live reaches target, and immediately matches decreased odds', () => {
-  // Back: live = 1.1, bet @ 1.3 -> OPEN
+test('Feature 3a: Odds rate logic queues BOTH increased and decreased Back & Lay in OPEN bets, and matches only at existing price', () => {
+  // Back: live = 1.1, user increases to 1.3 -> OPEN
   const backOpen = evaluateOddsExecution({
     betType: 'back',
     marketType: 'match_odds',
@@ -73,8 +73,9 @@ test('Feature 3a: Odds rate logic queues Back & Lay when exceeded above live rat
     orderMode: 'OPEN',
   });
   assert.equal(backOpen.action, 'OPEN');
+  assert.equal(backOpen.executionOdds, 1.3);
 
-  // Back: live reaches 1.3 -> MATCH
+  // Back: live reaches exact 1.3 -> MATCH
   const backMatch = evaluateOddsExecution({
     betType: 'back',
     marketType: 'match_odds',
@@ -85,7 +86,7 @@ test('Feature 3a: Odds rate logic queues Back & Lay when exceeded above live rat
   assert.equal(backMatch.action, 'MATCH');
   assert.equal(backMatch.executionOdds, 1.3);
 
-  // Back: live = 1.3, user decreases odds to 1.1 -> matches immediately at favorable 1.3
+  // Back: live = 1.3, user decreases odds to 1.1 -> MUST go to OPEN (NOT match at 1.3)
   const backDecreased = evaluateOddsExecution({
     betType: 'back',
     marketType: 'match_odds',
@@ -93,10 +94,10 @@ test('Feature 3a: Odds rate logic queues Back & Lay when exceeded above live rat
     validOdds: [1.3],
     orderMode: 'OPEN',
   });
-  assert.equal(backDecreased.action, 'MATCH');
-  assert.equal(backDecreased.executionOdds, 1.3);
+  assert.equal(backDecreased.action, 'OPEN');
+  assert.equal(backDecreased.executionOdds, 1.1);
 
-  // Lay: live = 1.1, user exceeds odds to 1.3 -> OPEN until live rises to >= 1.3
+  // Lay: live = 1.1, user increases odds to 1.3 -> OPEN until live hits 1.3
   const layExceededOpen = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
@@ -105,6 +106,7 @@ test('Feature 3a: Odds rate logic queues Back & Lay when exceeded above live rat
     orderMode: 'OPEN',
   });
   assert.equal(layExceededOpen.action, 'OPEN');
+  assert.equal(layExceededOpen.executionOdds, 1.3);
 
   const layExceededMatch = evaluateOddsExecution({
     betType: 'lay',
@@ -116,16 +118,16 @@ test('Feature 3a: Odds rate logic queues Back & Lay when exceeded above live rat
   assert.equal(layExceededMatch.action, 'MATCH');
   assert.equal(layExceededMatch.executionOdds, 1.3);
 
-  // Lay: live = 1.3, user decreases odds to 1.1 -> matches immediately at 1.3
-  const layDecreasedMatch = evaluateOddsExecution({
+  // Lay: live = 1.3, user decreases odds to 1.1 -> MUST go to OPEN (NOT match at 1.3)
+  const layDecreasedOpen = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
     requestedOdds: 1.1,
     validOdds: [1.3],
     orderMode: 'OPEN',
   });
-  assert.equal(layDecreasedMatch.action, 'MATCH');
-  assert.equal(layDecreasedMatch.executionOdds, 1.3);
+  assert.equal(layDecreasedOpen.action, 'OPEN');
+  assert.equal(layDecreasedOpen.executionOdds, 1.1);
 });
 
 test('Feature 3b: Open bets do NOT show Profit/Loss until matched; matched bets DO show Profit/Loss', () => {

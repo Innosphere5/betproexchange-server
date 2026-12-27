@@ -296,11 +296,13 @@ function evaluateOddsExecution({ betType, marketType, requestedOdds, validOdds =
   // Fixed-price markets require exact price match
   if (mType === 'toss' || mType === 'figure' || mType === 'even_odd' || mType === 'fancy') {
     if (exactMatch) return { action: 'MATCH', executionOdds: reqOdds };
-    return {
-      action: 'CANCEL',
-      reason: `Odds changed to ${cleanValid[0]}; bet at ${reqOdds} cancelled`,
-      executionOdds: reqOdds,
-    };
+    return mode === 'OPEN'
+      ? { action: 'OPEN', reason: `Open bet queued @ ${reqOdds} (live is ${cleanValid[0]})`, executionOdds: reqOdds }
+      : {
+          action: 'CANCEL',
+          reason: `Odds changed to ${cleanValid[0]}; bet at ${reqOdds} cancelled`,
+          executionOdds: reqOdds,
+        };
   }
 
   // Betfair fancy line markets
@@ -311,36 +313,20 @@ function evaluateOddsExecution({ betType, marketType, requestedOdds, validOdds =
       : { action: 'CANCEL', reason: `Line moved to ${cleanValid[0]}; bet @ ${reqOdds} cancelled`, executionOdds: reqOdds };
   }
 
-  // Orderbook / Exchange decimal markets (match_odds, bookmaker, tied_match)
+  // Orderbook / Exchange decimal markets (match_odds, bookmaker, tied_match):
+  // - If user modified the odds (increased OR decreased away from the existing live price -> mode === 'OPEN'),
+  //   keep the bet in Open Bets until the best live price matches the exact requested odds.
+  // - If user placed on the existing price (mode === 'MARKET'), match only on exact match with the live book.
   const currentMarketRate = cleanValid[0];
 
-  if (side === 'back') {
-    const bestFavorable = cleanValid.find((v) => v >= reqOdds - EPS);
-    if (bestFavorable !== undefined) {
-      return { action: 'MATCH', executionOdds: exactMatch ? reqOdds : bestFavorable };
-    }
-    // Current Back rate < requestedOdds (e.g., live is 2.18 and user requested 2.20)
-    if (mode === 'OPEN') {
-      return { action: 'OPEN', reason: `Queued in Open Bets until Back rate reaches ${reqOdds}`, executionOdds: reqOdds };
-    }
-    return {
-      action: 'CANCEL',
-      reason: `Rate moved to ${currentMarketRate} (below requested ${reqOdds}) — bet cancelled`,
-      executionOdds: reqOdds,
-    };
-  }
-
-  // LAY side: queue Open Bet when requested odds exceed live rate, and match once live Lay rises >= requested odds
   if (mode === 'OPEN') {
-    if (currentMarketRate >= reqOdds - EPS) {
-      return {
-        action: 'MATCH',
-        executionOdds: Math.abs(currentMarketRate - reqOdds) <= EPS ? reqOdds : currentMarketRate,
-      };
+    if (Math.abs(currentMarketRate - reqOdds) <= EPS) {
+      return { action: 'MATCH', executionOdds: reqOdds };
     }
+    const sideLabel = side === 'lay' ? 'Lay' : 'Back';
     return {
       action: 'OPEN',
-      reason: `Live rate is ${currentMarketRate} (< ${reqOdds}). Queued in Open Bets until Lay rate rises to >= ${reqOdds}`,
+      reason: `Live ${sideLabel} rate is ${currentMarketRate}. Queued in Open Bets until ${sideLabel} rate reaches ${reqOdds}`,
       executionOdds: reqOdds,
     };
   }
@@ -348,13 +334,10 @@ function evaluateOddsExecution({ betType, marketType, requestedOdds, validOdds =
   if (exactMatch) {
     return { action: 'MATCH', executionOdds: reqOdds };
   }
-  if (currentMarketRate >= reqOdds - EPS) {
-    return { action: 'MATCH', executionOdds: currentMarketRate };
-  }
 
   return {
     action: 'CANCEL',
-    reason: `Rate moved to ${currentMarketRate} (below requested ${reqOdds}) — bet cancelled`,
+    reason: `Rate moved to ${currentMarketRate} (requested ${reqOdds}) — bet cancelled`,
     executionOdds: reqOdds,
   };
 }
