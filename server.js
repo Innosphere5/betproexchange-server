@@ -874,6 +874,36 @@ app.post('/api/user/bet', auth, async (req, res) => {
       activeMatchDoc = freshMatch;
     }
 
+    // Always overlay fresh in-memory live exchange odds over MongoDB/Redis 1s cache so
+    // bet placement & open-bet checks compare against the exact current live rate.
+    try {
+      const oddsApiLiveService = require('./services/oddsApiLiveService');
+      const liveCached =
+        oddsApiLiveService.oddsCache?.get(matchId) ||
+        oddsApiLiveService.oddsCache?.get(cleanMatchId) ||
+        oddsApiLiveService.oddsCache?.get(altMatchId) ||
+        null;
+      if (liveCached && (liveCached.teamABack !== undefined || liveCached.teamALay !== undefined)) {
+        activeMatchDoc = {
+          ...activeMatchDoc,
+          backOddsA: liveCached.teamABack,
+          layOddsA: liveCached.teamALay,
+          backOddsB: liveCached.teamBBack,
+          layOddsB: liveCached.teamBLay,
+          backOddsDraw: liveCached.backOddsDraw ?? activeMatchDoc.backOddsDraw,
+          layOddsDraw: liveCached.layOddsDraw ?? activeMatchDoc.layOddsDraw,
+          matchOddsDepth: liveCached.matchOddsDepth || activeMatchDoc.matchOddsDepth,
+          bookmakerBackA: liveCached.bookmakerBackA ?? activeMatchDoc.bookmakerBackA,
+          bookmakerLayA: liveCached.bookmakerLayA ?? activeMatchDoc.bookmakerLayA,
+          bookmakerBackB: liveCached.bookmakerBackB ?? activeMatchDoc.bookmakerBackB,
+          bookmakerLayB: liveCached.bookmakerLayB ?? activeMatchDoc.bookmakerLayB,
+          marketStatus: liveCached.marketStatus ?? activeMatchDoc.marketStatus,
+          bookmakerMarketStatus: liveCached.bookmakerMarketStatus ?? activeMatchDoc.bookmakerMarketStatus,
+          ballChaloo: liveCached.ballChaloo ?? activeMatchDoc.ballChaloo,
+        };
+      }
+    } catch (_) {}
+
     // Evaluate directional odds & order mode against fresh market prices
     const { calculatePlacementDelta, evaluateOddsExecution } = require('./services/exposureEngine');
     const betType = (type || 'back').toLowerCase();
@@ -1029,10 +1059,8 @@ app.post('/api/user/bet', auth, async (req, res) => {
       redisCache.invalidateAllDownlineCaches().catch(() => {});
     } catch (rErr) {}
 
-    // If placed as an open bet, immediately check if live odds can match it
-    if (isOpenBet) {
-      checkAndMatchOpenBets(matchId, io, activeMatchDoc, { bypassThrottle: true }).catch(() => {});
-    }
+    // Brand-new OPEN bets were just verified against live odds above and stay OPEN
+    // until a subsequent live odds tick reaches their exact requested rate in oddsApiLiveService.
 
     const releasedAmount = exposureResult.walletDelta < 0 ? Math.abs(exposureResult.walletDelta) : 0;
     res.json({

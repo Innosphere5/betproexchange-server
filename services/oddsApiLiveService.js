@@ -325,7 +325,24 @@ class OddsApiLiveService {
         const Bet = require('../models/Bet');
         const openBetMatchIds = await Bet.distinct('matchId', { status: { $in: ['OPEN', 'open', 'unmatched'] } });
         for (const mId of openBetMatchIds) {
-          await checkAndMatchOpenBets(mId, this.io);
+          const cleanMId = String(mId).replace(/^id/, '');
+          const altMId = `id${cleanMId}`;
+          const liveCached =
+            this.oddsCache.get(mId) ||
+            this.oddsCache.get(cleanMId) ||
+            this.oddsCache.get(altMId) ||
+            null;
+          await checkAndMatchOpenBets(mId, this.io, liveCached ? {
+            ...liveCached,
+            matchId: mId,
+            backOddsA: liveCached.teamABack,
+            layOddsA: liveCached.teamALay,
+            backOddsB: liveCached.teamBBack,
+            layOddsB: liveCached.teamBLay,
+            marketStatus: liveCached.marketStatus,
+            bookmakerMarketStatus: liveCached.bookmakerMarketStatus,
+            ballChaloo: liveCached.ballChaloo,
+          } : null);
         }
       } catch (e) { }
     }, 2500);
@@ -2245,7 +2262,19 @@ class OddsApiLiveService {
           checkAndMatchOpenBets(
             matchId,
             this.io,
-            { ...oddsPayload, teamA: dbTeamAName, teamB: dbTeamBName, matchId },
+            {
+              ...oddsPayload,
+              teamA: dbTeamAName,
+              teamB: dbTeamBName,
+              matchId,
+              backOddsA: teamABack,
+              layOddsA: teamALay,
+              backOddsB: teamBBack,
+              layOddsB: teamBLay,
+              marketStatus: validatedMarketStatus,
+              bookmakerMarketStatus: bmMarketStatus,
+              ballChaloo: isBallChaloo,
+            },
             { bypassThrottle: true }
           ).catch(() => {});
         } catch (err) { }

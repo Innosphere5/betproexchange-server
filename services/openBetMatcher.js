@@ -126,9 +126,50 @@ function getActiveMarketOdds(matchInDb, runner, betType, marketType) {
   return null;
 }
 
+function normalizeLiveMatchDoc(liveDoc, dbDoc = null) {
+  if (!liveDoc && !dbDoc) return null;
+  const merged = { ...(dbDoc || {}), ...(liveDoc || {}) };
+  // oddsApiLiveService oddsPayload uses teamABack/teamALay/teamBBack/teamBLay.
+  // Map them onto backOddsA/layOddsA/backOddsB/layOddsB so stale DB odds can NEVER override live ticks!
+  if (liveDoc) {
+    if (liveDoc.teamABack !== undefined) merged.backOddsA = liveDoc.teamABack;
+    if (liveDoc.teamALay !== undefined) merged.layOddsA = liveDoc.teamALay;
+    if (liveDoc.teamBBack !== undefined) merged.backOddsB = liveDoc.teamBBack;
+    if (liveDoc.teamBLay !== undefined) merged.layOddsB = liveDoc.teamBLay;
+    if (liveDoc.backOddsDraw !== undefined) merged.backOddsDraw = liveDoc.backOddsDraw;
+    if (liveDoc.layOddsDraw !== undefined) merged.layOddsDraw = liveDoc.layOddsDraw;
+    if (liveDoc.bookmakerBackA !== undefined) merged.bookmakerBackA = liveDoc.bookmakerBackA;
+    if (liveDoc.bookmakerLayA !== undefined) merged.bookmakerLayA = liveDoc.bookmakerLayA;
+    if (liveDoc.bookmakerBackB !== undefined) merged.bookmakerBackB = liveDoc.bookmakerBackB;
+    if (liveDoc.bookmakerLayB !== undefined) merged.bookmakerLayB = liveDoc.bookmakerLayB;
+    if (liveDoc.bookmakerBackDraw !== undefined) merged.bookmakerBackDraw = liveDoc.bookmakerBackDraw;
+    if (liveDoc.bookmakerLayDraw !== undefined) merged.bookmakerLayDraw = liveDoc.bookmakerLayDraw;
+    if (liveDoc.marketStatus !== undefined) merged.marketStatus = liveDoc.marketStatus;
+    if (liveDoc.bookmakerMarketStatus !== undefined) merged.bookmakerMarketStatus = liveDoc.bookmakerMarketStatus;
+    if (liveDoc.ballChaloo !== undefined) merged.ballChaloo = liveDoc.ballChaloo;
+  }
+  return merged;
+}
+
+function isOpenBetMarketSuspended(match, marketType) {
+  const mType = String(marketType || 'match_odds').toLowerCase();
+  if (match.marketStatus === 'CLOSED' || match.marketStatus === 'SUSPENDED') {
+    if (mType === 'match_odds') return true;
+  }
+  if (mType === 'bookmaker') {
+    if (match.bookmakerMarketStatus === 'SUSPENDED' || match.bookmakerMarketStatus === 'CLOSED' || match.ballChaloo) {
+      return true;
+    }
+  }
+  if (mType === 'fancy' || mType === 'even_odd') {
+    if (match.ballChaloo) return true;
+  }
+  return false;
+}
+
 /**
- * Checks open bets for a match and matches any whose odds criteria are met by live market odds.
- * Enforces directional matching (Back >= target, Lay >= target) and adjusts wallet exposure on match.
+ * Checks open bets for a match and matches any whose exact odds are hit by the live market.
+ * Uses live in-memory odds (never stale DB snapshots), respects suspensions, and claims bets atomically.
  */
 async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options = {}) {
   if (!matchId) return 0;
@@ -148,16 +189,38 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options =
 
   if (!openBets || openBets.length === 0) return 0;
 
-  let match = liveMatchDoc;
-  if (!match || !match.backOddsA) {
-    const dbMatch = await Match.findOne({ matchId: { $in: [matchId, cleanId, altId] } }).lean();
-    match = match ? { ...(dbMatch || {}), ...match } : dbMatch;
+  let resolvedLive = liveMatchDoc;
+  if (!resolvedLive) {
+    try {
+      const oddsApiLiveService = require('./oddsApiLiveService');
+      resolvedLive =
+        oddsApiLiveService.oddsCache?.get(matchId) ||
+        oddsApiLiveService.oddsCache?.get(cleanId) ||
+        oddsApiLiveService.oddsCache?.get(altId) ||
+        null;
+    } catch (_) {}
   }
+
+  const hasLivePrimaryOdds = Boolean(
+    resolvedLive && (
+      resolvedLive.teamABack !== undefined ||
+      resolvedLive.teamALay !== undefined ||
+      resolvedLive.backOddsA !== undefined ||
+      resolvedLive.layOddsA !== undefined
+    )
+  );
+  const dbMatch = (!resolvedLive || !hasLivePrimaryOdds || !resolvedLive.teamA || !resolvedLive.status)
+    ? await Match.findOne({ matchId: { $in: [matchId, cleanId, altId] } }).lean()
+    : null;
+  const match = normalizeLiveMatchDoc(resolvedLive, dbMatch);
   if (!match || match.status === 'completed' || match.status === 'cancelled') return 0;
 
   let matchedCount = 0;
 
   for (const bet of openBets) {
+    if (isOpenBetMarketSuspended(match, bet.marketType)) {
+      continue;
+    }
     const currentMarketOdds = getActiveMarketOdds(match, bet.runner, bet.type, bet.marketType);
     const isLineMarket = String(bet.marketType || '').toLowerCase() === 'betfair_fancy';
     if (!currentMarketOdds || isNaN(currentMarketOdds) || (isLineMarket ? currentMarketOdds <= 0 : (currentMarketOdds <= 1 || currentMarketOdds >= 100 || Number(bet.odds) >= 100))) {
@@ -191,6 +254,24 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options =
         matchDoc: match,
       });
 
+      // Atomically claim the open bet BEFORE adjusting wallet/emitting to prevent concurrent double-matches
+      const claimed = await Bet.findOneAndUpdate(
+        { _id: bet._id, status: { $in: ['OPEN', 'open', 'unmatched'] } },
+        {
+          $set: {
+            status: 'MATCHED',
+            odds: execOdds,
+            effectiveOdds: execOdds,
+            lockedAmount: adj.newLockedAmount,
+            exposureGroup: adj.exposureGroup,
+          },
+        },
+        { returnDocument: 'after' }
+      );
+      if (!claimed) {
+        continue; // Already matched or cancelled concurrently
+      }
+
       let updatedUser = null;
       if (adj.walletCredit !== 0) {
         const query = adj.walletCredit < 0
@@ -202,16 +283,21 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options =
           { returnDocument: 'after' }
         );
         if (!updatedUser && adj.walletCredit < 0) {
-          continue; // Insufficient balance to promote open order
+          // Revert claim cleanly if balance dropped concurrently
+          await Bet.updateOne(
+            { _id: bet._id, status: 'MATCHED' },
+            {
+              $set: {
+                status: 'OPEN',
+                effectiveOdds: null,
+                lockedAmount: bet.lockedAmount,
+              },
+            }
+          ).catch(() => {});
+          continue;
         }
       }
 
-      bet.status = 'MATCHED';
-      bet.odds = execOdds;
-      bet.effectiveOdds = execOdds;
-      bet.lockedAmount = adj.newLockedAmount;
-      bet.exposureGroup = adj.exposureGroup;
-      await bet.save();
       matchedCount++;
       redisCache.invalidateUserMatchBets(bet.userId, bet.matchId);
 
@@ -223,23 +309,23 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options =
       }
       redisCache.invalidateAllDownlineCaches().catch(() => {});
 
-      console.log(`[OPEN BET MATCHED] Bet ${bet._id} (${(bet.type || 'back').toUpperCase()}) for user ${bet.userId} matched at odds ${execOdds} (Market: ${currentMarketOdds}, walletCredit: ${adj.walletCredit}) on ${bet.matchName}`);
+      console.log(`[OPEN BET MATCHED] Bet ${claimed._id} (${(claimed.type || 'back').toUpperCase()}) for user ${claimed.userId} matched at exact odds ${execOdds} (Live: ${currentMarketOdds}, source: ${resolvedLive ? 'live_cache' : 'db'}, walletCredit: ${adj.walletCredit}) on ${claimed.matchName}`);
 
       if (io) {
         if (updatedUser) {
           io.emit('wallet_updated', { userId: updatedUser.username, balance: updatedUser.walletBalance });
         }
         io.emit('open_bet_matched', {
-          betId: bet._id,
-          matchId: bet.matchId,
-          runner: bet.runner,
+          betId: claimed._id,
+          matchId: claimed.matchId,
+          runner: claimed.runner,
           odds: execOdds,
-          stake: bet.stake,
-          type: bet.type,
-          userId: bet.userId,
+          stake: claimed.stake,
+          type: claimed.type,
+          userId: claimed.userId,
           status: 'MATCHED'
         });
-        io.emit('bet_placed', { matchId: bet.matchId, bet });
+        io.emit('bet_placed', { matchId: claimed.matchId, bet: claimed });
       }
     }
   }
@@ -395,6 +481,8 @@ module.exports = {
   checkAndMatchOpenBets,
   expireAndRefundOpenBets,
   cancelUserOpenBet,
-  getActiveMarketOdds
+  getActiveMarketOdds,
+  normalizeLiveMatchDoc,
+  isOpenBetMarketSuspended,
 };
 
