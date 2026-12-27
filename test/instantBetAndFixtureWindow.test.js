@@ -125,10 +125,10 @@ test('Instant bet placement exposure helper computes user runner P/L immediately
   assert.equal(book.byMarket.match_odds['India'], 800);
 });
 
-test('Roanuz primary mode disables Sportmonks fallback execution', () => {
+test('ScoreProviderManager runs strictly in Roanuz-only mode', () => {
   assert.equal(scoreProviderManager._getMode(), 'roanuz');
   assert.equal(scoreProviderManager.activeProvider, 'roanuz');
-  assert.equal(scoreProviderManager._hasSportmonksKeys(), false);
+  assert.equal(scoreProviderManager.getStatus().sportmonks, undefined);
 });
 
 test('L1 user-match-bets cache stores, reads, and invalidates in 0ms', () => {

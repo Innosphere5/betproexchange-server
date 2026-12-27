@@ -1,7 +1,6 @@
 const Match = require('../models/Match');
 const { getData, getFixtureOdds } = require('./apiManager');
 const { getOrInitializeMatchState, advanceCricketState, extractOddsHint } = require('./cricketEngine');
-const { sportmonksScoreService, parseSportmonksFixture } = require('./sportmonksScoreService');
 const { roanuzScoreService, parseRoanuzMatch } = require('./roanuzScoreService');
 const scoreProviderManager = require('./scoreProviderManager');
 
@@ -44,13 +43,7 @@ const extractLiveScorePayload = (liveData, existingMatchOrScore = {}, oddsHint =
         };
     }
 
-    const matchObj = existingMatchOrScore?.teamA ? existingMatchOrScore : null;
     const existingScore = existingMatchOrScore?.score || existingMatchOrScore;
-
-    // If Sportmonks payload
-    if (liveData.runs || liveData.localteam || liveData.balls) {
-        return parseSportmonksFixture(liveData, matchObj);
-    }
 
     const matchId = liveData?.fixtureId;
     if (!matchId) {
@@ -93,14 +86,13 @@ const extractLiveScorePayload = (liveData, existingMatchOrScore = {}, oddsHint =
 
 /**
  * updateLiveScores
- * 
- * Primary live score provider: Sportmonks Cricket API v2.0
- * Live in-play metrics (score, wickets, overs, target, CRR, RRR, ball-by-ball)
- * Emits real-time updates via Socket.IO with zero delay.
+ *
+ * Primary live score provider: Roanuz Cricket API v5 (via scoreProviderManager).
+ * OddsPapi runs strictly as a lightweight fallback for fixtures not covered by Roanuz.
  */
 const updateLiveScores = async (io) => {
     try {
-        // Run orchestrated Roanuz primary + Sportmonks failover live score sync
+        // Run Roanuz live score sync
         await scoreProviderManager.syncOnce(io).catch(() => 0);
 
         // OddsPapi /fixtures/live — global live feed (graceful fallback if OddsPapi fails/429)
@@ -108,15 +100,15 @@ const updateLiveScores = async (io) => {
         const globalLiveIds = new Set((Array.isArray(response) ? response : []).map(m => String(m.fixtureId)));
 
         // ── Per-match targeted fetch for live DB matches not in /fixtures/live ──
-        // This is critical for WBBL and other leagues OddsPapi excludes from the global list.
-        // We query each live match's fixture ID directly — bypasses the global list omission.
+        // This is critical for leagues OddsPapi excludes from the global list.
+        // We skip matches already covered by Roanuz.
         const liveDbMatchesForDirectFetch = await Match.find({
             status: 'live',
-            matchId: { $nin: Array.from(globalLiveIds) }, // only ones missing from global list
+            matchId: { $nin: Array.from(globalLiveIds) },
             $or: [
-                { sportmonksFixtureId: null },
-                { sportmonksFixtureId: '' },
-                { sportmonksFixtureId: { $exists: false } }
+                { roanuzMatchKey: null },
+                { roanuzMatchKey: '' },
+                { roanuzMatchKey: { $exists: false } }
             ]
         }).select('matchId oddsApiEventId teamA teamB score lastUpdated').lean();
 
@@ -221,18 +213,9 @@ const updateLiveScores = async (io) => {
                 });
                 console.log(`[ScoreService] Automatically added verified real LIVE match: ${matchInDb.teamA} v ${matchInDb.teamB} (Toss Closed)`);
             } else {
-                // Primary Guard: Never let delayed OddsPapi scores overwrite matches managed by Roanuz or Sportmonks failover
+                // Primary Guard: Never let delayed OddsPapi scores overwrite matches managed by Roanuz
                 if (matchInDb.roanuzMatchKey || scoreProviderManager.hasCachedScore(matchInDb)) {
-                    continue; // Authoritative Roanuz/Sportmonks live ball-by-ball active — skip OddsPapi fallback
-                }
-
-                // Guard: Don't overwrite if Sportmonks updated this match within the last 30 seconds
-                const lastUp = matchInDb.score?.lastUpdated || matchInDb.lastUpdated;
-                if (lastUp && matchInDb.sportmonksFixtureId) {
-                    const ageMs = Date.now() - new Date(lastUp).getTime();
-                    if (ageMs < 30000) {
-                        continue; // Fresh Sportmonks data — skip OddsPapi fallback for this match
-                    }
+                    continue; // Authoritative Roanuz live ball-by-ball active — skip OddsPapi fallback
                 }
             }
 
@@ -299,7 +282,7 @@ const updateLiveScores = async (io) => {
                     const { verifyMatchCompletionWithRoanuz } = require('./resultSettlementService');
                     const rzCheck = await verifyMatchCompletionWithRoanuz(matchInDb, liveData);
                     if (rzCheck.known && !rzCheck.confirmedCompleted) {
-                        console.log(`[ScoreService] ⏸️ Match ${matchId} (${matchInDb.teamA} v ${matchInDb.teamB}) still active in Roanuz/Sportmonks (${rzCheck.rzStatus}/${rzCheck.rzPlayStatus}) — ignoring Oddspapi Finished.`);
+                        console.log(`[ScoreService] ⏸️ Match ${matchId} (${matchInDb.teamA} v ${matchInDb.teamB}) still active in Roanuz (${rzCheck.rzStatus}/${rzCheck.rzPlayStatus}) — ignoring Oddspapi Finished.`);
                         isApiConfirmedFinished = false;
                         if (rzCheck.roanuzKey && !matchInDb.roanuzMatchKey) {
                             await Match.updateOne({ matchId }, { $set: { roanuzMatchKey: rzCheck.roanuzKey } }).catch(() => { });
@@ -516,12 +499,8 @@ const updateLiveScores = async (io) => {
                         const stillLive = Boolean(f.status?.live || f.status?.statusId === 1 || f.status?.statusName === 'Live');
                         const isFinished = !stillLive && (f.status?.statusName === 'Finished' || f.status?.statusId === 2);
                         if (stillLive) {
-                            // Never let delayed OddsPapi scores overwrite authoritative Roanuz or fresh Sportmonks data
+                            // Never let delayed OddsPapi scores overwrite authoritative Roanuz data
                             if (staleMatch.roanuzMatchKey || scoreProviderManager.hasCachedScore(staleMatch)) {
-                                continue;
-                            }
-                            const lastUp = staleMatch.score?.lastUpdated || staleMatch.lastUpdated;
-                            if (lastUp && staleMatch.sportmonksFixtureId && (Date.now() - new Date(lastUp).getTime()) < 30000) {
                                 continue;
                             }
 

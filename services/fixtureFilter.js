@@ -519,7 +519,6 @@ function shouldIncludeFixture(fixture, now = new Date()) {
 
   const isLive = Boolean(
     fixture?.hasActiveExchangeMarkets === true ||
-    fixture?.hasSportmonksLiveScore === true ||
     fixture?.status?.live ||
       fixture?.status === "live" ||
       /live|in play|in-play/i.test(

@@ -539,17 +539,25 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
     bad_light: 'BAD LIGHT',
     delay: 'DELAYED',
   };
-  const isBreakPlayStatus = Boolean(BREAK_PLAY_STATUSES[playStatusLower]);
+  const isBreakPlayStatus = Boolean(
+    BREAK_PLAY_STATUSES[playStatusLower] ||
+    /break|interval|timeout|stump|lunch|tea|rain|light|delay|pause/i.test(playStatusLower)
+  );
   const rawWinnerKey = matchData.winner || play.result?.winner;
   const resultTypeLower = String(play.result?.result_type || '').toLowerCase();
   const hasOfficialResult = Boolean(
     rawWinnerKey ||
     ['draw', 'tie', 'no_result', 'abandoned'].includes(resultTypeLower)
   );
+  const bothInningsHavePlay = Boolean(
+    innA1 && innB1 &&
+    ((innA1.score?.runs ?? 0) > 0 || (innA1.wickets ?? 0) > 0 || (innA1.score?.balls ?? 0) > 0) &&
+    ((innB1.score?.runs ?? 0) > 0 || (innB1.wickets ?? 0) > 0 || (innB1.score?.balls ?? 0) > 0)
+  );
   const isFinished =
     !isBreakPlayStatus &&
     (matchData.status === 'completed' || playStatusLower === 'completed') &&
-    (hasOfficialResult || (startedInningsCount >= 2 && detectedFormat !== 'TEST'));
+    (hasOfficialResult || (bothInningsHavePlay && detectedFormat !== 'TEST'));
   const status = isFinished ? 'completed' : 'live';
   const oversDisplay = isFinished ? 'Final' : String(currentOvers);
 
@@ -573,7 +581,8 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
   // Status text
   const statusText = isFinished
     ? (play.result?.msg_winner || 'Finished')
-    : (BREAK_PLAY_STATUSES[playStatusLower] || (playStatusLower === 'in_play' ? 'Live' : (matchData.status || 'Live')));
+    : (BREAK_PLAY_STATUSES[playStatusLower] ||
+      (/break|interval/i.test(playStatusLower) ? 'INNINGS BREAK' : (playStatusLower === 'in_play' ? 'Live' : (matchData.status || 'Live'))));
 
   // Periods
   const periods = {
@@ -1121,7 +1130,14 @@ class RoanuzScoreService {
       if (parsed.tossWinner) dbPayload.tossWinner = parsed.tossWinner;
       if (parsed.tossDecision) dbPayload.tossDecision = parsed.tossDecision;
 
-      if (parsed.status === 'completed') {
+      const parsedRunsA = parseInt(String(parsed.teamA_runs || '0').split('/')[0], 10) || 0;
+      const parsedWktsA = parseInt(String(parsed.teamA_runs || '0').split('/')[1], 10) || Number(parsed.teamA_wickets) || 0;
+      const parsedRunsB = parseInt(String(parsed.teamB_runs || '0').split('/')[0], 10) || 0;
+      const parsedWktsB = parseInt(String(parsed.teamB_runs || '0').split('/')[1], 10) || Number(parsed.teamB_wickets) || 0;
+      const bothTeamsHavePlay = (parsedRunsA > 0 || parsedWktsA > 0) && (parsedRunsB > 0 || parsedWktsB > 0);
+      const safeToSettleCompleted = parsed.status === 'completed' && (Boolean(parsed.winner) || bothTeamsHavePlay);
+
+      if (safeToSettleCompleted) {
         dbPayload.marketStatus = 'CLOSED';
         dbPayload.bookmakerMarketStatus = 'CLOSED';
         dbPayload.tossMarketStatus = 'CLOSED';

@@ -233,99 +233,15 @@ function normalizeMatchPairKey(teamA, teamB) {
   return [clean(teamA), clean(teamB)].sort().join("::");
 }
 
-function mapSportmonksFixtureToCanonical(smFix) {
-  if (!smFix || !smFix.id || !smFix.localteam?.name || !smFix.visitorteam?.name) return null;
-  let parseSportmonksFixture = null;
-  try {
-    ({ parseSportmonksFixture } = require("./sportmonksScoreService"));
-  } catch (_) {}
-  const parsed = parseSportmonksFixture ? parseSportmonksFixture(smFix, null) : null;
-
-  const startSec = smFix.starting_at ? Math.floor(new Date(smFix.starting_at).getTime() / 1000) : Math.floor(Date.now() / 1000);
-  const rawStatus = String(smFix.status || "").trim();
-  const isNotStarted = /^(ns|not started|tba|tbd)$/i.test(rawStatus);
-  const isFutureScheduled = startSec * 1000 > Date.now() + 60 * 60 * 1000;
-  const isCompleted = parsed
-    ? parsed.status === "completed"
-    : /^(finished|completed|aban\.|abandoned|cancelled|no result)$/i.test(rawStatus);
-  const isLive = !isCompleted && !isNotStarted && !isFutureScheduled && (
-    parsed?.status === "live" ||
-    Boolean(smFix.live) ||
-    /^(1st innings|2nd innings|3rd innings|4th innings|innings break|tea|lunch|stumps|int\.|live|delayed)$/i.test(rawStatus)
-  );
-
-  return {
-    fixtureId: String(smFix.id),
-    sportmonksFixtureId: Number(smFix.id),
-    sport: { sportName: "Cricket" },
-    tournament: { tournamentName: smFix.league?.name || "Cricket" },
-    participants: {
-      participant1Name: smFix.localteam.name,
-      participant2Name: smFix.visitorteam.name,
-    },
-    startTime: startSec,
-    status: {
-      live: isLive,
-      statusName: isCompleted ? "Finished" : (isLive ? "InPlay" : "Pre-Game"),
-    },
-    hasSportmonksLiveScore: Boolean(isLive && parsed),
-    sportmonksScore: (isLive && parsed) ? parsed : null,
-    isSportmonksFallback: true,
-  };
-}
-
-/**
- * Fetch cricket fixtures & live scores from Sportmonks API as automatic fallback
- * whenever OddsPapi fails, returns empty, or omits active BPExch fixtures.
- */
-async function fetchSportmonksFallbackFixtures(windowStartDate, windowEndDate) {
-  try {
-    if (process.env.SPORTMONKS_ENABLED !== "true" || String(process.env.SCORE_PROVIDER_MODE || "roanuz").toLowerCase().trim() === "roanuz") {
-      return [];
-    }
-    const poolClient = require("./sportmonksPoolClient");
-    if (!poolClient?.slots?.length) return [];
-
-    const fromStr = (windowStartDate || new Date(Date.now() - 86400000)).toISOString().slice(0, 10);
-    const toStr = (windowEndDate || new Date(Date.now() + 14 * 86400000)).toISOString().slice(0, 10);
-
-    const [liveRes, rangeRes] = await Promise.allSettled([
-      poolClient.getLiveScores(),
-      poolClient.getFixturesByDateRange(fromStr, toStr),
-    ]);
-
-    const rawById = new Map();
-    if (liveRes.status === "fulfilled" && Array.isArray(liveRes.value)) {
-      for (const f of liveRes.value) if (f?.id) rawById.set(f.id, f);
-    }
-    if (rangeRes.status === "fulfilled" && Array.isArray(rangeRes.value)) {
-      for (const f of rangeRes.value) if (f?.id && !rawById.has(f.id)) rawById.set(f.id, f);
-    }
-
-    const mapped = [];
-    const now = new Date();
-    for (const raw of rawById.values()) {
-      const canonical = mapSportmonksFixtureToCanonical(raw);
-      if (canonical && shouldIncludeFixture(canonical, now)) {
-        mapped.push(canonical);
-      }
-    }
-    return mapped;
-  } catch (err) {
-    console.warn("[MatchService] Sportmonks fixture fallback notice:", err.message);
-    return [];
-  }
-}
-
 /**
  * fetchUpcomingMatches
  *
- * Fetches real cricket fixtures from oddspapi REST API with Sportmonks API fallback
- * across yesterday + upcoming 14-day BPExch window (plus actively live events).
+ * Fetches real cricket fixtures from oddspapi REST API across yesterday + upcoming 14-day
+ * BPExch window (plus actively live events). Live scores are powered exclusively by Roanuz.
  */
 const fetchUpcomingMatches = async (io) => {
   try {
-    console.log("[MatchService] Syncing cricket fixtures (Oddspapi + Sportmonks fallback)...");
+    console.log("[MatchService] Syncing cricket fixtures (Oddspapi + Roanuz live score engine)...");
 
     // Run 1-day completed matches cleanup algorithm + stale live status cleanup
     await cleanupCompletedMatches();
@@ -361,11 +277,11 @@ const fetchUpcomingMatches = async (io) => {
       );
     }
 
-    // 2. Fetch fixtures from OddsPapi AND Sportmonks fallback in parallel
+    // 2. Fetch fixtures from OddsPapi
     const windowStartTs = Math.floor(windowStartMs / 1000);
     const windowEndTs = Math.floor(windowEndMs / 1000);
 
-    const [upcomingFixtures, liveFixtures, smFallbackFixtures] = await Promise.all([
+    const [upcomingFixtures, liveFixtures] = await Promise.all([
       getData("fixtures", {
         params: {
           startTimeFrom: windowStartTs,
@@ -373,16 +289,7 @@ const fetchUpcomingMatches = async (io) => {
         },
       }).catch(() => []),
       getData("fixtures/live").catch(() => []),
-      fetchSportmonksFallbackFixtures(windowStartDate, windowEndDate).catch(() => []),
     ]);
-
-    // Index Sportmonks fixtures by normalized teams for cross-linking + live recovery
-    const smByPair = new Map();
-    for (const sm of smFallbackFixtures) {
-      const key = normalizeMatchPairKey(sm.participants.participant1Name, sm.participants.participant2Name);
-      if (!smByPair.has(key)) smByPair.set(key, []);
-      smByPair.get(key).push(sm);
-    }
 
     // Merge and deduplicate raw OddsPapi fixture objects by fixture ID
     const fixtureMap = new Map();
@@ -393,34 +300,13 @@ const fetchUpcomingMatches = async (io) => {
       }
     }
 
-    // Cross-link OddsPapi matches with Sportmonks IDs & recover premature OddsPapi 'Finished' during innings breaks
-    const linkedSmIds = new Set();
+    // Guard: OddsPapi frequently flags live matches 'Finished' during T20/ODI innings breaks.
+    // Never drop/complete a match inside its max live window unless Roanuz confirms completion!
     for (const f of fixtureMap.values()) {
       const p1 = f.participants?.participant1Name || f.home_team || "";
       const p2 = f.participants?.participant2Name || f.away_team || "";
-      const pairKey = normalizeMatchPairKey(p1, p2);
       const startMs = (f.startTime || 0) * 1000;
-      const smMatches = smByPair.get(pairKey) || [];
       const isTest = isTestMatchFormat(f);
-      const maxDiffMs = isTest ? 6 * 24 * 3600 * 1000 : 36 * 3600 * 1000;
-
-      const matchedSm = smMatches
-        .filter((sm) => !linkedSmIds.has(sm.sportmonksFixtureId))
-        .map((sm) => ({ sm, diff: Math.abs((sm.startTime * 1000) - startMs) }))
-        .filter((x) => x.diff <= maxDiffMs)
-        .sort((a, b) => a.diff - b.diff)[0]?.sm;
-      if (matchedSm) {
-        f.sportmonksFixtureId = matchedSm.sportmonksFixtureId;
-        f.sportmonksScore = matchedSm.sportmonksScore || null;
-        linkedSmIds.add(matchedSm.sportmonksFixtureId);
-        if (matchedSm.status?.live && !f.status?.live) {
-          f.status = { live: true, statusName: "InPlay" };
-          f.hasSportmonksLiveScore = true;
-        }
-      }
-
-      // Guard: OddsPapi frequently flags live matches 'Finished' during T20/ODI innings breaks.
-      // Never drop/complete a match inside its max live window unless Roanuz confirms completion!
       const sName = String(f.status?.statusName || "").toLowerCase();
       if (!f.status?.live && (sName === "finished" || sName === "ended") && isTargetBPExchFixture(f) && startMs > 0) {
         const hoursSinceStart = (Date.now() - startMs) / 3600000;
@@ -455,24 +341,15 @@ const fetchUpcomingMatches = async (io) => {
       }
     }
 
-    // Append Sportmonks fixtures not covered by OddsPapi (covers OddsPapi 429, outage, or omissions)
-    let smAddedCount = 0;
-    for (const sm of smFallbackFixtures) {
-      if (!linkedSmIds.has(sm.sportmonksFixtureId) && !fixtureMap.has(sm.fixtureId)) {
-        fixtureMap.set(sm.fixtureId, sm);
-        smAddedCount++;
-      }
-    }
-
     const response = Array.from(fixtureMap.values());
 
     if (!response || response.length === 0) {
-      console.warn("[MatchService] No fixtures returned from Oddspapi or Sportmonks.");
+      console.warn("[MatchService] No fixtures returned from Oddspapi.");
       return;
     }
 
     console.log(
-      `[MatchService] Total fixtures (Oddspapi + ${smAddedCount} Sportmonks fallback): ${response.length}`,
+      `[MatchService] Total fixtures (Oddspapi): ${response.length}`,
     );
 
     // 3. Filter valid cricket fixtures and prioritize international
@@ -507,8 +384,8 @@ const fetchUpcomingMatches = async (io) => {
       let oddsResponse = fixture._preFetchedOddsResponse || null;
       let parsedOdds = oddsResponse ? extractMatchOdds(oddsResponse, fixture) : null;
 
-      // Only call OddsPapi odds endpoint for non-Sportmonks-only fixtures that are live or within 72h
-      if (!parsedOdds && !fixture.isSportmonksFallback && (isLive || isWithin72Hours || fixture.hasOdds)) {
+      // Only call OddsPapi odds endpoint for fixtures that are live or within 72h
+      if (!parsedOdds && (isLive || isWithin72Hours || fixture.hasOdds)) {
         try {
           oddsResponse = await getData("fixtures/odds", {
             params: { fixtureId, bookmakers: "betfair-ex,pinnacle" },
@@ -525,8 +402,8 @@ const fetchUpcomingMatches = async (io) => {
       const hasOdds = Boolean(parsedOdds && (parsedOdds.backOddsA !== null || parsedOdds.backOddsB !== null));
 
       // For Tier 1/2 international matches and top franchise leagues (BBL/WBBL/ILT20/IPL/etc.), include even if odds are pending
-      // For other domestic matches, only include if they have active exchange odds or Sportmonks live coverage
-      if (!isInternational && !isMajorFranchise && !hasOdds && !fixture.hasSportmonksLiveScore) {
+      // For other domestic matches, only include if they have active exchange odds
+      if (!isInternational && !isMajorFranchise && !hasOdds) {
         continue;
       }
 
@@ -545,7 +422,6 @@ const fetchUpcomingMatches = async (io) => {
       const isTest = isTestMatchFormat(f);
       return {
         matchId: f.fixtureId || f.id,
-        sportmonksFixtureId: f.sportmonksFixtureId || null,
         tournamentId: f.tournament?.tournamentId || null,
         teamA: f.participants?.participant1Name || f.home_team || "Team 1",
         teamB: f.participants?.participant2Name || f.away_team || "Team 2",
@@ -559,7 +435,6 @@ const fetchUpcomingMatches = async (io) => {
         sportKey: isInternationalFixture(f)
           ? "cricket_international"
           : "cricket_domestic",
-        ...(f.sportmonksScore ? { sportmonksScore: f.sportmonksScore } : {}),
         backOddsA: odds ? odds.backOddsA : null,
         layOddsA: odds ? odds.layOddsA : null,
         depthBackA: odds ? odds.depthBackA : "0",
@@ -581,16 +456,15 @@ const fetchUpcomingMatches = async (io) => {
     const activeIds = topMatches.map((m) => m.matchId);
 
     // 6. Upsert matches and MarketOdds into DB
-    for (const m of topMatches) {
-      const { sportmonksScore, ...dbDocFields } = m;
-      const existingMatch = await Match.findOne({ matchId: m.matchId }).lean();
+    for (const dbDocFields of topMatches) {
+      const existingMatch = await Match.findOne({ matchId: dbDocFields.matchId }).lean();
       const existingHasOdds = existingMatch && existingMatch.backOddsA != null;
-      const syncHasNoOdds = m.backOddsA == null;
+      const syncHasNoOdds = dbDocFields.backOddsA == null;
       // CRITICAL: Never let a fixture-sync poll downgrade an actively live/innings-break match
       // in MongoDB to 'completed'. Authoritative completion is handled solely by roanuzScoreService /
       // statusService / resultSettlementService once the match truly finishes.
       if (existingMatch?.status === 'live' && dbDocFields.status === 'completed') {
-        console.warn(`[MatchService] 🛡️ Blocked fixture-sync downgrade of live match ${m.teamA} v ${m.teamB} (${m.matchId}) to completed.`);
+        console.warn(`[MatchService] 🛡️ Blocked fixture-sync downgrade of live match ${dbDocFields.teamA} v ${dbDocFields.teamB} (${dbDocFields.matchId}) to completed.`);
         dbDocFields.status = 'live';
         dbDocFields.marketStatus = existingMatch.marketStatus === 'CLOSED' ? 'OPEN' : (existingMatch.marketStatus || 'OPEN');
       }
@@ -619,12 +493,6 @@ const fetchUpcomingMatches = async (io) => {
           patch['score.overs'] = '0.0';
           patch['score.statusText'] = '';
         }
-        if (dbDocFields.sportmonksFixtureId && !existingMatch?.sportmonksFixtureId) {
-          patch.sportmonksFixtureId = dbDocFields.sportmonksFixtureId;
-        }
-        if (sportmonksScore) {
-          patch.score = { ...(existingMatch?.score || {}), ...sportmonksScore, lastUpdated: new Date() };
-        }
         if (!dbDocFields.isTestMatch) {
           patch.backOddsDraw = null;
           patch.layOddsDraw = null;
@@ -634,24 +502,21 @@ const fetchUpcomingMatches = async (io) => {
           patch.bookmakerLayDraw = null;
         }
         await Match.findOneAndUpdate(
-          { matchId: m.matchId },
+          { matchId: dbDocFields.matchId },
           { $set: patch },
         );
       } else {
-        const upsertSet = {
-          ...dbDocFields,
-          ...(sportmonksScore ? { score: { ...sportmonksScore, lastUpdated: new Date() } } : {}),
-        };
-        if (recoveringToLive && !sportmonksScore) {
+        const upsertSet = { ...dbDocFields };
+        if (recoveringToLive) {
           upsertSet['score.overs'] = '0.0';
           upsertSet['score.statusText'] = '';
           upsertSet['score.lastUpdated'] = new Date();
         }
         await Match.findOneAndUpdate(
-          { matchId: m.matchId },
+          { matchId: dbDocFields.matchId },
           {
             $set: upsertSet,
-            $setOnInsert: sportmonksScore ? {} : {
+            $setOnInsert: {
               score: {
                 teamA_runs: "0/0",
                 teamB_runs: "0/0",
@@ -664,7 +529,8 @@ const fetchUpcomingMatches = async (io) => {
         );
       }
 
-      if (m.backOddsA !== null) {
+      if (dbDocFields.backOddsA !== null) {
+        const m = dbDocFields;
         await MarketOdds.findOneAndUpdate(
           { matchId: m.matchId },
           {
@@ -728,7 +594,5 @@ module.exports = {
   fetchUpcomingMatches,
   extractMatchOdds,
   cleanupCompletedMatches,
-  fetchSportmonksFallbackFixtures,
-  mapSportmonksFixtureToCanonical,
 };
 

@@ -8,7 +8,7 @@ const close = (a, b, tol) => assert.ok(Math.abs(a - b) <= tol, `${a} vs ${b} (to
 
 /**
  * Generates realistic historical match innings based on empirical cricket distributions
- * (matching Cricsheet & Sportmonks empirical distributions: powerplay, middle, death overs).
+ * (matching Cricsheet empirical distributions: powerplay, middle, death overs).
  */
 function generateHistoricalInnings(count = 250, seed = 12345) {
   const r = O.rng(seed);

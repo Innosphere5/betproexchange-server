@@ -50,7 +50,7 @@ function deduplicateMatches(matches) {
   return Array.from(uniqueMap.values());
 }
 
-/** Merge live Roanuz/Sportmonks in-memory scores when available so dashboard cards stay fresh. */
+/** Merge live Roanuz in-memory scores when available so dashboard cards stay fresh. */
 async function attachHotScore(match) {
   try {
     const scoreProviderManager = require('./scoreProviderManager');

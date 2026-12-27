@@ -510,10 +510,9 @@ app.get(['/health', '/api/health'], async (req, res) => {
   });
 });
 
-// API Key Pool + Redis Cache + Score Failover + Dual Supabase Health Endpoint (admin/monitoring use)
+// Redis Cache + Roanuz Live Score + Dual Supabase Health Endpoint (admin/monitoring use)
 app.get('/api/pool-status', async (req, res) => {
   try {
-    const poolClient = require('./services/sportmonksPoolClient');
     const redisCache = require('./services/upstashRedisCache');
     const supabaseService = require('./services/supabaseService');
     const scoreProviderManager = require('./services/scoreProviderManager');
@@ -521,7 +520,6 @@ app.get('/api/pool-status', async (req, res) => {
     res.json({
       ok: true,
       scoreProvider: scoreProviderManager.getStatus(),
-      pool: poolClient.getStatus(),
       cache: redisCache.getStats(),
       supabase,
       uptime: Math.floor(process.uptime()) + 's',
@@ -1014,8 +1012,11 @@ app.post('/api/user/bet', auth, async (req, res) => {
     const allUserMatchBets = [...existingActiveBets, savedBetObj];
     redisCache.setUserMatchBets(req.user.userId, cleanMatchId, allUserMatchBets, 15000);
     const isTestMatch = Boolean(activeMatchDoc.isTestMatch || activeMatchDoc.backOddsDraw != null);
+    const matchedOnlyBets = allUserMatchBets.filter(
+      (b) => !['open', 'unmatched', 'pending'].includes(String(b?.status || '').trim().toLowerCase())
+    );
     const userExposureBook = calculateMatchExposureBooks({
-      betList: allUserMatchBets,
+      betList: matchedOnlyBets,
       teamA: activeMatchDoc.teamA,
       teamB: activeMatchDoc.teamB,
       isTestMatch,

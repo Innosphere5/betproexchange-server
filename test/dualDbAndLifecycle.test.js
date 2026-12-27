@@ -163,44 +163,6 @@ test('SupabaseService row builders set 24h expires_at and preserve ledger/bet fi
   assert.equal(ledgerRow.tx_type, 'COMMISSION_SHARE');
 });
 
-test('Sportmonks canonical mapper converts live & tomorrow BPExch fixtures seamlessly', () => {
-  const { mapSportmonksFixtureToCanonical } = require('../services/matchService');
-  const futureDate = new Date(Date.now() + 20 * 3600 * 1000).toISOString();
-
-  const upcomingSm = mapSportmonksFixtureToCanonical({
-    id: 70798,
-    starting_at: futureDate,
-    status: 'NS',
-    live: true,
-    league: { name: 'Big Bash League' },
-    localteam: { id: 1, name: 'Brisbane Heat' },
-    visitorteam: { id: 2, name: 'Sydney Sixers' },
-  });
-  assert.ok(upcomingSm);
-  assert.equal(upcomingSm.sportmonksFixtureId, 70798);
-  assert.equal(upcomingSm.status.live, false, 'NS status must stay upcoming even when Sportmonks live flag is true');
-  assert.equal(upcomingSm.status.statusName, 'Pre-Game');
-  assert.equal(shouldIncludeFixture(upcomingSm, new Date()), true);
-
-  const liveSm = mapSportmonksFixtureToCanonical({
-    id: 71099,
-    starting_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
-    status: '1st Innings',
-    live: true,
-    type: 'T20I',
-    league: { name: 'Twenty20 International' },
-    localteam_id: 10,
-    visitorteam_id: 20,
-    localteam: { id: 10, name: 'South Africa' },
-    visitorteam: { id: 20, name: 'Bangladesh' },
-    runs: [{ team_id: 10, inning: 1, score: 112, wickets: 2, overs: 12.4 }],
-  });
-  assert.ok(liveSm);
-  assert.equal(liveSm.status.live, true);
-  assert.equal(liveSm.hasSportmonksLiveScore, true);
-  assert.equal(liveSm.sportmonksScore.teamA_runs, '112/2');
-});
-
 test('evaluateMatchCompletion closes stale zombie Test/First-Class live matches with idle feeds >= 28h', () => {
   const { evaluateMatchCompletion } = require('../services/statusService');
   const now = new Date('2026-12-06T12:00:00.000Z');

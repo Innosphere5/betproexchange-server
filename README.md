@@ -18,7 +18,7 @@
 
 ## Overview
 
-**BetPro Exchange Server** is the real-time core engine powering BetPro Exchange. Built with **Node.js**, **Express 5**, and **Socket.IO**, it orchestrates multi-provider cricket feed ingestion (**Roanuz Cricket API v5**, **OddsPapi v5 REST & WebSocket**, and a circuit-broken **Sportmonks Multi-Key Pool**), prices derivative markets via a deterministic **Monte Carlo simulation engine**, enforces sub-second **market suspension state machines**, executes atomic bet matching and liability locks, and distributes cascading profit/loss across a 4-tier agent hierarchy.
+**BetPro Exchange Server** is the real-time core engine powering BetPro Exchange. Built with **Node.js**, **Express 5**, and **Socket.IO**, it orchestrates real-time cricket feed ingestion (**Roanuz Cricket API v5** WebSocket/Webhook/REST and **OddsPapi v5** REST & WebSocket), prices derivative markets via a deterministic **Monte Carlo simulation engine**, enforces sub-second **market suspension state machines**, executes atomic bet matching and liability locks, and distributes cascading profit/loss across a 4-tier agent hierarchy.
 
 To combine sub-5ms feed responsiveness, atomic wagering locks, and bounded long-term storage, persistence is specialized across **three complementary data tiers**: **Upstash Redis**, **MongoDB Atlas**, and **Supabase PostgreSQL**.
 
@@ -49,7 +49,7 @@ To combine sub-5ms feed responsiveness, atomic wagering locks, and bounded long-
 
 ```mermaid
 flowchart LR
-    Feeds["External Cricket Feeds<br/>Roanuz v5, OddsPapi v5 WS+REST, Sportmonks Pool"] --> Core["Ingestion, Pricing & Suspension Core<br/>Express 5 + Socket.IO + Cron Workers"]
+    Feeds["External Cricket Feeds<br/>Roanuz v5 WS+Webhook+REST, OddsPapi v5 WS+REST"] --> Core["Ingestion, Pricing & Suspension Core<br/>Express 5 + Socket.IO + Cron Workers"]
 
     Core -->|Sub-5ms Hot Cache| Redis["Upstash Redis + L1 Map<br/>Live Catalog, Scores, Odds & Wallets"]
     Core -->|Atomic Locks + 24h TTL| Mongo["MongoDB Atlas<br/>Active Matches, Open Bets & Users"]
@@ -77,7 +77,7 @@ flowchart LR
 | `matchCatalogService` | `3s` live / `9s` full | Pre-warms slim active catalog (`-fancyMarkets -figureMarkets ...`) into L1 Map + Redis |
 | `suspensionEngine` | Event-driven + `1s` tick | Evaluates staleness, wicket holds, end-of-over locks & liability bounds; pushes SSE & archives audits to Supabase |
 | `oddsApiLiveService` | WebSocket + REST bootstrap | Sub-second Betfair Exchange & Bookmaker Back/Lay odds sync + unmatched bet auto-matching |
-| `scoreService` (`scoreUpdate.job`) | `10s` fallback | OddsPapi score fallback strictly guarded against overwriting Roanuz or fresh Sportmonks matches |
+| `scoreService` (`scoreUpdate.job`) | `10s` fallback | OddsPapi score fallback strictly guarded against overwriting Roanuz matches |
 | `statusService` (`statusUpdate.job`) | `60s` | `upcoming -> live -> completed` cricket transitions & immediate post-match settlement trigger |
 | `resultSettlementService` (`settlementJob`) | `60s` | Official result verification, match completion stamping (`completedAt`), Supabase archival & active-only broadcast |
 | `matchService` (`matchFetch.job`) | Startup + `15m` | Yesterday-to-tomorrow fixture sync, SRL removal, out-of-window pruning & 24h completed match cleanup |
@@ -143,7 +143,7 @@ betproexchange-server/
 │   ├── matchCatalogService.js         # Slim projection, background warmer & active broadcaster
 │   ├── matchService.js                # Schedule sync & 24h completed cleanup sweeper
 │   ├── roanuzClient.js / roanuzScoreService.js
-│   ├── sportmonksPoolClient.js / sportmonksScoreService.js
+│   ├── roanuzClient.js / roanuzScoreService.js / roanuzWebsocketService.js
 │   ├── oddsApiLiveService.js / oddsApiRest.js / scoreService.js
 │   ├── fancyMarketsService.js / tossOddsEngine.js / cricketEngine.js
 │   ├── statusService.js / resultSettlementService.js / settlementService.js
@@ -190,7 +190,7 @@ SUPABASE_JWKS_URL=https://<project-ref>.supabase.co/auth/v1/.well-known/jwks.jso
 # Auth & External Sports Feeds
 JWT_SECRET=<strong_random_jwt_secret>
 ODDS_API_KEY=<your_oddspapi_key>
-SPORTMONKS_API_KEY=<your_sportmonks_key>
+# OddsPapi & Roanuz Credentials
 ROANUZ_PROJECT_KEY=<your_roanuz_project_key>
 ROANUZ_API_KEY=<your_roanuz_api_key>
 ```
@@ -218,7 +218,7 @@ npm test
 | Endpoint | Access | Responsibility |
 |---|---|---|
 | `GET /health` \| `GET /api/health` | Public | Server uptime, MongoDB state & Supabase schema diagnostics |
-| `GET /api/pool-status` | Public | Sportmonks pool failover metrics, Redis stats & Supabase status |
+| `GET /api/pool-status` | Public | Roanuz live score status, Redis stats & Supabase status |
 | `GET /api/matches/live` | Public | Slim pre-warmed active live cricket fixtures |
 | `GET /api/matches` | Public | Live-first active fixture catalog (`yesterday .. tomorrow`) |
 | `GET /api/matches/results` | Public | Recently concluded results within the 24-hour retention window |

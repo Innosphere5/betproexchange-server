@@ -140,7 +140,6 @@ class ResultCacheService {
   _updateProviderMemoryCaches(idVariants, canonical) {
     try {
       const { roanuzScoreService } = require('./roanuzScoreService');
-      const { sportmonksScoreService } = require('./sportmonksScoreService');
       const completedScore = {
         ...canonical.score,
         matchId: canonical.matchId,
@@ -151,11 +150,10 @@ class ResultCacheService {
         winner: canonical.winner,
         overs: 'Final',
       };
-      for (const svc of [roanuzScoreService, sportmonksScoreService]) {
-        if (!svc?.memoryCache) continue;
+      if (roanuzScoreService?.memoryCache) {
         for (const id of idVariants) {
-          if (svc.memoryCache.has(id)) {
-            svc.memoryCache.set(id, { ...svc.memoryCache.get(id), ...completedScore });
+          if (roanuzScoreService.memoryCache.has(id)) {
+            roanuzScoreService.memoryCache.set(id, { ...roanuzScoreService.memoryCache.get(id), ...completedScore });
           }
         }
       }
@@ -186,7 +184,6 @@ class ResultCacheService {
       `id${base}`,
       matchDoc.oddsApiEventId ? String(matchDoc.oddsApiEventId) : null,
       matchDoc.roanuzMatchKey ? String(matchDoc.roanuzMatchKey) : null,
-      matchDoc.sportmonksFixtureId ? String(matchDoc.sportmonksFixtureId) : null,
     ].filter(Boolean)));
 
     // 1. Close sibling Match docs in MongoDB so duplicates cannot linger as live

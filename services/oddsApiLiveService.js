@@ -1549,13 +1549,12 @@ class OddsApiLiveService {
         // Try to derive implied odds from live scores (Roanuz authoritative score or DB score)
         try {
           if (!dbMatch) return;
-          // Merge authoritative in-memory / Redis / DB sibling live score from Roanuz or Sportmonks failover
+          // Merge authoritative in-memory / Redis live score from Roanuz
           try {
             const scoreProviderManager = require('./scoreProviderManager');
             const hotScore = await scoreProviderManager.getLiveScoreForMatch(dbMatch) ||
               await scoreProviderManager.getLiveScore(matchId) ||
-              (dbMatch.roanuzMatchKey ? await scoreProviderManager.getLiveScore(dbMatch.roanuzMatchKey) : null) ||
-              (dbMatch.sportmonksFixtureId ? await scoreProviderManager.getLiveScore(String(dbMatch.sportmonksFixtureId)) : null);
+              (dbMatch.roanuzMatchKey ? await scoreProviderManager.getLiveScore(dbMatch.roanuzMatchKey) : null);
             if (hotScore) {
               dbMatch.score = {
                 ...(dbMatch.score || {}),
@@ -2383,7 +2382,7 @@ class OddsApiLiveService {
         scores: payload.scores || {}
       };
 
-      // If this match is tracked by Roanuz or Sportmonks real-time score engine, do not let
+      // If this match is tracked by Roanuz real-time score engine, do not let
       // delayed / synthetic oddspapi run updates overwrite real wickets, overs, and batsmen
       if (matchInDb.roanuzMatchKey) {
         return; // Roanuz is the exclusive authoritative score provider for this fixture
@@ -2391,14 +2390,6 @@ class OddsApiLiveService {
       const scoreProviderManager = require('./scoreProviderManager');
       if (scoreProviderManager.hasCachedScore(matchInDb)) {
         return;
-      }
-
-      if (matchInDb.sportmonksFixtureId) {
-        const lastUpdatedMs = matchInDb.score?.lastUpdated ? new Date(matchInDb.score.lastUpdated).getTime() : 0;
-        const isFresh = (Date.now() - lastUpdatedMs) < 60000;
-        if (isFresh && matchInDb.score?.overs && matchInDb.score.overs !== '0.0') {
-          return;
-        }
       }
 
       const parsedScore = extractLiveScorePayload(liveData, matchInDb);
@@ -2687,7 +2678,7 @@ class OddsApiLiveService {
             }
           }
 
-          // If match is active in Roanuz or Sportmonks failover, is in-play, or has a fresh live score, do NOT suspend! Refresh live market to OPEN
+          // If match is active in Roanuz, is in-play, or has a fresh live score, do NOT suspend! Refresh live market to OPEN
           try {
             const scoreProviderManager = require('./scoreProviderManager');
             const isRoanuzActive = match.status === 'live' ||

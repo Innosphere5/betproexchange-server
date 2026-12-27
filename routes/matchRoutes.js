@@ -218,7 +218,6 @@ router.get('/:id', async (req, res) => {
                 { matchId: altMatchId },
                 { matchId: lookupRegex },
                 { matchId: altRegex },
-                ...(!isNaN(numId) ? [{ sportmonksFixtureId: numId }] : []),
                 { roanuzMatchKey: lookupId },
                 { roanuzMatchKey: altMatchId },
                 { roanuzMatchKey: lookupRegex },
@@ -310,7 +309,7 @@ router.get('/:id', async (req, res) => {
             }
         }
 
-        // Merge authoritative in-memory / Redis live score from Roanuz primary or Sportmonks failover
+        // Merge authoritative in-memory / Redis live score from Roanuz
         let hotScore = null;
         try {
             const scoreProviderManager = require('../services/scoreProviderManager');
@@ -503,7 +502,7 @@ router.get('/:id/scores', async (req, res) => {
     }
 });
 
-// GET /api/matches/:id/live-score - Instant Roanuz Primary / Sportmonks Failover Live Score
+// GET /api/matches/:id/live-score - Instant Roanuz Live Score
 router.get('/:id/live-score', async (req, res) => {
     try {
         const scoreProviderManager = require('../services/scoreProviderManager');

@@ -27,7 +27,7 @@ export function parseRuns(scoreVal) {
 /** Detect match format: 'T20' | 'ODI' | 'TEST' */
 export function detectFormat(match) {
   // 1. Explicit format string on match or match.score
-  const rawFmt = String(match?.format || match?.score?.format || match?.sportmonksFormat || '').toLowerCase();
+  const rawFmt = String(match?.format || match?.score?.format || '').toLowerCase();
   if (rawFmt === 'test' || rawFmt === 'first_class') return 'TEST';
   if (rawFmt === 'oneday' || rawFmt === 'odi' || rawFmt === 'one_day' || rawFmt === '50_over') return 'ODI';
   if (rawFmt === 't20' || rawFmt === 'twenty20' || rawFmt === 't10') return 'T20';

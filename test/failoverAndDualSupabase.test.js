@@ -1,68 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseSportmonksFixture } = require('../services/sportmonksScoreService');
 const { ScoreProviderManager } = require('../services/scoreProviderManager');
 const { SupabaseService } = require('../services/supabaseService');
 
-test('Sportmonks parser preserves BroadcastScorecard parity (prevOver, thisOver, inningsStats) & Test Stumps guard', () => {
-  const testFixtureAtStumps = {
-    id: 998877,
-    type: 'Test',
-    status: 'Stumps',
-    note: 'Day 2: Stumps - New Zealand lead by 105 runs',
-    live: false,
-    localteam_id: 1,
-    visitorteam_id: 2,
-    localteam: { id: 1, name: 'New Zealand' },
-    visitorteam: { id: 2, name: 'India' },
-    league: { name: 'India tour of New Zealand Test Series' },
-    tosswon: { name: 'New Zealand' },
-    elected: 'bat',
-    runs: [
-      { id: 10, team_id: 1, inning: 1, score: 356, wickets: 10, overs: 98.4 },
-      { id: 11, team_id: 2, inning: 2, score: 246, wickets: 10, overs: 72.0 },
-      { id: 12, team_id: 1, inning: 3, score: 105, wickets: 3, overs: 34.0 },
-    ],
-    batting: [
-      { player_id: 101, team_id: 1, scoreboard: 'S3', active: true, score: 44, ball: 60, four_x: 5, six_x: 1, rate: 73.3, batsman: { fullname: 'Daryl Mitchell' } },
-      { player_id: 102, team_id: 1, scoreboard: 'S3', active: true, score: 22, ball: 40, four_x: 3, six_x: 0, rate: 55.0, batsman: { fullname: 'Tom Blundell' } },
-      { player_id: 100, team_id: 1, scoreboard: 'S3', active: false, score: 30, ball: 50, four_x: 4, six_x: 1 },
-    ],
-    scoreboards: [
-      { type: 'extra', team_id: 1, scoreboard: 'S3', wide: 2, noball_runs: 1, bye: 4, leg_bye: 2, total: 9 }
-    ],
-    balls: [
-      // Previous over (33.x -> math.floor = 32 -> Wait: Sportmonks 32.1..32.6 = over 33, 33.1..33.6 = over 34)
-      { id: 1, scoreboard: 'S3', ball: 32.1, score: { runs: 1, name: '1 Run' }, bowler: { fullname: 'Bumrah' }, batsman: { fullname: 'Mitchell' } },
-      { id: 2, scoreboard: 'S3', ball: 32.2, score: { runs: 4, four: true, name: 'Four' }, bowler: { fullname: 'Bumrah' }, batsman: { fullname: 'Mitchell' } },
-      { id: 3, scoreboard: 'S3', ball: 32.6, score: { runs: 0, name: 'No Run' }, bowler: { fullname: 'Bumrah' }, batsman: { fullname: 'Blundell' } },
-      // Current over (33.x)
-      { id: 4, scoreboard: 'S3', ball: 33.1, score: { runs: 0, is_wicket: true, name: 'Wicket' }, bowler: { fullname: 'Siraj' }, batsman: { fullname: 'Young' } },
-      { id: 5, scoreboard: 'S3', ball: 33.2, score: { runs: 6, six: true, name: 'Six' }, bowler: { fullname: 'Siraj' }, batsman: { fullname: 'Mitchell' } },
-    ]
-  };
-
-  const parsed = parseSportmonksFixture(testFixtureAtStumps, { teamA: 'New Zealand', teamB: 'India', isTestMatch: true });
-  assert.equal(parsed.format, 'TEST');
-  assert.equal(parsed.status, 'live', 'Test match at Stumps with live=false MUST stay live');
-  assert.equal(parsed.winner, null);
-  assert.equal(parsed.teamA_runs, '356 & 105/3', 'Test 1st + 2nd innings must be formatted cleanly');
-  assert.equal(parsed.teamB_runs, '246/10');
-  assert.deepEqual(parsed.prevOver, ['1', '4', '0']);
-  assert.deepEqual(parsed.thisOver, ['W', '6']);
-  assert.equal(parsed.inningsStats.fours, 12);
-  assert.equal(parsed.inningsStats.sixes, 2);
-  assert.equal(parsed.inningsStats.extras, 9);
-  assert.equal(parsed.target, 0, '3rd Test innings must not inject fake chase target');
-});
-
-test('ScoreProviderManager seamlessly fails over Roanuz -> Sportmonks on primary error and promotes back on recovery', async () => {
-  let roanuzHealthy = true;
-  let sportmonksSyncCalls = 0;
-
+test('ScoreProviderManager operates strictly in Roanuz-only mode', async () => {
   const roanuzCache = new Map();
-  const sportmonksCache = new Map();
-
   const mockRoanuzClient = { authBackoffUntil: 0, lastErrorStatus: null };
   const mockRoanuzService = {
     memoryCache: roanuzCache,
@@ -70,17 +12,7 @@ test('ScoreProviderManager seamlessly fails over Roanuz -> Sportmonks on primary
     lastSyncError: null,
     lastSyncErrorStatus: null,
     async syncLiveScores() {
-      if (!roanuzHealthy) {
-        this.lastSyncOk = false;
-        this.lastSyncError = 'Quota limit 429 exceeded';
-        this.lastSyncErrorStatus = 429;
-        mockRoanuzClient.lastErrorStatus = 429;
-        mockRoanuzClient.authBackoffUntil = Date.now() + 60000;
-        return 0;
-      }
       this.lastSyncOk = true;
-      this.lastSyncError = null;
-      this.lastSyncErrorStatus = null;
       roanuzCache.set('m1', { matchId: 'm1', teamA_runs: '120/2', lastUpdated: new Date() });
       return 1;
     },
@@ -88,56 +20,17 @@ test('ScoreProviderManager seamlessly fails over Roanuz -> Sportmonks on primary
     async getLiveScoreForMatch(m) { return roanuzCache.get(String(m.matchId)) || null; },
   };
 
-  const mockSportmonksService = {
-    memoryCache: sportmonksCache,
-    lastSyncError: null,
-    async syncLiveScores() {
-      sportmonksSyncCalls += 1;
-      sportmonksCache.set('m1', { matchId: 'm1', teamA_runs: '126/2', provider: 'sportmonks', lastUpdated: new Date() });
-      return 1;
-    },
-    async getLiveScore(id) { return sportmonksCache.get(String(id)) || null; },
-    async getLiveScoreForMatch(m) { return sportmonksCache.get(String(m.matchId)) || null; },
-  };
-
-  const emitted = [];
-  const mockIo = { emit: (ev, data) => emitted.push({ ev, data }) };
-
   const manager = new ScoreProviderManager({
     roanuz: mockRoanuzService,
     roanuzClient: mockRoanuzClient,
-    sportmonks: mockSportmonksService,
-    poolClient: { slots: [{ label: 'key-1' }] },
-    MatchModel: { db: { readyState: 0 } }
   });
-  manager.recoveryProbeIntervalMs = 10;
 
-  // 1. Primary healthy tick -> stays on Roanuz
-  const c1 = await manager.syncOnce(mockIo);
+  const c1 = await manager.syncOnce(null);
   assert.equal(c1, 1);
+  assert.equal(manager._getMode(), 'roanuz');
   assert.equal(manager.activeProvider, 'roanuz');
-  assert.equal(sportmonksSyncCalls, 0);
-
-  // 2. Primary fails with 429 -> instant zero-gap Sportmonks failover in the SAME tick
-  roanuzHealthy = false;
-  const c2 = await manager.syncOnce(mockIo);
-  assert.equal(c2, 1);
-  assert.equal(manager.activeProvider, 'sportmonks');
-  assert.equal(sportmonksSyncCalls, 1);
-  assert.equal(manager.failoverCount, 1);
-
   const hotScore = await manager.getLiveScore('m1');
-  assert.equal(hotScore.teamA_runs, '126/2');
-  assert.equal(hotScore.provider, 'sportmonks');
-
-  // 3. Roanuz backoff clears and becomes healthy -> recovery probe promotes Roanuz back
-  mockRoanuzClient.authBackoffUntil = 0;
-  roanuzHealthy = true;
-  await new Promise(r => setTimeout(r, 20));
-  const c3 = await manager.syncOnce(mockIo);
-  assert.equal(c3, 1);
-  assert.equal(manager.activeProvider, 'roanuz');
-  assert.ok(emitted.some(e => e.ev === 'score_provider_status'));
+  assert.equal(hotScore.teamA_runs, '120/2');
 });
 
 test('SupabaseService automatically fails over Primary -> Secondary when Primary is full or hits quota limit', async () => {

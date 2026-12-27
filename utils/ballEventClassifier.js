@@ -216,7 +216,7 @@ function classifyBallEvent({
     classified = classifyBadgeToken(latestBadge);
   }
 
-  // 2. Explicit Roanuz/Sportmonks delivery object metadata fallback
+  // 2. Explicit Roanuz delivery object metadata fallback
   if (!classified && lastBallObj && typeof lastBallObj === 'object') {
     if (lastBallObj.wicket || lastBallObj.is_wicket || lastBallObj.team_score?.is_wicket) {
       classified = { label: 'WICKET', speakText: 'Wicket', tone: 'out' };

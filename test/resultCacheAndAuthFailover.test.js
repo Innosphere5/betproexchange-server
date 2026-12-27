@@ -4,10 +4,8 @@ const { ResultCacheService, buildCanonicalResult, isResultExpired, ONE_DAY_MS } 
 const { ScoreProviderManager } = require('../services/scoreProviderManager');
 const roanuzClient = require('../services/roanuzClient');
 
-test('ScoreProviderManager fails over immediately on Roanuz 400 (A-400-2 Invalid Project Key)', async () => {
-  const smCache = new Map([['m_nz', { matchId: 'm_nz', teamA_runs: '356 & 105/3', status: 'live', lastUpdated: new Date() }]]);
-  let smSynced = 0;
-
+test('ScoreProviderManager stays strictly on Roanuz-only mode and sanitizes projectKey', async () => {
+  let rzCalls = 0;
   const mockRzClient = { authBackoffUntil: 0, lastErrorStatus: 400, lastErrorCode: 'A-400-2', lastErrorMessage: 'Invalid Project Key provided' };
   const mockRzService = {
     memoryCache: new Map(),
@@ -15,44 +13,26 @@ test('ScoreProviderManager fails over immediately on Roanuz 400 (A-400-2 Invalid
     lastSyncError: 'Invalid Project Key provided',
     lastSyncErrorStatus: 400,
     async syncLiveScores() {
-      this.lastSyncOk = false;
-      this.lastSyncErrorStatus = 400;
-      this.lastSyncError = 'Invalid Project Key provided';
-      mockRzClient.authBackoffUntil = Date.now() + 300000;
+      rzCalls += 1;
       return 0;
     },
     async getLiveScore() { return null; },
     async getLiveScoreForMatch() { return null; },
   };
-  const mockSmService = {
-    memoryCache: smCache,
-    async syncLiveScores() { smSynced += 1; return 1; },
-    async getLiveScore(id) { return smCache.get(id) || null; },
-    async getLiveScoreForMatch(m) { return smCache.get(m.matchId) || null; },
-  };
 
   assert.ok(!/['"\s]/.test(roanuzClient.projectKey), 'Roanuz projectKey must be sanitized without quotes/spaces');
 
-  const prevMode = process.env.SCORE_PROVIDER_MODE;
-  process.env.SCORE_PROVIDER_MODE = 'auto';
-  try {
-    const mgr = new ScoreProviderManager({
-      roanuz: mockRzService,
-      roanuzClient: mockRzClient,
-      sportmonks: mockSmService,
-      poolClient: { slots: [{ label: 'Key-1' }] },
-      MatchModel: { db: { readyState: 0 } },
-    });
+  const mgr = new ScoreProviderManager({
+    roanuz: mockRzService,
+    roanuzClient: mockRzClient,
+  });
 
-    const count = await mgr.syncOnce(null);
-    assert.equal(count, 1);
-    assert.equal(mgr.activeProvider, 'sportmonks');
-    assert.equal(mgr.failoverCount, 1);
-    assert.equal(smSynced, 1, 'Sportmonks must run immediately in same tick when Roanuz auth returns 400 A-400-2');
-  } finally {
-    if (prevMode === undefined) delete process.env.SCORE_PROVIDER_MODE;
-    else process.env.SCORE_PROVIDER_MODE = prevMode;
-  }
+  const count = await mgr.syncOnce(null);
+  assert.equal(count, 0);
+  assert.equal(rzCalls, 1);
+  assert.equal(mgr._getMode(), 'roanuz');
+  assert.equal(mgr.activeProvider, 'roanuz');
+  assert.equal(mgr.getStatus().sportmonks, undefined);
 });
 
 test('ResultCacheService: write-through caches completed result with 24h TTL and expires strictly after 1 day', async () => {
