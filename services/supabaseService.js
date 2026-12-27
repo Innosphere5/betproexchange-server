@@ -133,16 +133,39 @@ class SupabaseService {
     );
   }
 
+  _summarizeError(error) {
+    if (!error) return 'Unknown error';
+    const raw = String(error.message || error.details || error || '');
+    const lower = raw.toLowerCase();
+    if (lower.includes('<html') || lower.includes('<!doctype html')) {
+      const codeMatch = raw.match(/error\s+code\s+(\d{3})|\b(52[0-6]|50[2-4]):/i);
+      const code = codeMatch ? (codeMatch[1] || codeMatch[2]) : '5xx';
+      const titleMatch = raw.match(/<title>([^<]+)<\/title>/i);
+      const title = titleMatch ? titleMatch[1].trim() : 'Cloudflare upstream error';
+      return `HTTP ${code} (${title})`;
+    }
+    return raw.length > 240 ? `${raw.slice(0, 240)}...` : raw;
+  }
+
   _isDatabaseConnectionError(error) {
     if (!error) return false;
     const code = String(error.code || '').toUpperCase();
+    const status = Number(error.status || error.statusCode || 0);
     const msg = `${error.message || ''} ${error.details || ''} ${error.hint || ''}`.toLowerCase();
     return (
       code === 'PGRST000' ||
       code === 'PGRST001' ||
       code === 'PGRST002' ||
+      [502, 503, 504, 520, 521, 522, 523, 524, 525, 526].includes(status) ||
       msg.includes('database connection error') ||
       msg.includes('could not query the database for the schema cache') ||
+      msg.includes('connection timed out') ||
+      msg.includes('ssl handshake failed') ||
+      msg.includes('error code 522') ||
+      msg.includes('error code 525') ||
+      msg.includes('error code 521') ||
+      msg.includes('error code 520') ||
+      msg.includes('<!doctype html') ||
       msg.includes('econnrefused') ||
       msg.includes('connection refused') ||
       msg.includes('fetch failed') ||
@@ -253,12 +276,13 @@ class SupabaseService {
       }
     } else {
       const wasDegraded = Date.now() < node.degradedUntil;
-      const backoffMs = this._isDatabaseConnectionError(error)
-        ? Math.min(5 * 60 * 1000, TRANSIENT_COOLDOWN_MS * Math.pow(2, Math.min(4, node.consecutiveFailures - 1)))
+      const isConnErr = this._isDatabaseConnectionError(error);
+      const backoffMs = isConnErr
+        ? Math.min(10 * 60 * 1000, 60 * 1000 * Math.pow(2, Math.min(4, node.consecutiveFailures - 1)))
         : TRANSIENT_COOLDOWN_MS;
       node.degradedUntil = Date.now() + backoffMs;
       node.degradedIsCapacityOnly = false;
-      node.degradedReason = error.message || String(error);
+      node.degradedReason = this._summarizeError(error);
       if (!wasDegraded || node.consecutiveFailures === 1) {
         console.warn(`[Supabase:${node.name}] ⚠️ ${op} error: ${node.degradedReason} (backing off ${Math.round(backoffMs / 1000)}s)`);
       }

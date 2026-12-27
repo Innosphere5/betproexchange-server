@@ -72,12 +72,12 @@ export function parseRuns(scoreObj) {
 }
 
 /** Parse market specifications from market names */
-export function parseMarketSpec(market, sectionType) {
+export function parseMarketSpec(market, sectionType, defaultInnings = 1) {
   const name = market.name || '';
   const lower = name.toLowerCase();
 
   let overN = market.overN || 10;
-  let innings = market.innings || 1;
+  let innings = market.innings || defaultInnings || 1;
   let type = 'fancy2';
   let wicketN = undefined;
 
@@ -328,10 +328,15 @@ export async function evaluateMatch(matchId, options = {}) {
       }
 
       for (const m of marketsList) {
-        const spec = parseMarketSpec(m, sec.type);
+        const spec = parseMarketSpec(m, sec.type, curSt.innings || 1);
         const mKey = spec.name;
 
         let sm = smMap.get(mKey) || initSm();
+        // Reset sticky awaiting flag if a previously-persisted market lacked innings metadata
+        // or the market still has valid live quotes for the active innings
+        if (sm.awaiting && spec.innings === curSt.innings && ballsToDecision(spec, curSt) > 0) {
+          sm = { ...sm, awaiting: false };
+        }
 
         // Check manual hold toggle
         const manualHolds = matchManualHoldMap.get(matchId) || new Set();

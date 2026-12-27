@@ -97,6 +97,10 @@ const matchSchema = new mongoose.Schema({
   fancyMarkets: {
     type: [{
       name: { type: String, required: true },
+      innings: { type: Number, default: null },
+      overN: { type: Number, default: null },
+      wicketN: { type: Number, default: null },
+      isPlayerProp: { type: Boolean, default: false },
       backPrice: { type: Number, default: null },
       backVol: { type: String, default: "100" },
       layPrice: { type: Number, default: null },
@@ -115,6 +119,8 @@ const matchSchema = new mongoose.Schema({
   figureMarkets: {
     type: [{
       name: { type: String, required: true },  // e.g. "SOUTH AFRICA LEGENDS 15 OVER TOTAL LAST FIGURE"
+      innings: { type: Number, default: null },
+      overN: { type: Number, default: null },
       maxBet: { type: Number, default: 100000 },
       status: { type: String, default: 'OPEN' },
       reasons: { type: [String], default: [] },
@@ -137,6 +143,8 @@ const matchSchema = new mongoose.Schema({
   evenOddMarkets: {
     type: [{
       name: { type: String, required: true },  // e.g. "1st inn 15 Over Run Odd (Kalli)"
+      innings: { type: Number, default: null },
+      overN: { type: Number, default: null },
       backPrice: { type: Number, default: null },
       backVol: { type: String, default: "100" },
       layPrice: { type: Number, default: null },
