@@ -420,23 +420,37 @@ const fetchUpcomingMatches = async (io) => {
       }
 
       // Guard: OddsPapi frequently flags live matches 'Finished' during T20/ODI innings breaks.
-      // If a target match started recently (<5h T20/T10, <10h ODI) & was marked Finished, verify Betfair Exchange odds before dropping.
+      // Never drop/complete a match inside its max live window unless Roanuz confirms completion!
       const sName = String(f.status?.statusName || "").toLowerCase();
       if (!f.status?.live && (sName === "finished" || sName === "ended") && isTargetBPExchFixture(f) && startMs > 0) {
         const hoursSinceStart = (Date.now() - startMs) / 3600000;
         const maxLiveHours = isTest ? 115 : (getMatchFormat(f) === "ODI" ? 10 : 5);
         if (hoursSinceStart >= 0 && hoursSinceStart <= maxLiveHours) {
+          let confirmedLive = false;
           try {
-            const fId = f.fixtureId || f.id;
-            const oddsResp = await getData("fixtures/odds", { params: { fixtureId: fId, bookmakers: "betfair-ex,pinnacle" } });
-            f._preFetchedOddsResponse = oddsResp;
-            const parsedCheck = oddsResp ? extractMatchOdds(oddsResp, f) : null;
-            if (parsedCheck && parsedCheck.bookmaker?.includes("ex") && parsedCheck.backOddsA > 1.02 && parsedCheck.backOddsB > 1.02) {
-              f.status = { live: true, statusName: "InPlay" };
-              f.hasActiveExchangeMarkets = true;
-              console.log(`[MatchService] 🔄 Recovered active Innings-Break match from premature OddsPapi Finished flag: ${p1} v ${p2}`);
+            const { verifyMatchCompletionWithRoanuz } = require("./resultSettlementService");
+            const rzCheck = await verifyMatchCompletionWithRoanuz(null, f);
+            if (rzCheck.known && !rzCheck.confirmedCompleted) {
+              confirmedLive = true;
+              console.log(`[MatchService] 🔄 Kept active match LIVE via Roanuz (${rzCheck.rzStatus}/${rzCheck.rzPlayStatus}) despite OddsPapi Finished: ${p1} v ${p2}`);
             }
           } catch (_) {}
+          if (!confirmedLive) {
+            try {
+              const fId = f.fixtureId || f.id;
+              const oddsResp = await getData("fixtures/odds", { params: { fixtureId: fId, bookmakers: "betfair-ex,pinnacle" } });
+              f._preFetchedOddsResponse = oddsResp;
+              const parsedCheck = oddsResp ? extractMatchOdds(oddsResp, f) : null;
+              if (parsedCheck && parsedCheck.bookmaker?.includes("ex") && parsedCheck.backOddsA > 1.02 && parsedCheck.backOddsB > 1.02) {
+                confirmedLive = true;
+                f.hasActiveExchangeMarkets = true;
+                console.log(`[MatchService] 🔄 Recovered active Innings-Break match from premature OddsPapi Finished flag: ${p1} v ${p2}`);
+              }
+            } catch (_) {}
+          }
+          if (confirmedLive) {
+            f.status = { live: true, statusName: "InPlay" };
+          }
         }
       }
     }
@@ -572,6 +586,14 @@ const fetchUpcomingMatches = async (io) => {
       const existingMatch = await Match.findOne({ matchId: m.matchId }).lean();
       const existingHasOdds = existingMatch && existingMatch.backOddsA != null;
       const syncHasNoOdds = m.backOddsA == null;
+      // CRITICAL: Never let a fixture-sync poll downgrade an actively live/innings-break match
+      // in MongoDB to 'completed'. Authoritative completion is handled solely by roanuzScoreService /
+      // statusService / resultSettlementService once the match truly finishes.
+      if (existingMatch?.status === 'live' && dbDocFields.status === 'completed') {
+        console.warn(`[MatchService] 🛡️ Blocked fixture-sync downgrade of live match ${m.teamA} v ${m.teamB} (${m.matchId}) to completed.`);
+        dbDocFields.status = 'live';
+        dbDocFields.marketStatus = existingMatch.marketStatus === 'CLOSED' ? 'OPEN' : (existingMatch.marketStatus || 'OPEN');
+      }
       const recoveringToLive = dbDocFields.status === 'live' && (existingMatch?.status === 'completed' || existingMatch?.score?.overs === 'Final');
       if (recoveringToLive) {
         dbDocFields.winner = null;

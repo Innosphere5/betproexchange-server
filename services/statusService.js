@@ -73,15 +73,23 @@ function evaluateMatchCompletion(match, now) {
     }
 
     const bothTeamsBatted = (p1Score > 0 || p1Wickets > 0) && (p2Score > 0 || p2Wickets > 0);
+    const oversNum = parseFloat(oversStr) || 0;
     const isInningsBreak = Boolean(
         statusText.includes('innings break') ||
+        statusText.includes('break') ||
+        statusText.includes('stump') ||
+        statusText.includes('lunch') ||
+        statusText.includes('tea') ||
+        statusText.includes('rain') ||
+        statusText.includes('delay') ||
         statusText.includes('target ') ||
-        (target > 0 && ((p1Score > 0 && p2Score === 0 && p2Wickets === 0) || (p2Score > 0 && p1Score === 0 && p1Wickets === 0)))
+        (target > 0 && !bothTeamsBatted) ||
+        (target > 0 && oversNum === 0 && !statusText.includes('finished'))
     );
 
     // 1. Explicit API / statusText finished marker (skip during innings break or while exchange markets are open)
     const hasOpenExchangeTrading = Boolean(
-        match.marketStatus === 'OPEN' &&
+        (match.marketStatus === 'OPEN' || !match.marketStatus) &&
         match.backOddsA > 1.02 &&
         match.backOddsB > 1.02 &&
         match.backOddsA < 20 &&
@@ -91,7 +99,8 @@ function evaluateMatchCompletion(match, now) {
         (statusText === 'finished' || statusText === 'ended' || statusText === 'completed' || oversStr === 'final') &&
         !hasOpenExchangeTrading &&
         !isInningsBreak &&
-        (bothTeamsBatted || innings >= 2)
+        bothTeamsBatted &&
+        (hoursElapsed >= 1.5 || Boolean(match.winner))
     ) {
         const winner = p1Score > p2Score ? match.teamA : (p2Score > p1Score ? match.teamB : (p1Score > 0 ? 'TIE' : 'VOID'));
         return { isCompleted: true, winner, reason: 'STATUS_TEXT_FINISHED' };

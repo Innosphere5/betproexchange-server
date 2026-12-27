@@ -305,6 +305,16 @@ const updateLiveScores = async (io) => {
                             await Match.updateOne({ matchId }, { $set: { roanuzMatchKey: rzCheck.roanuzKey } }).catch(() => { });
                         }
                     } else if (!rzCheck.known) {
+                        const existingStatusLower = String(matchInDb?.score?.statusText || '').toLowerCase();
+                        const looksLikeInningsBreak = Boolean(
+                            existingStatusLower.includes('innings break') ||
+                            existingStatusLower.includes('stump') ||
+                            existingStatusLower.includes('lunch') ||
+                            existingStatusLower.includes('tea') ||
+                            existingStatusLower.includes('rain') ||
+                            existingStatusLower.includes('delay') ||
+                            (parsedScore.target > 0 && !bothTeamsBatted)
+                        );
                         const oneSided = (p1Total === 0 && p2Total > 0) || (p2Total === 0 && p1Total > 0);
                         const minsElapsed = matchInDb?.startTime ? (Date.now() - new Date(matchInDb.startTime).getTime()) / 60000 : 0;
                         const minWaitMins = /odi|one day|list a/i.test(matchInDb?.league || '') ? 480 : 220;
@@ -312,7 +322,7 @@ const updateLiveScores = async (io) => {
                             liveData._hasActiveExchangeOdds ||
                             (matchInDb?.backOddsA > 1.02 && matchInDb?.backOddsB > 1.02 && matchInDb?.backOddsA < 20 && matchInDb?.backOddsB < 20)
                         );
-                        if (hasOpenExchange || (oneSided && minsElapsed >= 0 && minsElapsed < minWaitMins)) {
+                        if (looksLikeInningsBreak || hasOpenExchange || (oneSided && minsElapsed >= 0 && minsElapsed < minWaitMins)) {
                             console.log(`[ScoreService] ⏸️ Match ${matchId} (${matchInDb.teamA} v ${matchInDb.teamB}) appears in innings break/active exchange trading (${p1Total}-${p2Total}, ${minsElapsed.toFixed(0)}m) — keeping LIVE.`);
                             isApiConfirmedFinished = false;
                         }

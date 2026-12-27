@@ -26,7 +26,14 @@ function _oversToLegalBalls(oversVal) {
 function isParsedScoreOlder(incoming, current) {
   if (!current || typeof current !== 'object') return false;
   if (!incoming || typeof incoming !== 'object') return true;
-  if (current.status === 'completed' && incoming.status !== 'completed') return true;
+  // Never permanently lock a falsely-completed snapshot that has no official winner
+  // (e.g. innings-break glitches). Allow verified live/break updates to reopen it.
+  if (current.status === 'completed' && incoming.status !== 'completed') {
+    const curHasWinner = Boolean(current.winner);
+    const incBreak = /innings\s*break|stumps|lunch|tea|rain|delay/i.test(String(incoming.statusText || ''));
+    if (!curHasWinner || incBreak) return false;
+    return true;
+  }
   if (incoming.status === 'completed' && current.status !== 'completed') return false;
   const incInn = Number(incoming.innings) || 1;
   const curInn = Number(current.innings) || 1;
@@ -502,18 +509,56 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
     };
   }
 
-  // Match status and completion
-  const isFinished = matchData.status === 'completed' || matchData.play_status === 'completed';
+  // Match format
+  const roanuzFormat = String(matchData.format || '').toLowerCase();
+  const detectedFormat = (roanuzFormat === 'oneday' || roanuzFormat === 'odi' || maxOvers === 50) ? 'ODI' :
+    (roanuzFormat === 'test') ? 'TEST' : 'T20';
+
+  // Active Innings count across match (handles limited-overs 2nd innings a_1/b_1 and 4-innings Tests)
+  const hasInnStarted = (inn) => Boolean(
+    inn && ((inn.score?.runs ?? 0) > 0 || (inn.wickets ?? 0) > 0 || (inn.score?.balls ?? 0) > 0 || inn.is_completed)
+  );
+  const startedInningsCount = [innA1, innB1, innA2, innB2].filter(hasInnStarted).length;
+  const matchInnings = target > 0 && detectedFormat !== 'TEST'
+    ? 2
+    : Math.max(
+        1,
+        (live.innings && live.innings.endsWith('2')) ? Math.max(3, startedInningsCount) : startedInningsCount
+      );
+
+  // Match status and completion (NEVER mark completed during innings_break or other live pauses)
+  const playStatusLower = String(matchData.play_status || '').toLowerCase();
+  const BREAK_PLAY_STATUSES = {
+    innings_break: 'INNINGS BREAK',
+    drinks_break: 'DRINKS BREAK',
+    strategic_timeout: 'TIMEOUT',
+    tea: 'TEA',
+    lunch: 'LUNCH',
+    stumps: 'STUMPS',
+    rain_delay: 'RAIN DELAY',
+    bad_light: 'BAD LIGHT',
+    delay: 'DELAYED',
+  };
+  const isBreakPlayStatus = Boolean(BREAK_PLAY_STATUSES[playStatusLower]);
+  const rawWinnerKey = matchData.winner || play.result?.winner;
+  const resultTypeLower = String(play.result?.result_type || '').toLowerCase();
+  const hasOfficialResult = Boolean(
+    rawWinnerKey ||
+    ['draw', 'tie', 'no_result', 'abandoned'].includes(resultTypeLower)
+  );
+  const isFinished =
+    !isBreakPlayStatus &&
+    (matchData.status === 'completed' || playStatusLower === 'completed') &&
+    (hasOfficialResult || (startedInningsCount >= 2 && detectedFormat !== 'TEST'));
   const status = isFinished ? 'completed' : 'live';
   const oversDisplay = isFinished ? 'Final' : String(currentOvers);
 
   let winner = null;
   if (isFinished) {
-    const rawWinnerKey = matchData.winner || play.result?.winner;
     if (rawWinnerKey === teamAKey) winner = teamAName;
     else if (rawWinnerKey === teamBKey) winner = teamBName;
-    else if (play.result?.result_type === 'draw') winner = 'DRAW';
-    else if (play.result?.result_type === 'tie') winner = 'TIE';
+    else if (resultTypeLower === 'draw') winner = 'DRAW';
+    else if (resultTypeLower === 'tie') winner = 'TIE';
     else if (play.result?.msg_winner) {
       if (play.result.msg_winner.toLowerCase().includes(teamAName.toLowerCase())) winner = teamAName;
       else if (play.result.msg_winner.toLowerCase().includes(teamBName.toLowerCase())) winner = teamBName;
@@ -528,7 +573,7 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
   // Status text
   const statusText = isFinished
     ? (play.result?.msg_winner || 'Finished')
-    : (matchData.play_status === 'in_play' ? 'Live' : (matchData.status || 'Live'));
+    : (BREAK_PLAY_STATUSES[playStatusLower] || (playStatusLower === 'in_play' ? 'Live' : (matchData.status || 'Live')));
 
   // Periods
   const periods = {
@@ -552,23 +597,6 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
       updatedAt: new Date().toISOString()
     };
   }
-
-  // Match format
-  const roanuzFormat = String(matchData.format || '').toLowerCase();
-  const detectedFormat = (roanuzFormat === 'oneday' || roanuzFormat === 'odi' || maxOvers === 50) ? 'ODI' :
-    (roanuzFormat === 'test') ? 'TEST' : 'T20';
-
-  // Active Innings count across match (handles limited-overs 2nd innings a_1/b_1 and 4-innings Tests)
-  const hasInnStarted = (inn) => Boolean(
-    inn && ((inn.score?.runs ?? 0) > 0 || (inn.wickets ?? 0) > 0 || (inn.score?.balls ?? 0) > 0 || inn.is_completed)
-  );
-  const startedInningsCount = [innA1, innB1, innA2, innB2].filter(hasInnStarted).length;
-  const matchInnings = target > 0 && detectedFormat !== 'TEST'
-    ? 2
-    : Math.max(
-        1,
-        (live.innings && live.innings.endsWith('2')) ? Math.max(3, startedInningsCount) : startedInningsCount
-      );
 
   // Active Innings Stats (fours, sixes, extras, recentOvers)
   const activeInnObj = innings[live.innings] || (isTeamABatting ? (innA2 || innA1) : (innB2 || innB1)) || {};
@@ -1303,7 +1331,24 @@ class RoanuzScoreService {
         const preTossCandidates = [];
         for (const d of days) {
           for (const m of (d.matches || [])) {
-            if (m.status === 'started' || m.status === 'live' || m.play_status === 'in_play') {
+            const mStatus = String(m.status || '').toLowerCase();
+            const mPlayStatus = String(m.play_status || '').toLowerCase();
+            const isActiveOrBreak =
+              mStatus === 'started' ||
+              mStatus === 'live' ||
+              [
+                'in_play',
+                'innings_break',
+                'drinks_break',
+                'strategic_timeout',
+                'stumps',
+                'tea',
+                'lunch',
+                'rain_delay',
+                'bad_light',
+                'delay',
+              ].includes(mPlayStatus);
+            if (isActiveOrBreak && mStatus !== 'completed') {
               activeMatches.push(m);
             } else if (
               m.status !== 'completed' &&

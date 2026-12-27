@@ -400,16 +400,31 @@ const processMatchResults = async (io) => {
                         : (apiMatch.startTime ? Number(apiMatch.startTime) * 1000 : 0);
                     const minsElapsed = startMs > 0 ? (Date.now() - startMs) / 60000 : 0;
                     const oneSidedOnly = (p1Score === 0 && p2Score > 0) || (p2Score === 0 && p1Score > 0);
+                    const dbStatusLower = String(dbMatch?.score?.statusText || '').toLowerCase();
+                    const dbTarget = Number(dbMatch?.score?.target || 0);
+                    const dbP1 = parseInt(String(dbMatch?.score?.teamA_runs || '0').split('/')[0], 10) || 0;
+                    const dbP2 = parseInt(String(dbMatch?.score?.teamB_runs || '0').split('/')[0], 10) || 0;
+                    const dbOneSided = (dbP1 === 0 && dbP2 > 0) || (dbP2 === 0 && dbP1 > 0);
+                    const looksLikeBreak = Boolean(
+                        dbStatusLower.includes('innings break') ||
+                        dbStatusLower.includes('break') ||
+                        dbStatusLower.includes('stump') ||
+                        dbStatusLower.includes('lunch') ||
+                        dbStatusLower.includes('tea') ||
+                        dbStatusLower.includes('rain') ||
+                        dbStatusLower.includes('delay') ||
+                        (dbTarget > 0 && dbOneSided)
+                    );
                     const minFullMatchMins = /odi|one day|list a/i.test(dbMatch?.league || apiMatch?.tournament?.tournamentName || '') ? 480 : 220;
                     const hasOpenExchangeOdds = Boolean(
-                        dbMatch?.marketStatus === 'OPEN' &&
+                        (dbMatch?.marketStatus === 'OPEN' || !dbMatch?.marketStatus) &&
                         dbMatch?.backOddsA > 1.02 &&
                         dbMatch?.backOddsB > 1.02 &&
                         dbMatch?.backOddsA < 20 &&
                         dbMatch?.backOddsB < 20
                     );
-                    if (hasOpenExchangeOdds || (oneSidedOnly && minsElapsed >= 0 && minsElapsed < minFullMatchMins)) {
-                        console.log(`[ResultSettlement] ⏸️ Match ${matchId} (${dbMatch?.teamA || ''} v ${dbMatch?.teamB || ''}) is still active (${p1Score} - ${p2Score}, ${minsElapsed.toFixed(0)}m elapsed, openOdds=${hasOpenExchangeOdds}) — skipping premature settlement.`);
+                    if (looksLikeBreak || hasOpenExchangeOdds || ((oneSidedOnly || dbOneSided) && minsElapsed >= 0 && minsElapsed < minFullMatchMins)) {
+                        console.log(`[ResultSettlement] ⏸️ Match ${matchId} (${dbMatch?.teamA || ''} v ${dbMatch?.teamB || ''}) is still active (${p1Score} - ${p2Score}, ${minsElapsed.toFixed(0)}m elapsed, break=${looksLikeBreak}, openOdds=${hasOpenExchangeOdds}) — skipping premature settlement.`);
                         continue;
                     }
                 }

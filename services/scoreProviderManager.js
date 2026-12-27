@@ -318,8 +318,8 @@ class ScoreProviderManager {
   _pickFresherScore(a, b) {
     if (!a) return b || null;
     if (!b) return a;
-    if (a.status === 'completed' && b.status !== 'completed') return a;
-    if (b.status === 'completed' && a.status !== 'completed') return b;
+    if (a.status === 'completed' && b.status !== 'completed' && Boolean(a.winner)) return a;
+    if (b.status === 'completed' && a.status !== 'completed' && Boolean(b.winner)) return b;
 
     const aTime = a.lastUpdated ? new Date(a.lastUpdated).getTime() : 0;
     const bTime = b.lastUpdated ? new Date(b.lastUpdated).getTime() : 0;
