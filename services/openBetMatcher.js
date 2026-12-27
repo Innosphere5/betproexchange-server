@@ -169,7 +169,7 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options =
       marketType: bet.marketType || 'match_odds',
       requestedOdds: Number(bet.odds),
       validOdds: [currentMarketOdds],
-      orderMode: 'MARKET',
+      orderMode: 'OPEN',
     });
 
     if (decision.action === 'MATCH') {

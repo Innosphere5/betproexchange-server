@@ -232,13 +232,23 @@ test('Req 3: Market is 1.61, user exceeds Lay @ 1.70 (or 1.62 with ladder [1.61,
   assert.equal(atExact.action, 'MATCH');
   assert.equal(atExact.executionOdds, 1.70);
 
-  const aboveRate = evaluateOddsExecution({
+  // Market rises above requested 1.70 (1.75) -> exact-price rule keeps OPEN until live hits 1.70; MARKET cancels mismatch
+  const aboveRateOpen = evaluateOddsExecution({
+    betType: 'lay',
+    marketType: 'match_odds',
+    requestedOdds: 1.70,
+    validOdds: [1.75],
+    orderMode: 'OPEN',
+  });
+  assert.equal(aboveRateOpen.action, 'OPEN');
+  assert.equal(aboveRateOpen.executionOdds, 1.70);
+
+  const aboveRateMarket = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
     requestedOdds: 1.70,
     validOdds: [1.75],
     orderMode: 'MARKET',
   });
-  assert.equal(aboveRate.action, 'MATCH');
-  assert.equal(aboveRate.executionOdds, 1.75);
+  assert.equal(aboveRateMarket.action, 'CANCEL');
 });
