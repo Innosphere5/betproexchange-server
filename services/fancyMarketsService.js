@@ -535,9 +535,193 @@ class FancyMarketsService {
   }
 
   /**
+   * Build a clean BPExch-aligned 3-level Betfair Fancy ladder:
+   *   - backOdds stored ascending  [bestBack, bestBack+1, bestBack+2] -> UI renders [82, 81, 80]
+   *   - layOdds  stored descending [bestLay,  bestLay-1,  bestLay-2]  -> UI renders [79, 78, 77]
+   *   - Exact 1-run spread when center line is derived (bestLay = bestBack - 1).
+   * Preserves real liquidity volumes verbatim; derived outer rungs keep empty volume ('').
+   */
+  _buildBetfairLineLadder(rawBack = [], rawLay = [], { minFloor = 1 } = {}) {
+    const cleanBack = (Array.isArray(rawBack) ? rawBack : [])
+      .filter((b) => b && Number.isFinite(Number(b.price)) && Number(b.price) >= minFloor)
+      .map((b) => ({ price: Math.round(Number(b.price)), volume: b.volume ? String(b.volume) : '' }))
+      .sort((a, b) => a.price - b.price);
+
+    const cleanLay = (Array.isArray(rawLay) ? rawLay : [])
+      .filter((l) => l && Number.isFinite(Number(l.price)) && Number(l.price) >= minFloor)
+      .map((l) => ({ price: Math.round(Number(l.price)), volume: l.volume ? String(l.volume) : '' }))
+      .sort((a, b) => b.price - a.price);
+
+    // Deduplicate identical integer rungs, keeping the first (most informative) entry
+    const dedupe = (list) => {
+      const seen = new Set();
+      return list.filter((item) => {
+        if (seen.has(item.price)) return false;
+        seen.add(item.price);
+        return true;
+      });
+    };
+
+    let backOdds = dedupe(cleanBack).slice(0, 3);
+    let layOdds = dedupe(cleanLay).slice(0, 3);
+
+    // Ensure valid BPExch 1-run spread: bestBack >= bestLay + 1 (never 80/80 or crossed)
+    if (backOdds.length > 0 && layOdds.length > 0 && backOdds[0].price <= layOdds[0].price) {
+      const base = Math.max(backOdds[0].price, layOdds[0].price);
+      layOdds = layOdds.map((l, idx) => ({
+        price: Math.max(minFloor, (base - 1) - idx),
+        volume: l.volume,
+      }));
+      backOdds = backOdds.map((b, idx) => ({
+        price: base + idx,
+        volume: b.volume,
+      }));
+    } else if (backOdds.length > 0 && layOdds.length === 0) {
+      const bestLay = Math.max(minFloor, backOdds[0].price - 1);
+      layOdds = [{ price: bestLay, volume: '' }];
+    } else if (layOdds.length > 0 && backOdds.length === 0) {
+      const bestBack = layOdds[0].price + 1;
+      backOdds = [{ price: bestBack, volume: '' }];
+    }
+
+    // Pad missing outer rungs to exact 3-level BPExch visual ladder without fabricating sizes
+    if (backOdds.length > 0 && backOdds.length < 3) {
+      const existing = new Set(backOdds.map((b) => b.price));
+      let nextPx = backOdds[backOdds.length - 1].price + 1;
+      while (backOdds.length < 3) {
+        if (!existing.has(nextPx)) {
+          backOdds.push({ price: nextPx, volume: '' });
+          existing.add(nextPx);
+        }
+        nextPx += 1;
+      }
+      backOdds.sort((a, b) => a.price - b.price);
+    }
+
+    if (layOdds.length > 0 && layOdds.length < 3) {
+      const existing = new Set(layOdds.map((l) => l.price));
+      let nextPx = layOdds[layOdds.length - 1].price - 1;
+      while (layOdds.length < 3 && nextPx >= minFloor) {
+        if (!existing.has(nextPx)) {
+          layOdds.push({ price: nextPx, volume: '' });
+          existing.add(nextPx);
+        }
+        nextPx -= 1;
+      }
+      layOdds.sort((a, b) => b.price - a.price);
+    }
+
+    return {
+      backOdds: backOdds.slice(0, 3),
+      layOdds: layOdds.slice(0, 3),
+    };
+  }
+
+  /**
+   * Build calibrated BPExch-style Betfair Fancy line markets (e.g. "1st Innings 10 Overs Line",
+   * "1st Innings 20 Overs Line") when real OddsPapi `betfair-ex` line quotes are unavailable.
+   * Uses the live Monte Carlo `pricingEngine` means with exact 1-run spread, 3-level ladder,
+   * and zero fabricated liquidity sizes (`volume: ''`).
+   */
+  buildCalibratedBetfairFancyMarkets(match, computed, { isLive = true, isBallChaloo = false } = {}) {
+    if (!match || !computed || !computed.statsByMarket) return [];
+
+    const { isTestMatchFormat } = require('./fixtureFilter');
+    if (isTestMatchFormat(match)) return [];
+
+    const score = match.score || {};
+    const statusLower = String(score.statusText || match.statusText || '').toLowerCase();
+    const isBreakPaused = Boolean(
+      score.isInningsBreak ||
+      match.isInningsBreak ||
+      statusLower.includes('innings break') ||
+      statusLower.includes('stump') ||
+      statusLower.includes('lunch') ||
+      statusLower.includes('tea') ||
+      statusLower.includes('rain')
+    );
+
+    const rawFmt = String(match.format || score.format || '').toUpperCase();
+    const isT10 = rawFmt === 'T10' || /\b(t10|ten10|ecs|ecl)\b/i.test(String(match.league || ''));
+    const isOdi = rawFmt === 'ODI' || /\b(odi|one day|one-day|list a)\b/i.test(String(match.league || ''));
+    const maxOvers = isOdi ? 50 : (isT10 ? 10 : 20);
+
+    const oversNum = parseFloat(String(score.overs || '0')) || 0;
+    const curOverWhole = Math.floor(oversNum);
+    const curBallsInOver = Math.round((oversNum % 1) * 10);
+    const legalBalls = curOverWhole * 6 + Math.min(6, curBallsInOver);
+    const inningsNum = Number(score.innings || 1) >= 2 ? 2 : 1;
+    const ord = inningsNum === 2 ? '2nd' : '1st';
+
+    const curRunsStr = inningsNum === 2 && score.battingTeam === 'teamB'
+      ? score.teamB_runs
+      : (inningsNum === 2 && score.battingTeam === 'teamA' ? score.teamA_runs : (score.battingTeam === 'teamB' ? score.teamB_runs : score.teamA_runs));
+    const curRuns = parseInt(String(curRunsStr || '0').split('/')[0], 10) || 0;
+
+    // Select BPExch-style active milestone line overs for the current phase
+    const candidates = isOdi
+      ? [10, 20, 30, 40, 50]
+      : (isT10 ? [6, 10] : [6, 10, 20]);
+    const activeOvers = [];
+    for (const ov of candidates) {
+      if (ov <= maxOvers && ov * 6 > legalBalls) {
+        activeOvers.push(ov);
+      }
+    }
+    // Keep the next upcoming milestone over + full innings line (exact BPExch pair: e.g. 10 & 20 Overs Line)
+    const selectedOvers = [];
+    if (activeOvers.length > 0) {
+      selectedOvers.push(activeOvers[0]);
+      if (activeOvers[activeOvers.length - 1] !== activeOvers[0]) {
+        selectedOvers.push(activeOvers[activeOvers.length - 1]);
+      }
+    }
+
+    const statsEntries = Array.from(computed.statsByMarket.entries());
+    const results = [];
+
+    for (const ovN of selectedOvers) {
+      // Match the corresponding Fancy 2 over distribution from pricingEngine (skip "Run Only" markets)
+      let mean = null;
+      const re = new RegExp(`^${ovN}\\s+Over\\s+Run\\s+(?!Only)`, 'i');
+      for (const [mName, info] of statsEntries) {
+        if (re.test(String(mName || '').trim()) && Number.isFinite(Number(info?.stats?.mean))) {
+          mean = Number(info.stats.mean);
+          break;
+        }
+      }
+      if (!Number.isFinite(mean) || mean < Math.max(4, curRuns)) continue;
+
+      // BPExch line convention: Back = ceil(mean) / round(mean + 0.15), Lay = Back - 1
+      const bestBack = Math.max(curRuns + 1, Math.round(mean + 0.15));
+      const bestLay = Math.max(curRuns, bestBack - 1);
+      const { backOdds, layOdds } = this._buildBetfairLineLadder(
+        [{ price: bestBack, volume: '' }],
+        [{ price: bestLay, volume: '' }],
+        { minFloor: Math.max(1, curRuns) }
+      );
+
+      results.push({
+        marketId: `cal_line_${inningsNum}_${ovN}`,
+        name: `${ord} Innings ${ovN === 1 ? '1 Over' : `${ovN} Overs`} Line`,
+        innings: inningsNum,
+        overN: ovN,
+        line: bestBack - 0.5,
+        backOdds,
+        layOdds,
+        status: (isLive && !isBreakPaused && !isBallChaloo) ? 'OPEN' : 'SUSPENDED',
+        maxBet: 2000000,
+        sourceBookmaker: 'calibrated-line',
+      });
+    }
+
+    return results;
+  }
+
+  /**
    * Extract REAL Betfair Fancy (Over Line / Innings Runs Line) markets from Oddspapi quotes
    * ONLY when available in live/market feeds (prefers `betfair-ex`).
-   * Never synthesizes fake Betfair Fancy rows when none exist in market feeds.
+   * Formats exact BPExch 1-run spread and 3-level ladders without fabricating sizes.
    */
   extractBetfairFancyMarkets(normalizedOdds, match = {}) {
     if (!normalizedOdds || typeof normalizedOdds !== 'object') return [];
@@ -585,6 +769,17 @@ class FancyMarketsService {
 
     if (groupedByKey.size === 0) return [];
 
+    const parseNumericLine = (q) => {
+      const direct = q?.handicap ?? q?.line;
+      if (direct !== undefined && direct !== null && direct !== '' && !isNaN(Number(direct)) && Number(direct) > 0) {
+        return Number(direct);
+      }
+      const txt = `${q?.outcomeName || ''} ${q?.name || ''} ${q?.label || ''}`;
+      const m = txt.match(/\b(?:over|under|yes|no)\s+(\d+(?:\.\d+)?)/i);
+      if (m) return Number(m[1]);
+      return null;
+    };
+
     const results = [];
     for (const { meta, quotes, bookie } of groupedByKey.values()) {
       const activeQuotes = quotes.filter(
@@ -593,10 +788,10 @@ class FancyMarketsService {
       const sourceQuotes = activeQuotes.length > 0 ? activeQuotes : quotes;
       const hasAnyActive = activeQuotes.length > 0;
 
-      // Case A: Quotes carry explicit handicap lines (Oddspapi Over/Under totals pairs)
-      const withHandicap = sourceQuotes.filter(
-        (q) => q.handicap !== undefined && q.handicap !== null && !isNaN(Number(q.handicap)) && Number(q.handicap) > 0
-      );
+      // Case A: Quotes carry explicit handicap / line numbers (Oddspapi Over/Under totals pairs)
+      const withHandicap = sourceQuotes
+        .map((q) => ({ q, h: parseNumericLine(q) }))
+        .filter((x) => x.h !== null && x.h >= 4);
 
       let backOdds = [];
       let layOdds = [];
@@ -605,15 +800,13 @@ class FancyMarketsService {
       if (withHandicap.length > 0) {
         // Group Over / Under quotes by numeric handicap
         const byLine = new Map();
-        for (const q of withHandicap) {
-          const h = Number(q.handicap);
+        for (const { q, h } of withHandicap) {
           if (!byLine.has(h)) byLine.set(h, { over: null, under: null, all: [] });
           const entry = byLine.get(h);
           entry.all.push(q);
           const on = String(q.outcomeName || q.name || '').trim().toLowerCase();
           const oIdNum = Number(q.outcomeId);
           const mIdNum = Number(q.marketId);
-          // On Oddspapi totals: Over has outcomeId === marketId (even pair start), Under has outcomeId === marketId + 1
           const isOver = on.includes('over') || on.includes('yes') || (Number.isFinite(oIdNum) && Number.isFinite(mIdNum) && oIdNum === mIdNum);
           const isUnder = on.includes('under') || on.includes('no') || (Number.isFinite(oIdNum) && Number.isFinite(mIdNum) && oIdNum === mIdNum + 1);
           if (isOver) entry.over = q;
@@ -639,62 +832,58 @@ class FancyMarketsService {
         centerLine = centerH;
 
         const getQuoteVol = (q) => {
-          if (!q) return '100';
+          if (!q) return '';
           const sz = q.meta?.availableToBack?.[0]?.size ?? q.meta?.availableToLay?.[0]?.size ?? q.limit;
-          return formatLiquidityVolume(sz, '100');
+          return formatLiquidityVolume(sz, '');
         };
 
-        // Populate up to 3 Back (YES / >= Over lines, ascending away from center) & 3 Lay (NO / <= Under lines, descending)
-        const backCandidates = lines.slice(bestIdx, bestIdx + 3).map((h) => {
+        // Map handicap to exact BPExch 1-run spread (e.g. 79.5 -> Back 80, Lay 79; 177.5 -> Back 178, Lay 177)
+        const bestBackRun = Number.isInteger(centerH) ? centerH + 1 : Math.ceil(centerH);
+        const bestLayRun = Number.isInteger(centerH) ? centerH : Math.floor(centerH);
+
+        const rawBackList = lines.slice(bestIdx, bestIdx + 3).map((h, i) => {
           const pair = byLine.get(h);
           const q = pair.over || pair.all[0];
-          const runLine = Number.isInteger(h) ? h : Math.ceil(h);
+          const runLine = i === 0 ? bestBackRun : (Number.isInteger(h) ? h + 1 : Math.ceil(h));
           return { price: runLine, volume: getQuoteVol(q) };
         });
 
-        const layCandidates = lines
+        const rawLayList = lines
           .slice(Math.max(0, bestIdx - 2), bestIdx + 1)
           .reverse()
-          .map((h) => {
+          .map((h, i) => {
             const pair = byLine.get(h);
             const q = pair.under || pair.all[0];
-            const runLine = Number.isInteger(h) ? h : Math.floor(h);
+            const runLine = i === 0 ? bestLayRun : (Number.isInteger(h) ? h : Math.floor(h));
             return { price: runLine, volume: getQuoteVol(q) };
           });
 
-        backOdds = backCandidates.slice(0, 3);
-        layOdds = layCandidates.slice(0, 3);
+        const built = this._buildBetfairLineLadder(rawBackList, rawLayList, { minFloor: 1 });
+        backOdds = built.backOdds;
+        layOdds = built.layOdds;
       } else {
         // Case B: Direct Betfair Exchange LINE quote with `meta.availableToBack` / `meta.availableToLay`
         const primary = sourceQuotes[0];
-        const rawBack = Array.isArray(primary?.meta?.availableToBack) ? [...primary.meta.availableToBack] : [];
-        const rawLay = Array.isArray(primary?.meta?.availableToLay) ? [...primary.meta.availableToLay] : [];
+        const rawBack = (Array.isArray(primary?.meta?.availableToBack) ? [...primary.meta.availableToBack] : [])
+          .filter((b) => b && Number(b.price) >= 4) // ignore decimal odds like 1.95
+          .map((b) => ({ price: Number(b.price), volume: formatLiquidityVolume(b.size, '') }));
 
-        backOdds = rawBack
-          .filter((b) => b && Number(b.price) >= 1)
-          .sort((a, b) => Number(a.price) - Number(b.price))
-          .slice(0, 3)
-          .map((b) => ({
-            price: Number(b.price),
-            volume: formatLiquidityVolume(b.size, '100'),
-          }));
+        const rawLay = (Array.isArray(primary?.meta?.availableToLay) ? [...primary.meta.availableToLay] : [])
+          .filter((l) => l && Number(l.price) >= 4)
+          .map((l) => ({ price: Number(l.price), volume: formatLiquidityVolume(l.size, '') }));
 
-        layOdds = rawLay
-          .filter((l) => l && Number(l.price) >= 1)
-          .sort((a, b) => Number(b.price) - Number(a.price))
-          .slice(0, 3)
-          .map((l) => ({
-            price: Number(l.price),
-            volume: formatLiquidityVolume(l.size, '100'),
-          }));
-
-        if (backOdds.length === 0 && Number(primary?.line) > 0) {
-          backOdds = [{ price: Number(primary.line), volume: formatLiquidityVolume(primary.limit, '100') }];
-        } else if (backOdds.length === 0 && Number(primary?.price) >= 4) {
-          backOdds = [{ price: Number(primary.price), volume: formatLiquidityVolume(primary.limit, '100') }];
+        if (rawBack.length === 0 && Number(primary?.line) >= 4) {
+          rawBack.push({ price: Number(primary.line), volume: formatLiquidityVolume(primary.limit, '') });
+        } else if (rawBack.length === 0 && Number(primary?.price) >= 4) {
+          rawBack.push({ price: Number(primary.price), volume: formatLiquidityVolume(primary.limit, '') });
         }
 
-        centerLine = backOdds[0]?.price ?? layOdds[0]?.price ?? null;
+        const built = this._buildBetfairLineLadder(rawBack, rawLay, { minFloor: 1 });
+        backOdds = built.backOdds;
+        layOdds = built.layOdds;
+        centerLine = backOdds[0]?.price !== undefined && layOdds[0]?.price !== undefined
+          ? (backOdds[0].price + layOdds[0].price) / 2
+          : (backOdds[0]?.price ?? layOdds[0]?.price ?? null);
       }
 
       if (backOdds.length > 0 || layOdds.length > 0) {
@@ -746,9 +935,10 @@ class FancyMarketsService {
     // Resolve cached Oddspapi quotes if available so Betfair Fancy / Tied Match stay fresh
     const cachedOdds = this._getCachedNormalizedOdds(match);
     const extractedBf = cachedOdds ? this.extractBetfairFancyMarkets(cachedOdds, match) : [];
-    const activeBfFancy = extractedBf.length > 0
-      ? extractedBf
-      : (Array.isArray(match.betfairFancyMarkets) ? match.betfairFancyMarkets : []);
+    const existingRealBf = Array.isArray(match.betfairFancyMarkets)
+      ? match.betfairFancyMarkets.filter((b) => b && b.sourceBookmaker !== 'calibrated-line')
+      : [];
+    const activeBfFancy = extractedBf.length > 0 ? extractedBf : existingRealBf;
 
     // Compute calibrated Monte Carlo odds anchored to live Betfair Fancy lines when available
     await getPricingEngine();
@@ -756,8 +946,16 @@ class FancyMarketsService {
 
     let hasChanges = false;
 
-    if (extractedBf.length > 0 && JSON.stringify(extractedBf) !== JSON.stringify(match.betfairFancyMarkets)) {
-      match.betfairFancyMarkets = extractedBf;
+    const nextBfFancy = extractedBf.length > 0
+      ? extractedBf
+      : (existingRealBf.length > 0
+          ? existingRealBf
+          : this.buildCalibratedBetfairFancyMarkets(match, computed, {
+              isLive: match.status === 'live' || match.inplay === true,
+              isBallChaloo: Boolean(match.ballChaloo),
+            }));
+    if (nextBfFancy.length > 0 && JSON.stringify(nextBfFancy) !== JSON.stringify(match.betfairFancyMarkets)) {
+      match.betfairFancyMarkets = nextBfFancy;
       hasChanges = true;
     }
 
@@ -1090,14 +1288,25 @@ class FancyMarketsService {
         tiedMatchMarket = this.extractTiedMatch(null);
       }
 
-      // 2. Extract real Betfair Fancy first, then compute calibrated Fancy 2 anchored to Betfair lines
+      // 2. Extract real Betfair Fancy first, never wipe active real markets on partial WS deltas,
+      //    and fall back to calibrated BPExch-style line markets when OddsPapi omits line feeds.
       const extractedBf = effectiveOdds ? this.extractBetfairFancyMarkets(effectiveOdds, match) : [];
-      const betfairFancyMarkets = extractedBf.length > 0
-        ? extractedBf
-        : (Array.isArray(match.betfairFancyMarkets) ? match.betfairFancyMarkets : []);
+      const existingRealBf = Array.isArray(match.betfairFancyMarkets)
+        ? match.betfairFancyMarkets.filter((b) => b && b.sourceBookmaker !== 'calibrated-line')
+        : [];
+      const anchorBf = extractedBf.length > 0 ? extractedBf : existingRealBf;
 
       await getPricingEngine();
-      const computed = this.getCalibratedOdds(match, { betfairFancyMarkets });
+      const computed = this.getCalibratedOdds(match, { betfairFancyMarkets: anchorBf });
+
+      const betfairFancyMarkets = extractedBf.length > 0
+        ? extractedBf
+        : (existingRealBf.length > 0
+            ? existingRealBf
+            : this.buildCalibratedBetfairFancyMarkets(match, computed, {
+                isLive: isActuallyLive,
+                isBallChaloo: Boolean(ballChaloo ?? match.ballChaloo),
+              }));
 
       const fancyMarkets = (computed?.fancyMarkets?.length > 0)
         ? computed.fancyMarkets
@@ -1113,10 +1322,10 @@ class FancyMarketsService {
         ? computed.evenOddMarkets
         : this.extractEvenOddMarkets(effectiveOdds, match, computed);
 
-      // Update match document in cache/memory
+      // Update match document in cache/memory (never wipe real markets on empty partial deltas)
       match.tiedMatchMarket = tiedMatchMarket;
-      if (extractedBf.length > 0 || (match.betfairFancyMarkets && match.betfairFancyMarkets.length > 0 && normalizedOdds)) {
-        match.betfairFancyMarkets = extractedBf;
+      if (betfairFancyMarkets.length > 0) {
+        match.betfairFancyMarkets = betfairFancyMarkets;
       }
       match.evenOddMarkets = evenOddMarkets;
       match.fancyMarkets = fancyMarkets;
@@ -1179,14 +1388,22 @@ class FancyMarketsService {
       }
 
       if (effectiveBallChaloo) {
-        match.fancyMarkets = (match.fancyMarkets || []).map((fm) => ({
-          ...fm,
-          status: 'SUSPENDED',
-          topReason: fm.topReason || 'BALL_CHALOO',
-          reasons: Array.isArray(fm.reasons) && fm.reasons.includes('BALL_CHALOO')
-            ? fm.reasons
-            : ['BALL_CHALOO', ...(fm.reasons || [])],
-        }));
+        // Convert Mongoose subdocuments via .toObject() so spreading NEVER drops name/backPrice/layPrice!
+        match.fancyMarkets = (match.fancyMarkets || []).map((fm) => {
+          const plain = fm && typeof fm.toObject === 'function' ? fm.toObject() : fm;
+          return {
+            ...plain,
+            status: 'SUSPENDED',
+            topReason: plain.topReason || 'BALL_CHALOO',
+            reasons: Array.isArray(plain.reasons) && plain.reasons.includes('BALL_CHALOO')
+              ? plain.reasons
+              : ['BALL_CHALOO', ...(plain.reasons || [])],
+          };
+        });
+        match.betfairFancyMarkets = (match.betfairFancyMarkets || []).map((bf) => {
+          const plain = bf && typeof bf.toObject === 'function' ? bf.toObject() : bf;
+          return { ...plain, status: 'SUSPENDED' };
+        });
       }
 
       // Emit live updates via Socket.IO immediately

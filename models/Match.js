@@ -176,7 +176,9 @@ const matchSchema = new mongoose.Schema({
   betfairFancyMarkets: {
     type: [{
       marketId: { type: String },
-      name: { type: String, required: true },  // e.g. "2nd Innings 6 Overs Line"
+      name: { type: String, required: true },  // e.g. "1st Innings 10 Overs Line"
+      innings: { type: Number, default: null },
+      overN: { type: Number, default: null },
       line: { type: Number, default: null },
       backOdds: [{ price: Number, volume: String }],
       layOdds: [{ price: Number, volume: String }],
