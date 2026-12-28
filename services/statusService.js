@@ -26,6 +26,76 @@ function getMatchFormatInfo(leagueName = '') {
     return { format: 'T20', maxDurationHours: 5.0, maxOvers: 20 };
 }
 
+function parseInningsRunsAndWickets(runsStr, fallbackWickets = 0) {
+    const raw = String(runsStr || '0/0').trim();
+    const segments = raw.split('&').map(s => s.trim()).filter(Boolean);
+    let totalRuns = 0;
+    let lastWickets = Number(fallbackWickets) || 0;
+    let anyPlay = false;
+    for (const seg of segments) {
+        const parts = seg.split('/');
+        const r = parseInt(parts[0], 10) || 0;
+        const w = parts[1] !== undefined ? (parseInt(parts[1], 10) || 0) : 0;
+        totalRuns += r;
+        lastWickets = w;
+        if (r > 0 || w > 0) anyPlay = true;
+    }
+    return {
+        firstInningsRuns: parseInt(String(segments[0] || '0').split('/')[0], 10) || 0,
+        totalRuns,
+        wickets: lastWickets,
+        inningsCount: segments.length,
+        hasPlay: anyPlay,
+    };
+}
+
+/**
+ * Universal innings-break detector for T10, T20, ODI, and Test matches.
+ * Returns true while between innings (never completed) and automatically returns false
+ * once the next innings begins or an explicit cancellation/void result is recorded.
+ */
+function isMatchInInningsBreak(match) {
+    if (!match) return false;
+    const score = match.score || {};
+    const statusText = String(score.statusText || match.statusText || '').toLowerCase().trim();
+    const playStatus = String(score.playStatus || '').toLowerCase().trim();
+    const winnerUpper = String(match.winner || '').toUpperCase().trim();
+
+    // Terminal void/refund/abandoned matches are never innings breaks
+    if (['VOID', 'REFUND', 'NO RESULT', 'ABANDONED'].includes(winnerUpper)) return false;
+
+    const a = parseInningsRunsAndWickets(score.teamA_runs, score.teamA_wickets);
+    const b = parseInningsRunsAndWickets(score.teamB_runs, score.teamB_wickets);
+    const bothTeamsBatted = a.hasPlay && b.hasPlay;
+    const target = Number(score.target || 0);
+    const oversNum = parseFloat(String(score.overs || '0')) || 0;
+
+    // 1. Explicit innings break flags from Roanuz
+    if (score.isInningsBreak === true || playStatus === 'innings_break' || statusText.includes('innings break')) {
+        return true;
+    }
+
+    // 2. One-sided target set (1st innings finished, 2nd innings has 0 runs & 0 wickets) -> T10 / T20 / ODI / Test 4th inn
+    if (target > 0 && !bothTeamsBatted && (a.hasPlay || b.hasPlay)) {
+        return true;
+    }
+
+    // 3. Target set with 0.0 overs in chasing innings (before first ball of chase, never when 'Final' or both teams batted)
+    const oversStrLower = String(score.overs || '').toLowerCase().trim();
+    if (
+        target > 0 &&
+        !bothTeamsBatted &&
+        oversStrLower !== 'final' &&
+        oversNum === 0 &&
+        !['finished', 'completed', 'ended'].includes(statusText) &&
+        !/\bwon\b|\btied\b|\bdrawn\b|\bno\s+result\b/i.test(statusText)
+    ) {
+        return true;
+    }
+
+    return false;
+}
+
 /**
  * Evaluates whether a live match has ended based on real-time cricket rules,
  * score milestones, or format duration guards.
@@ -55,13 +125,15 @@ function evaluateMatchCompletion(match, now) {
     const startTimeMs = match.startTime ? new Date(match.startTime).getTime() : 0;
     const hoursElapsed = startTimeMs > 0 ? (now.getTime() - startTimeMs) / (1000 * 60 * 60) : 0;
 
-    // Test match guard: 4-5 day Test/First-Class matches never auto-complete on normal Stumps.
+    const explicitInningsBreak = isMatchInInningsBreak(match);
+
+    // Test match guard: 4-5 day Test/First-Class matches never auto-complete on normal Stumps or innings breaks.
     // However, if zero score/document updates arrive for >=28h and >=48h have elapsed, treat dead feed as completed.
     if (formatInfo.format === 'Test' || match.isTestMatch || match.format === 'TEST') {
         const lastScoreUpdateMs = score.lastUpdated ? new Date(score.lastUpdated).getTime() : (match.lastUpdated ? new Date(match.lastUpdated).getTime() : 0);
         const scoreIdleHours = lastScoreUpdateMs > 0 ? (now.getTime() - lastScoreUpdateMs) / (1000 * 60 * 60) : 999;
         const hasFourInningsOrTarget = Number(score.innings || 1) >= 4 || target > 0;
-        const explicitFinished = (statusText === 'finished' || statusText === 'completed' || oversStr === 'final') && (hasFourInningsOrTarget || hoursElapsed >= 96);
+        const explicitFinished = !explicitInningsBreak && (statusText === 'finished' || statusText === 'completed' || oversStr === 'final') && (hasFourInningsOrTarget || hoursElapsed >= 96);
         const isStaleZombie = scoreIdleHours >= 28 && hoursElapsed >= 48;
         if (!explicitFinished && !isStaleZombie && hoursElapsed < formatInfo.maxDurationHours) {
             return { isCompleted: false };
@@ -73,18 +145,15 @@ function evaluateMatchCompletion(match, now) {
     }
 
     const bothTeamsBatted = (p1Score > 0 || p1Wickets > 0) && (p2Score > 0 || p2Wickets > 0);
-    const oversNum = parseFloat(oversStr) || 0;
     const isInningsBreak = Boolean(
-        statusText.includes('innings break') ||
+        explicitInningsBreak ||
         statusText.includes('break') ||
         statusText.includes('stump') ||
         statusText.includes('lunch') ||
         statusText.includes('tea') ||
         statusText.includes('rain') ||
         statusText.includes('delay') ||
-        statusText.includes('target ') ||
-        (target > 0 && !bothTeamsBatted) ||
-        (target > 0 && oversNum === 0 && !statusText.includes('finished'))
+        statusText.includes('target ')
     );
 
     // 1. Explicit API / statusText finished marker (skip during innings break or while exchange markets are open)
@@ -274,4 +343,4 @@ const updateMatchStatuses = async (io) => {
     }
 };
 
-module.exports = { updateMatchStatuses, evaluateMatchCompletion, getMatchFormatInfo };
+module.exports = { updateMatchStatuses, evaluateMatchCompletion, getMatchFormatInfo, isMatchInInningsBreak };

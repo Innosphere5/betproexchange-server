@@ -28,6 +28,8 @@ const matchSchema = new mongoose.Schema({
     battingTeamName: { type: String, default: '' },
     innings: { type: Number, default: 1 },
     statusText: { type: String, default: '' },
+    playStatus: { type: String, default: '' },
+    isInningsBreak: { type: Boolean, default: false },
     batsmen: { type: mongoose.Schema.Types.Mixed, default: [] },
     bowler: { type: mongoose.Schema.Types.Mixed, default: null },
     prevOver: { type: [String], default: [] },

@@ -394,8 +394,21 @@ router.get('/:id', async (req, res) => {
             console.warn('[MatchRoutes] Score format warning:', fmtErr.message);
         }
 
-        const isMatchCompleted = match.status === 'completed' || match.status === 'resulted' || Boolean(match.winner);
-        const isMatchLive = match.status === 'live' || (match.startTime && new Date() >= new Date(match.startTime));
+        const { isMatchInInningsBreak } = require('../services/statusService');
+        const isInningsBreakNow = isMatchInInningsBreak(response) || isMatchInInningsBreak(match);
+        const isMatchCompleted = !isInningsBreakNow && (match.status === 'completed' || match.status === 'resulted' || Boolean(match.winner));
+        const isMatchLive = isInningsBreakNow || match.status === 'live' || (match.startTime && new Date() >= new Date(match.startTime));
+        response.isInningsBreak = isInningsBreakNow;
+        if (isInningsBreakNow) {
+            response.status = 'live';
+            response.winner = null;
+            response.score = {
+                ...(response.score || {}),
+                isInningsBreak: true,
+                playStatus: response.score?.playStatus || 'innings_break',
+                statusText: 'INNINGS BREAK',
+            };
+        }
 
         if (isMatchCompleted) {
             response.api_message = "Match is completed and result has been declared.";

@@ -221,3 +221,128 @@ test('calculateMatchExposureBooks excludes OPEN, open, unmatched, and pending be
   assert.equal(calc.expMap['India'], 360);
   assert.equal(calc.expMap['Sri Lanka'], -4000);
 });
+
+test('Universal innings break works for T10, ODI, T20, and TEST — and clears once next innings starts', () => {
+  const { isMatchInInningsBreak } = require('../services/statusService');
+
+  // 1. T10 1st-innings break (even without explicit play_status)
+  const t10Break = parseRoanuzMatch({
+    key: 'a-rz--t10-break',
+    name: 'Team A v Team B',
+    format: 't10',
+    status: 'completed',
+    play_status: 'in_play',
+    teams: { a: { key: 'a', name: 'Team A' }, b: { key: 'b', name: 'Team B' } },
+    play: {
+      first_batting: 'a',
+      innings_order: ['a_1', 'b_1'],
+      target: { runs: 112 },
+      innings: {
+        a_1: { index: 'a_1', wickets: 4, is_completed: true, score: { runs: 111, balls: 60 }, overs: [10, 0] },
+        b_1: { index: 'b_1', wickets: 0, is_completed: false, score: { runs: 0, balls: 0 }, overs: [0, 0] },
+      },
+      live: { innings: 'a_1', batting_team: 'a', bowling_team: 'b', score: { runs: 111, balls: 60, overs: [10, 0] } },
+    },
+  }, null, null, null);
+  assert.equal(t10Break.status, 'live');
+  assert.equal(t10Break.winner, null);
+  assert.equal(t10Break.isInningsBreak, true);
+  assert.equal(t10Break.statusText, 'INNINGS BREAK');
+  assert.equal(isMatchInInningsBreak({ status: 'completed', winner: 'Team A', score: t10Break }), true);
+
+  // 2. ODI 1st-innings break -> 2nd innings starts -> clears automatically
+  const odiBreak = parseRoanuzMatch({
+    key: 'a-rz--odi-break',
+    name: 'India v Australia',
+    format: 'oneday',
+    status: 'live',
+    play_status: 'innings_break',
+    teams: { a: { key: 'a', name: 'India' }, b: { key: 'b', name: 'Australia' } },
+    play: {
+      first_batting: 'a',
+      innings_order: ['a_1', 'b_1'],
+      target: { runs: 301 },
+      innings: {
+        a_1: { index: 'a_1', wickets: 8, is_completed: true, score: { runs: 300, balls: 300 }, overs: [50, 0] },
+        b_1: { index: 'b_1', wickets: 0, is_completed: false, score: { runs: 0, balls: 0 }, overs: [0, 0] },
+      },
+      live: { innings: 'a_1', batting_team: 'a', bowling_team: 'b', score: { runs: 300, balls: 300, overs: [50, 0] } },
+    },
+  }, null, null, null);
+  assert.equal(odiBreak.isInningsBreak, true);
+  assert.equal(odiBreak.statusText, 'INNINGS BREAK');
+  assert.equal(odiBreak.status, 'live');
+
+  const odiSecondStarted = parseRoanuzMatch({
+    key: 'a-rz--odi-break',
+    name: 'India v Australia',
+    format: 'oneday',
+    status: 'live',
+    play_status: 'in_play',
+    teams: { a: { key: 'a', name: 'India' }, b: { key: 'b', name: 'Australia' } },
+    play: {
+      first_batting: 'a',
+      innings_order: ['a_1', 'b_1'],
+      target: { runs: 301 },
+      innings: {
+        a_1: { index: 'a_1', wickets: 8, is_completed: true, score: { runs: 300, balls: 300 }, overs: [50, 0] },
+        b_1: { index: 'b_1', wickets: 0, is_completed: false, score: { runs: 4, balls: 1 }, overs: [0, 1] },
+      },
+      live: { innings: 'b_1', batting_team: 'b', bowling_team: 'a', score: { runs: 4, balls: 1, overs: [0, 1] } },
+    },
+  }, null, null, null);
+  assert.equal(odiSecondStarted.isInningsBreak, false);
+  assert.equal(odiSecondStarted.statusText, 'Live');
+  assert.equal(odiSecondStarted.battingTeam, 'teamB');
+
+  // 3. Test match 1st-innings break (no target yet, innings 2 hasn't started)
+  const testBreak = parseRoanuzMatch({
+    key: 'a-rz--test-break',
+    name: 'England v India',
+    format: 'test',
+    status: 'live',
+    play_status: 'in_play',
+    teams: { a: { key: 'a', name: 'England' }, b: { key: 'b', name: 'India' } },
+    play: {
+      first_batting: 'a',
+      innings_order: ['a_1', 'b_1', 'a_2', 'b_2'],
+      innings: {
+        a_1: { index: 'a_1', wickets: 10, is_completed: true, score: { runs: 345, balls: 540 }, overs: [90, 0] },
+      },
+      live: { innings: 'a_1', batting_team: 'a', bowling_team: 'b', score: { runs: 345, balls: 540, overs: [90, 0] } },
+    },
+  }, null, null, null);
+  assert.equal(testBreak.format, 'TEST');
+  assert.equal(testBreak.status, 'live');
+  assert.equal(testBreak.winner, null);
+  assert.equal(testBreak.isInningsBreak, true);
+  assert.equal(testBreak.statusText, 'INNINGS BREAK');
+
+  // 4. Test match 2nd innings starts -> clears break automatically
+  const testResumed = parseRoanuzMatch({
+    key: 'a-rz--test-break',
+    name: 'England v India',
+    format: 'test',
+    status: 'live',
+    play_status: 'in_play',
+    teams: { a: { key: 'a', name: 'England' }, b: { key: 'b', name: 'India' } },
+    play: {
+      first_batting: 'a',
+      innings_order: ['a_1', 'b_1', 'a_2', 'b_2'],
+      innings: {
+        a_1: { index: 'a_1', wickets: 10, is_completed: true, score: { runs: 345, balls: 540 }, overs: [90, 0] },
+        b_1: { index: 'b_1', wickets: 0, is_completed: false, score: { runs: 2, balls: 6 }, overs: [1, 0] },
+      },
+      live: { innings: 'b_1', batting_team: 'b', bowling_team: 'a', score: { runs: 2, balls: 6, overs: [1, 0] } },
+    },
+  }, null, null, null);
+  assert.equal(testResumed.isInningsBreak, false);
+  assert.equal(testResumed.statusText, 'Live');
+
+  // 5. Real finished match (both teams batted, winner set) is NOT an innings break
+  assert.equal(isMatchInInningsBreak({
+    status: 'completed',
+    winner: 'India',
+    score: { teamA_runs: '259/6', teamB_runs: '180/10', target: 260, overs: 'Final', isInningsBreak: false, statusText: 'India won by 79 runs' },
+  }), false);
+});

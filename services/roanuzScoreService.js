@@ -73,6 +73,8 @@ function buildScoreSignature(parsed) {
     parsed.innings,
     parsed.lastBallKey || '',
     parsed.statusText || '',
+    parsed.isInningsBreak ? '1' : '0',
+    parsed.playStatus || '',
     overSig,
     batSig,
     bowlSig,
@@ -518,6 +520,9 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
   const hasInnStarted = (inn) => Boolean(
     inn && ((inn.score?.runs ?? 0) > 0 || (inn.wickets ?? 0) > 0 || (inn.score?.balls ?? 0) > 0 || inn.is_completed)
   );
+  const hasInnPlay = (inn) => Boolean(
+    inn && ((inn.score?.runs ?? 0) > 0 || (inn.wickets ?? 0) > 0 || (inn.score?.balls ?? 0) > 0)
+  );
   const startedInningsCount = [innA1, innB1, innA2, innB2].filter(hasInnStarted).length;
   const matchInnings = target > 0 && detectedFormat !== 'TEST'
     ? 2
@@ -526,7 +531,7 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
         (live.innings && live.innings.endsWith('2')) ? Math.max(3, startedInningsCount) : startedInningsCount
       );
 
-  // Match status and completion (NEVER mark completed during innings_break or other live pauses)
+  // Match status and completion (universal innings-break protection for T10, T20, ODI & TEST)
   const playStatusLower = String(matchData.play_status || '').toLowerCase();
   const BREAK_PLAY_STATUSES = {
     innings_break: 'INNINGS BREAK',
@@ -539,6 +544,7 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
     bad_light: 'BAD LIGHT',
     delay: 'DELAYED',
   };
+  const NON_INNINGS_BREAK_PAUSES = new Set(['drinks_break', 'strategic_timeout', 'tea', 'lunch', 'stumps', 'rain_delay', 'bad_light', 'delay']);
   const isBreakPlayStatus = Boolean(
     BREAK_PLAY_STATUSES[playStatusLower] ||
     /break|interval|timeout|stump|lunch|tea|rain|light|delay|pause/i.test(playStatusLower)
@@ -549,13 +555,45 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
     rawWinnerKey ||
     ['draw', 'tie', 'no_result', 'abandoned'].includes(resultTypeLower)
   );
-  const bothInningsHavePlay = Boolean(
-    innA1 && innB1 &&
-    ((innA1.score?.runs ?? 0) > 0 || (innA1.wickets ?? 0) > 0 || (innA1.score?.balls ?? 0) > 0) &&
-    ((innB1.score?.runs ?? 0) > 0 || (innB1.wickets ?? 0) > 0 || (innB1.score?.balls ?? 0) > 0)
+  const bothInningsHavePlay = hasInnPlay(innA1) && hasInnPlay(innB1);
+
+  // Determine ordered innings list for universal T10 / T20 / ODI / TEST break detection
+  const rawOrder = Array.isArray(play.innings_order) && play.innings_order.length > 0
+    ? play.innings_order
+    : (detectedFormat === 'TEST' ? [`${teamAKey}_1`, `${teamBKey}_1`, `${teamAKey}_2`, `${teamBKey}_2`] : [`${teamAKey}_1`, `${teamBKey}_1`]);
+  const completedCount = rawOrder.filter((k) => Boolean(innings[k]?.is_completed)).length;
+  const maxInningsForFmt = detectedFormat === 'TEST' ? 4 : 2;
+
+  const isInferredLimitedBreak = detectedFormat !== 'TEST' && (
+    (Boolean(innA1?.is_completed) && !hasInnPlay(innB1)) ||
+    (Boolean(innB1?.is_completed) && !hasInnPlay(innA1)) ||
+    (target > 0 && ((hasInnPlay(innA1) && !hasInnPlay(innB1)) || (hasInnPlay(innB1) && !hasInnPlay(innA1))))
   );
+
+  // Test match innings break: an innings completed, < 4 innings completed, next innings has zero play yet
+  let isInferredTestBreak = false;
+  if (detectedFormat === 'TEST' && !hasOfficialResult && !NON_INNINGS_BREAK_PAUSES.has(playStatusLower) && completedCount > 0 && completedCount < maxInningsForFmt) {
+    const lastCompletedIdx = rawOrder.reduce((idx, k, i) => (innings[k]?.is_completed ? i : idx), -1);
+    const nextInnKey = lastCompletedIdx >= 0 ? rawOrder[lastCompletedIdx + 1] : null;
+    const nextInnHasPlay = nextInnKey ? hasInnPlay(innings[nextInnKey]) : false;
+    if (!nextInnHasPlay) {
+      isInferredTestBreak = true;
+    }
+  }
+
+  const isExplicitInningsBreak =
+    playStatusLower === 'innings_break' ||
+    (!NON_INNINGS_BREAK_PAUSES.has(playStatusLower) && /innings[_ ]?break|interval/i.test(playStatusLower));
+
+  const isInningsBreak = !hasOfficialResult && !NON_INNINGS_BREAK_PAUSES.has(playStatusLower) && (
+    isExplicitInningsBreak ||
+    isInferredLimitedBreak ||
+    isInferredTestBreak
+  );
+
   const isFinished =
     !isBreakPlayStatus &&
+    !isInningsBreak &&
     (matchData.status === 'completed' || playStatusLower === 'completed') &&
     (hasOfficialResult || (bothInningsHavePlay && detectedFormat !== 'TEST'));
   const status = isFinished ? 'completed' : 'live';
@@ -581,8 +619,13 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
   // Status text
   const statusText = isFinished
     ? (play.result?.msg_winner || 'Finished')
-    : (BREAK_PLAY_STATUSES[playStatusLower] ||
-      (/break|interval/i.test(playStatusLower) ? 'INNINGS BREAK' : (playStatusLower === 'in_play' ? 'Live' : (matchData.status || 'Live'))));
+    : (isInningsBreak
+      ? 'INNINGS BREAK'
+      : (BREAK_PLAY_STATUSES[playStatusLower] ||
+        (/break|interval/i.test(playStatusLower) ? 'INNINGS BREAK' : (playStatusLower === 'in_play' ? 'Live' : (matchData.status || 'Live')))));
+  const resolvedPlayStatus = isFinished
+    ? 'completed'
+    : (isInningsBreak ? 'innings_break' : (playStatusLower || 'in_play'));
 
   // Periods
   const periods = {
@@ -748,6 +791,8 @@ function parseRoanuzMatch(matchData, ballByBallData = null, matchInDb = null, pr
     bowlingTeamName,
     innings: matchInnings,
     statusText,
+    playStatus: resolvedPlayStatus,
+    isInningsBreak,
     status,
     winner,
     batsmen,
@@ -988,6 +1033,8 @@ class RoanuzScoreService {
           bowlingTeamName: parsed.bowlingTeamName,
           innings: parsed.innings,
           statusText: parsed.statusText,
+          playStatus: parsed.playStatus || '',
+          isInningsBreak: Boolean(parsed.isInningsBreak),
           batsmen: parsed.batsmen,
           bowler: parsed.bowler,
           lastBall: parsed.lastBall,
@@ -1104,6 +1151,8 @@ class RoanuzScoreService {
           bowlingTeamName: parsed.bowlingTeamName,
           innings: parsed.innings,
           statusText: parsed.statusText,
+          playStatus: parsed.playStatus || '',
+          isInningsBreak: Boolean(parsed.isInningsBreak),
           batsmen: parsed.batsmen,
           bowler: parsed.bowler,
           lastBall: parsed.lastBall,
@@ -1135,7 +1184,7 @@ class RoanuzScoreService {
       const parsedRunsB = parseInt(String(parsed.teamB_runs || '0').split('/')[0], 10) || 0;
       const parsedWktsB = parseInt(String(parsed.teamB_runs || '0').split('/')[1], 10) || Number(parsed.teamB_wickets) || 0;
       const bothTeamsHavePlay = (parsedRunsA > 0 || parsedWktsA > 0) && (parsedRunsB > 0 || parsedWktsB > 0);
-      const safeToSettleCompleted = parsed.status === 'completed' && (Boolean(parsed.winner) || bothTeamsHavePlay);
+      const safeToSettleCompleted = parsed.status === 'completed' && !parsed.isInningsBreak && (Boolean(parsed.winner) || bothTeamsHavePlay);
 
       if (safeToSettleCompleted) {
         dbPayload.marketStatus = 'CLOSED';

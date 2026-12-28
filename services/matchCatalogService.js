@@ -134,17 +134,23 @@ async function getAllMatchesList({ bypassCache = false } = {}) {
     .sort({ startTime: 1 })
     .lean();
 
+  const { isMatchInInningsBreak } = require('./statusService');
   const deduped = sortCatalogMatches(
     deduplicateMatches(matches)
-      .filter((match) => shouldIncludeFixture(match, now) && match.status !== 'completed' && match.status !== 'resulted' && !match.winner)
+      .filter((match) => {
+        if (!shouldIncludeFixture(match, now)) return false;
+        if (isMatchInInningsBreak(match)) return true;
+        return match.status !== 'completed' && match.status !== 'resulted' && !match.winner;
+      })
   );
 
   for (let i = 0; i < deduped.length; i++) {
     const match = deduped[i];
-    if (match.status === 'live') {
+    if (match.status === 'live' || isMatchInInningsBreak(match)) {
       deduped[i] = await attachHotScore(match);
     }
-    const isMatchCompleted = match.status === 'completed' || match.status === 'resulted' || Boolean(match.winner);
+    const isInBreak = isMatchInInningsBreak(deduped[i]);
+    const isMatchCompleted = !isInBreak && (match.status === 'completed' || match.status === 'resulted' || Boolean(match.winner));
     const isMatchLive = match.status === 'live' || (match.startTime && now >= new Date(match.startTime));
     if (!isMatchCompleted && !isMatchLive && !match.tossWinner && match.tossMarketStatus !== 'CLOSED') {
       deduped[i].tossBackA = 1.98;
