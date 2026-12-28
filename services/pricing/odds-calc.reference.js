@@ -73,7 +73,8 @@ export function simulate(st, fmt, spec, { nSims = 20000, seed = 1, lambda = live
     let t = cache[key];
     if (!t) {
       const ph = fmt.phases[pi];
-      t = ballTable(ph.rpo * WKT_SCALE[Math.min(w, 9)] * lambda, ph.wkt);
+      const ws = fmt.wktScale || WKT_SCALE;
+      t = ballTable(ph.rpo * ws[Math.min(w, 9)] * lambda, ph.wkt);
       cache[key] = t;
     }
     return t;
@@ -121,7 +122,8 @@ export function simulateMulti(
     let t = cache[key];
     if (!t) {
       const ph = fmt.phases[pi];
-      t = ballTable(ph.rpo * WKT_SCALE[Math.min(w, 9)] * lambda, ph.wkt);
+      const ws = fmt.wktScale || WKT_SCALE;
+      t = ballTable(ph.rpo * ws[Math.min(w, 9)] * lambda, ph.wkt);
       cache[key] = t;
     }
     return t;

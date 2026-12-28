@@ -658,10 +658,11 @@ class FancyMarketsService {
       : (inningsNum === 2 && score.battingTeam === 'teamA' ? score.teamA_runs : (score.battingTeam === 'teamB' ? score.teamB_runs : score.teamA_runs));
     const curRuns = parseInt(String(curRunsStr || '0').split('/')[0], 10) || 0;
 
-    // Select BPExch-style active milestone line overs for the current phase
+    // Select BPExch-style active milestone line overs for the current phase:
+    // T20: 0-5.5 -> 6 & 20 | 6-9.5 -> 10 & 20 | 10-14.5 -> 15 & 20 | 15-19.5 -> 20
     const candidates = isOdi
       ? [10, 20, 30, 40, 50]
-      : (isT10 ? [6, 10] : [6, 10, 20]);
+      : (isT10 ? [6, 10] : [6, 10, 15, 20]);
     const activeOvers = [];
     for (const ov of candidates) {
       if (ov <= maxOvers && ov * 6 > legalBalls) {
@@ -912,6 +913,42 @@ class FancyMarketsService {
   }
 
   /**
+   * Merge real OddsPapi `betfair-ex` Betfair Fancy markets with any missing active
+   * BPExch milestone lines (e.g. add calibrated "1st Innings 15 Overs Line" if real feed
+   * only returned "1st Innings 20 Overs Line"). Real quotes ALWAYS take priority.
+   */
+  _mergeBetfairFancyWithMissingMilestones(realList = [], calibratedList = [], maxOvers = 20) {
+    const cleanReal = Array.isArray(realList) ? realList.filter(Boolean) : [];
+    const cleanCal = Array.isArray(calibratedList) ? calibratedList.filter(Boolean) : [];
+    if (cleanReal.length === 0) return cleanCal;
+    if (cleanCal.length === 0) return cleanReal;
+
+    const normOver = (b) => {
+      const ov = Number(b?.overN);
+      return (!Number.isFinite(ov) || ov === 0) ? maxOvers : ov;
+    };
+
+    const existingOverSet = new Set(
+      cleanReal.map((b) => `${b.innings || 1}:${normOver(b)}`)
+    );
+
+    const merged = [...cleanReal];
+    for (const cal of cleanCal) {
+      const overKey = `${cal.innings || 1}:${normOver(cal)}`;
+      if (!existingOverSet.has(overKey)) {
+        merged.push(cal);
+      }
+    }
+
+    merged.sort((a, b) => {
+      if ((a.innings || 0) !== (b.innings || 0)) return (a.innings || 0) - (b.innings || 0);
+      if ((a.overN || 999) !== (b.overN || 999)) return (a.overN || 999) - (b.overN || 999);
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+    return merged;
+  }
+
+  /**
    * Ensure a single match document has all required markets (Match Odds, Bookmaker, Toss, Scorecard, Figure, Fancy, Even-Odd).
    * For live matches, live calibrated quotes are calculated.
    */
@@ -946,14 +983,11 @@ class FancyMarketsService {
 
     let hasChanges = false;
 
-    const nextBfFancy = extractedBf.length > 0
-      ? extractedBf
-      : (existingRealBf.length > 0
-          ? existingRealBf
-          : this.buildCalibratedBetfairFancyMarkets(match, computed, {
-              isLive: match.status === 'live' || match.inplay === true,
-              isBallChaloo: Boolean(match.ballChaloo),
-            }));
+    const calibratedBf = this.buildCalibratedBetfairFancyMarkets(match, computed, {
+      isLive: match.status === 'live' || match.inplay === true,
+      isBallChaloo: Boolean(match.ballChaloo),
+    });
+    const nextBfFancy = this._mergeBetfairFancyWithMissingMilestones(activeBfFancy, calibratedBf);
     if (nextBfFancy.length > 0 && JSON.stringify(nextBfFancy) !== JSON.stringify(match.betfairFancyMarkets)) {
       match.betfairFancyMarkets = nextBfFancy;
       hasChanges = true;
@@ -1299,14 +1333,11 @@ class FancyMarketsService {
       await getPricingEngine();
       const computed = this.getCalibratedOdds(match, { betfairFancyMarkets: anchorBf });
 
-      const betfairFancyMarkets = extractedBf.length > 0
-        ? extractedBf
-        : (existingRealBf.length > 0
-            ? existingRealBf
-            : this.buildCalibratedBetfairFancyMarkets(match, computed, {
-                isLive: isActuallyLive,
-                isBallChaloo: Boolean(ballChaloo ?? match.ballChaloo),
-              }));
+      const calibratedBf = this.buildCalibratedBetfairFancyMarkets(match, computed, {
+        isLive: isActuallyLive,
+        isBallChaloo: Boolean(ballChaloo ?? match.ballChaloo),
+      });
+      const betfairFancyMarkets = this._mergeBetfairFancyWithMissingMilestones(anchorBf, calibratedBf);
 
       const fancyMarkets = (computed?.fancyMarkets?.length > 0)
         ? computed.fancyMarkets

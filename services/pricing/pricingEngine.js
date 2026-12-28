@@ -221,12 +221,13 @@ export function computeMatchOdds(match, options = {}) {
   const LIVE_FORMATS = {
     T20: {
       maxBalls: 120,
-      pseudoBalls: 30,
+      pseudoBalls: 48,
+      wktScale: [1.0, 0.99, 0.98, 0.96, 0.93, 0.89, 0.83, 0.75, 0.63, 0.48],
       phases: [
-        { from: 0, rpo: 6.5, wkt: 0.044 },
-        { from: 6, rpo: 8.8, wkt: 0.044 },
-        { from: 36, rpo: 8.6, wkt: 0.044 },
-        { from: 96, rpo: 11.4, wkt: 0.068 }
+        { from: 0,  rpo: 8.4,  wkt: 0.038 }, // Powerplay (overs 1-6)
+        { from: 36, rpo: 8.4,  wkt: 0.038 }, // Early-middle (overs 7-10)
+        { from: 60, rpo: 9.9,  wkt: 0.042 }, // Late-middle (overs 11-15)
+        { from: 90, rpo: 12.6, wkt: 0.058 }, // Death overs (overs 16-20)
       ]
     },
     ODI: {

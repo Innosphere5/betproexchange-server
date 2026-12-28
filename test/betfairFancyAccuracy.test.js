@@ -157,13 +157,77 @@ test('processLiveMarkets preserves Mongoose subdocument fields during BALL CHALO
 
     const bfEv = emitted.find((e) => e.ev === 'betfair_fancy_market_update');
     assert.ok(bfEv);
-    assert.equal(bfEv.payload.betfairFancyMarkets.length, 1);
-    assert.equal(bfEv.payload.betfairFancyMarkets[0].name, '1st Innings 10 Overs Line');
-    assert.equal(bfEv.payload.betfairFancyMarkets[0].status, 'SUSPENDED');
+    assert.equal(bfEv.payload.betfairFancyMarkets.length, 2);
+    const real10 = bfEv.payload.betfairFancyMarkets.find((m) => m.overN === 10);
+    const cal20 = bfEv.payload.betfairFancyMarkets.find((m) => m.overN === 20);
+    assert.ok(real10, 'Real 10 Overs Line must be preserved on partial WS delta');
+    assert.equal(real10.name, '1st Innings 10 Overs Line');
+    assert.equal(real10.sourceBookmaker, 'betfair-ex');
+    assert.equal(real10.status, 'SUSPENDED');
+    assert.ok(cal20, 'Missing 20 Overs Line must be supplemented alongside real 10 Overs Line');
+    assert.equal(cal20.status, 'SUSPENDED');
   } finally {
     Match.findOne = origFindOne;
     Match.updateOne = origUpdateOne;
     fancyMarketsService.matchCache.delete('id_subdoc_chaloo_test');
     fancyMarketsService.computedOddsCache.delete('id_subdoc_chaloo_test');
   }
+});
+
+test('Exact screenshot case BH 84/3 (10.4): produces BOTH 15 & 20 Overs Lines matching BPExch rates accurately', () => {
+  const match = {
+    matchId: 'id_bh_as_10_4',
+    teamA: 'Brisbane Heat',
+    teamB: 'Adelaide Strikers',
+    league: 'Big Bash League',
+    format: 'T20',
+    status: 'live',
+    inplay: true,
+    score: {
+      teamA_runs: '84/3',
+      teamB_runs: '0/0',
+      teamA_wickets: 3,
+      wickets: 3,
+      overs: '10.4',
+      innings: 1,
+      battingTeam: 'teamA',
+    },
+  };
+  const computed = fancyMarketsService.getCalibratedOdds(match);
+  const lines = fancyMarketsService.buildCalibratedBetfairFancyMarkets(match, computed, { isLive: true, isBallChaloo: false });
+  assert.equal(lines.length, 2, 'Must show BOTH 15 Overs Line and 20 Overs Line at over 10.4');
+  assert.equal(lines[0].name, '1st Innings 15 Overs Line');
+  assert.equal(lines[1].name, '1st Innings 20 Overs Line');
+
+  const line15 = lines[0].backOdds[0].price;
+  const line20 = lines[1].backOdds[0].price;
+  // BPExch at BH 84/3 (10.5): 15 Overs = 122/121, 20 Overs = 177/176 (old model was 116 and 156!)
+  assert.ok(line15 >= 119 && line15 <= 125, `15 Overs Line expected near 122, got ${line15}`);
+  assert.ok(line20 >= 170 && line20 <= 181, `20 Overs Line expected near 177, got ${line20}`);
+  assert.equal(lines[0].layOdds[0].price, line15 - 1);
+  assert.equal(lines[1].layOdds[0].price, line20 - 1);
+  assert.equal(lines[0].backOdds.length, 3);
+  assert.equal(lines[0].layOdds.length, 3);
+
+  // If real betfair-ex feed only returned 20 Overs Line, merge must keep it AND add 15 Overs Line
+  const merged = fancyMarketsService._mergeBetfairFancyWithMissingMilestones(
+    [{ marketId: '2721992', name: '1st Innings 20 Overs Line', innings: 1, overN: 20, backOdds: [{ price: 177, volume: '6.8M' }], layOdds: [{ price: 176, volume: '796' }], status: 'OPEN', sourceBookmaker: 'betfair-ex' }],
+    lines
+  );
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].name, '1st Innings 15 Overs Line');
+  assert.equal(merged[1].name, '1st Innings 20 Overs Line');
+  assert.equal(merged[1].sourceBookmaker, 'betfair-ex');
+  assert.equal(merged[1].backOdds[0].price, 177);
+  assert.equal(merged[1].backOdds[0].volume, '6.8M');
+
+  // If real feed used overN=0 ("1st Innings Runs Line"), do NOT duplicate 20 Overs Line
+  const deduped = fancyMarketsService._mergeBetfairFancyWithMissingMilestones(
+    [{ marketId: '27160', name: '1st Innings Runs Line', innings: 1, overN: 0, backOdds: [{ price: 177, volume: '6.8M' }], layOdds: [{ price: 176, volume: '796' }], status: 'OPEN', sourceBookmaker: 'betfair-ex' }],
+    lines,
+    20
+  );
+  assert.equal(deduped.length, 2);
+  assert.ok(deduped.some((m) => m.overN === 15));
+  assert.ok(deduped.some((m) => m.name === '1st Innings Runs Line'));
 });
