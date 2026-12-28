@@ -19,6 +19,7 @@ const {
 const oddsSyncEngine = require("./oddsSyncEngine");
 const {
   validateMatchOddsBook,
+  normalizeWinningStageBook,
   deriveBookmaker,
 } = require("./oddsValidator");
 require("dotenv").config();
@@ -1107,23 +1108,30 @@ class OddsApiLiveService {
           for (const [qKey, qVal] of Object.entries(val)) {
             if (!qVal || typeof qVal !== 'object') continue;
             const prevQ = storedBookies[key][qKey] || {};
+            const incomingHasBack = Array.isArray(qVal.meta?.availableToBack) && qVal.meta.availableToBack.length > 0;
+            const incomingHasLay = Array.isArray(qVal.meta?.availableToLay) && qVal.meta.availableToLay.length > 0;
             const mergedMeta = (prevQ.meta || qVal.meta)
               ? {
                   ...(prevQ.meta || {}),
                   ...(qVal.meta || {}),
+                  // Allow an empty back ladder to clear stale prices when the lay ladder is populated
+                  // (winning-stage favourite transition: 1.01/1.02 -> empty back / 1.01 lay)
                   ...(Array.isArray(prevQ.meta?.availableToBack) &&
                   prevQ.meta.availableToBack.length > 0 &&
                   Array.isArray(qVal.meta?.availableToBack) &&
                   qVal.meta.availableToBack.length === 0 &&
+                  !incomingHasLay &&
                   qVal.active !== false &&
                   !qVal.price &&
                   !allowFullReset
                     ? { availableToBack: prevQ.meta.availableToBack }
                     : {}),
+                  // Same for underdog transition (990/1000 -> 1000 back / empty lay)
                   ...(Array.isArray(prevQ.meta?.availableToLay) &&
                   prevQ.meta.availableToLay.length > 0 &&
                   Array.isArray(qVal.meta?.availableToLay) &&
                   qVal.meta.availableToLay.length === 0 &&
+                  !incomingHasBack &&
                   qVal.active !== false &&
                   !qVal.price &&
                   !allowFullReset
@@ -1806,20 +1814,20 @@ class OddsApiLiveService {
       }
     }
 
-    const teamABack = needsSwap ? awayBack : homeBack;
-    const teamALay = needsSwap ? awayLay : homeLay;
-    const teamBBack = needsSwap ? homeBack : awayBack;
-    const teamBLay = needsSwap ? homeLay : awayLay;
+    let teamABack = needsSwap ? awayBack : homeBack;
+    let teamALay = needsSwap ? awayLay : homeLay;
+    let teamBBack = needsSwap ? homeBack : awayBack;
+    let teamBLay = needsSwap ? homeLay : awayLay;
 
-    const depthBackA = needsSwap ? awayBackVol : homeBackVol;
-    const depthLayA = needsSwap ? awayLayVol : homeLayVol;
-    const depthBackB = needsSwap ? homeBackVol : awayBackVol;
-    const depthLayB = needsSwap ? homeLayVol : awayLayVol;
+    let depthBackA = needsSwap ? awayBackVol : homeBackVol;
+    let depthLayA = needsSwap ? awayLayVol : homeLayVol;
+    let depthBackB = needsSwap ? homeBackVol : awayBackVol;
+    let depthLayB = needsSwap ? homeLayVol : awayLayVol;
 
-    const teamALadderBack = needsSwap ? awayLadderBack : homeLadderBack;
-    const teamALadderLay = needsSwap ? awayLadderLay : homeLadderLay;
-    const teamBLadderBack = needsSwap ? homeLadderBack : awayLadderBack;
-    const teamBLadderLay = needsSwap ? homeLadderLay : awayLadderLay;
+    let teamALadderBack = needsSwap ? awayLadderBack : homeLadderBack;
+    let teamALadderLay = needsSwap ? awayLadderLay : homeLadderLay;
+    let teamBLadderBack = needsSwap ? homeLadderBack : awayLadderBack;
+    let teamBLadderLay = needsSwap ? homeLadderLay : awayLadderLay;
 
     const isTestMatch = isTestMatchFormat({
       league: metadata?.league || this.eventMetadata.get(eventId)?.league || dbMatch?.league,
@@ -1852,6 +1860,69 @@ class OddsApiLiveService {
       drawLayVol = "";
       drawLadderBack = [{ price: drawBack, volume: "" }];
       drawLadderLay = [{ price: drawLay, volume: "" }];
+    }
+
+    // ─── Canonical BPExch Winning-Stage Book Shaper (Universal) ─────────────
+    // Prevents dust/inverted quotes (e.g. BOTH teams showing BACK 1000 / LAY empty)
+    // and shapes extreme end-game books to:
+    //   Favourite (winning side): BACK = empty (null), LAY = 1.01
+    //   Underdog  (losing side):  BACK = 1000,         LAY = empty (null)
+    const needsWinningStageCheck =
+      !isTestMatch &&
+      ((Number(teamABack) || 0) >= 50 || (Number(teamBBack) || 0) >= 50 ||
+        (teamABack == null && (Number(teamALay) || 0) <= 1.05 && (Number(teamALay) || 0) > 0) ||
+        (teamBBack == null && (Number(teamBLay) || 0) <= 1.05 && (Number(teamBLay) || 0) > 0));
+    if (needsWinningStageCheck) {
+      let winProbA = null;
+      let winProbB = null;
+      try {
+        if (!dbMatch) dbMatch = await this._getCachedDbMatch(matchId);
+        const scoreProviderManager = require('./scoreProviderManager');
+        const hotScore = dbMatch ? await scoreProviderManager.getLiveScoreForMatch(dbMatch).catch(() => null) : null;
+        const mergedSc = hotScore ? { ...(dbMatch?.score || {}), ...hotScore } : dbMatch?.score;
+        if (mergedSc && (mergedSc.teamA_runs || mergedSc.teamB_runs)) {
+          const probRes = computeLimitedOversWinProb(mergedSc, dbMatch || {}, metadata || {});
+          winProbA = probRes?.probA ?? null;
+          winProbB = probRes?.probB ?? null;
+        }
+      } catch (_) {}
+      const shaped = normalizeWinningStageBook({
+        teamABack,
+        teamALay,
+        teamBBack,
+        teamBLay,
+        depthBackA,
+        depthLayA,
+        depthBackB,
+        depthLayB,
+        teamALadderBack,
+        teamALadderLay,
+        teamBLadderBack,
+        teamBLadderLay,
+        isTestMatch,
+        drawBack,
+        drawLay,
+        probA: winProbA,
+        probB: winProbB,
+        prevBook: prevCachedOdds || null,
+      });
+      if (shaped.shaped) {
+        teamABack = shaped.teamABack;
+        teamALay = shaped.teamALay;
+        teamBBack = shaped.teamBBack;
+        teamBLay = shaped.teamBLay;
+        depthBackA = shaped.depthBackA;
+        depthLayA = shaped.depthLayA;
+        depthBackB = shaped.depthBackB;
+        depthLayB = shaped.depthLayB;
+        teamALadderBack = shaped.teamALadderBack;
+        teamALadderLay = shaped.teamALadderLay;
+        teamBLadderBack = shaped.teamBLadderBack;
+        teamBLadderLay = shaped.teamBLadderLay;
+        console.log(
+          `[WinningStage] ${matchId} shaped (${shaped.shapeReason}): A(${teamABack ?? '-'}/${teamALay ?? '-'}) B(${teamBBack ?? '-'}/${teamBLay ?? '-'}) [probA=${winProbA?.toFixed?.(3) ?? 'n/a'} probB=${winProbB?.toFixed?.(3) ?? 'n/a'}]`
+        );
+      }
     }
 
     const matchOddsDepth = {

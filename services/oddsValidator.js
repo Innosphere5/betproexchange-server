@@ -223,12 +223,203 @@ function deriveBookmaker(fav, dog, cfg = {}) {
   };
 }
 
+/**
+ * Canonical BPExch Winning-Stage Book Shaper (Universal for T10, T20, ODI, and 2-way Test endgame).
+ *
+ * On Betfair / BPExch, when one team is overwhelmingly winning (e.g. 36 needed off 6 with 9 wkts down):
+ *   - Favourite (winning side): BACK = EMPTY (null), LAY = 1.01 (real size if available, never fabricated)
+ *   - Underdog  (losing side):  BACK = 1000,         LAY = EMPTY (null)
+ *
+ * Protects against OddsPapi dust/inverted quotes such as:
+ *   - BOTH runners showing BACK = 1000 / LAY = null (impossible 0.2% implied prob sum)
+ *   - Favourite showing BACK = 1000 / LAY = null while live score strongly favours it
+ *   - One runner at LAY = 1.01 while the other side is missing/inverted
+ */
+function normalizeWinningStageBook(params = {}) {
+  let {
+    teamABack,
+    teamALay,
+    teamBBack,
+    teamBLay,
+    depthBackA = '',
+    depthLayA = '',
+    depthBackB = '',
+    depthLayB = '',
+    teamALadderBack = [],
+    teamALadderLay = [],
+    teamBLadderBack = [],
+    teamBLadderLay = [],
+    isTestMatch = false,
+    drawBack = null,
+    drawLay = null,
+    probA = null,
+    probB = null,
+    prevBook = null,
+  } = params;
+
+  const cleanResult = (shaped = false, shapeReason = null) => ({
+    shaped,
+    shapeReason,
+    teamABack,
+    teamALay,
+    teamBBack,
+    teamBLay,
+    depthBackA,
+    depthLayA,
+    depthBackB,
+    depthLayB,
+    teamALadderBack,
+    teamALadderLay,
+    teamBLadderBack,
+    teamBLadderLay,
+  });
+
+  // Skip 3-way Test markets while Draw is still actively priced
+  const hasActiveDraw = isTestMatch && (
+    (normalizePrice(drawBack) !== null && Number(drawBack) < 100) ||
+    (normalizePrice(drawLay) !== null && Number(drawLay) < 100)
+  );
+  if (hasActiveDraw) return cleanResult(false);
+
+  const aB = normalizePrice(teamABack);
+  const aL = normalizePrice(teamALay);
+  const bB = normalizePrice(teamBBack);
+  const bL = normalizePrice(teamBLay);
+
+  // Already canonical BPExch winning-stage book (one runner LAY<=1.05/no BACK, other BACK>=20/no LAY)
+  const aIsCleanFav = aB === null && aL !== null && aL <= 1.05 + EPS;
+  const bIsCleanFav = bB === null && bL !== null && bL <= 1.05 + EPS;
+  const aIsCleanDog = aL === null && aB !== null && aB >= 20 - EPS;
+  const bIsCleanDog = bL === null && bB !== null && bB >= 20 - EPS;
+  if ((aIsCleanFav && bIsCleanDog) || (bIsCleanFav && aIsCleanDog)) {
+    return cleanResult(false);
+  }
+
+  // Helper to resolve which runner is the true favourite (A or B)
+  const resolveFavSide = () => {
+    // 1. Authoritative live score win probability (handles any inverted/dust quote cleanly)
+    const pA = Number(probA);
+    const pB = Number(probB);
+    if (Number.isFinite(pA) && Number.isFinite(pB) && Math.abs(pA - pB) >= 0.20) {
+      return pA > pB ? 'A' : 'B';
+    }
+    // 2. Previous valid book before the glitch
+    if (prevBook) {
+      const paRef = normalizePrice(prevBook.teamABack) ?? normalizePrice(prevBook.teamALay);
+      const pbRef = normalizePrice(prevBook.teamBBack) ?? normalizePrice(prevBook.teamBLay);
+      if (paRef !== null && pbRef !== null && Math.abs(paRef - pbRef) > EPS) {
+        return paRef < pbRef ? 'A' : 'B';
+      }
+      if (paRef !== null && paRef <= 1.20 && (pbRef === null || pbRef >= 5)) return 'A';
+      if (pbRef !== null && pbRef <= 1.20 && (paRef === null || paRef >= 5)) return 'B';
+    }
+    // 3. Explicit low-lay signal
+    if (aL !== null && aL <= 1.05 + EPS && (bL === null || bL > 1.05 + EPS)) return 'A';
+    if (bL !== null && bL <= 1.05 + EPS && (aL === null || aL > 1.05 + EPS)) return 'B';
+    // 4. Lower existing back price
+    if (aB !== null && bB !== null && Math.abs(aB - bB) > EPS) {
+      return aB < bB ? 'A' : 'B';
+    }
+    return null;
+  };
+
+  // Detect broken / impossible / dust-inverted winning-stage books
+  const bothExtremeBack = aB !== null && bB !== null && aB >= 50 - EPS && bB >= 50 - EPS;
+  const impossibleProbSum = aB !== null && bB !== null && (1 / aB + 1 / bB) < 0.25;
+  const oneSideLowLay = (aIsCleanFav && !bIsCleanDog) || (bIsCleanFav && !aIsCleanDog);
+  const oneSideHighBackNoLay =
+    (aL === null && aB !== null && aB >= 100 && (bB === null || bB >= 100) && bL === null) ||
+    (bL === null && bB !== null && bB >= 100 && (aB === null || aB >= 100) && aL === null);
+  const favInvertedByScore = (() => {
+    const pA = Number(probA);
+    const pB = Number(probB);
+    if (!Number.isFinite(pA) || !Number.isFinite(pB)) return false;
+    if (pA >= 0.96 && aB !== null && aB >= 50 && aL === null) return true;
+    if (pB >= 0.96 && bB !== null && bB >= 50 && bL === null) return true;
+    return false;
+  })();
+
+  if (!bothExtremeBack && !impossibleProbSum && !oneSideLowLay && !oneSideHighBackNoLay && !favInvertedByScore) {
+    return cleanResult(false);
+  }
+
+  const favSide = resolveFavSide();
+  if (!favSide) return cleanResult(false);
+
+  const applyCanonical = (favIsA, reason) => {
+    const rawFavLay = favIsA ? aL : bL;
+    const rawFavLayVol = favIsA ? depthLayA : depthLayB;
+    const rawFavLayLadder = favIsA ? teamALadderLay : teamBLadderLay;
+    const rawDogBack = favIsA ? bB : aB;
+    const rawDogBackVol = favIsA ? depthBackB : depthBackA;
+    const rawDogBackLadder = favIsA ? teamBLadderBack : teamALadderBack;
+
+    const favLayPx = rawFavLay !== null && rawFavLay >= 1.01 && rawFavLay <= 1.05 ? rawFavLay : 1.01;
+    const favLayVol = rawFavLay !== null && rawFavLay <= 1.05 ? (rawFavLayVol || '') : '';
+    const favLayLadder =
+      rawFavLay !== null && rawFavLay <= 1.05 && Array.isArray(rawFavLayLadder) && rawFavLayLadder.length > 0
+        ? rawFavLayLadder.slice(0, 3)
+        : [{ price: favLayPx, volume: favLayVol }];
+
+    const dogBackPx = rawDogBack !== null && rawDogBack >= 100 && rawDogBack <= 1000 ? rawDogBack : 1000;
+    const dogBackVol = rawDogBack !== null && rawDogBack >= 100 ? (rawDogBackVol || '') : '';
+    const dogBackLadder =
+      rawDogBack !== null && rawDogBack >= 100 && Array.isArray(rawDogBackLadder) && rawDogBackLadder.length > 0
+        ? rawDogBackLadder.slice(0, 3)
+        : [{ price: dogBackPx, volume: dogBackVol }];
+
+    if (favIsA) {
+      teamABack = null;
+      teamALay = favLayPx;
+      depthBackA = '';
+      depthLayA = favLayVol;
+      teamALadderBack = [];
+      teamALadderLay = favLayLadder;
+
+      teamBBack = dogBackPx;
+      teamBLay = null;
+      depthBackB = dogBackVol;
+      depthLayB = '';
+      teamBLadderBack = dogBackLadder;
+      teamBLadderLay = [];
+    } else {
+      teamBBack = null;
+      teamBLay = favLayPx;
+      depthBackB = '';
+      depthLayB = favLayVol;
+      teamBLadderBack = [];
+      teamBLadderLay = favLayLadder;
+
+      teamABack = dogBackPx;
+      teamALay = null;
+      depthBackA = dogBackVol;
+      depthLayA = '';
+      teamALadderBack = dogBackLadder;
+      teamALadderLay = [];
+    }
+    return cleanResult(true, reason);
+  };
+
+  const reason = bothExtremeBack
+    ? 'both_extreme_back'
+    : impossibleProbSum
+      ? 'impossible_prob_sum'
+      : favInvertedByScore
+        ? 'fav_inverted_by_score'
+        : oneSideLowLay
+          ? 'one_sided_low_lay'
+          : 'one_sided_high_back';
+
+  return applyCanonical(favSide === 'A', reason);
+}
+
 module.exports = {
   tickForPrice,
   isValidPriceRange,
   isValidBetfairTick,
   validateRunnerBook,
   validateMatchOddsBook,
+  normalizeWinningStageBook,
   deriveBookmaker,
   getBookmakerConfig,
 };
