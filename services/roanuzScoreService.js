@@ -1071,6 +1071,7 @@ class RoanuzScoreService {
           try {
             const oddsApiLiveService = require('./oddsApiLiveService');
             oddsApiLiveService.clearBallChaloo(matchDbId, { emit: false, reason: 'roanuz_delivery' });
+            oddsApiLiveService.enforceWinningStageOnScore(matchDbId, parsed, this.io);
             const oddsSyncEngine = require('./oddsSyncEngine');
             oddsSyncEngine.notifyBallEvent(matchDbId, parsed.lastBallEvent);
           } catch (_) {}

@@ -19,6 +19,7 @@ const {
 const oddsSyncEngine = require("./oddsSyncEngine");
 const {
   validateMatchOddsBook,
+  detectWinningStageFromScore,
   normalizeWinningStageBook,
   deriveBookmaker,
 } = require("./oddsValidator");
@@ -1863,18 +1864,17 @@ class OddsApiLiveService {
     }
 
     // ─── Canonical BPExch Winning-Stage Book Shaper (Universal) ─────────────
-    // Prevents dust/inverted quotes (e.g. BOTH teams showing BACK 1000 / LAY empty)
-    // and shapes extreme end-game books to:
+    // Runs on EVERY live limited-overs tick so stale mid-transition odds (e.g.
+    // 1.16/1.18 & 6.4/7.4 after 19.5 dot ball needing 4 off 1) AND inverted/dust
+    // quotes (e.g. both sides BACK 1000) IMMEDIATELY mold to BPExch's shape:
     //   Favourite (winning side): BACK = empty (null), LAY = 1.01
-    //   Underdog  (losing side):  BACK = 1000,         LAY = empty (null)
-    const needsWinningStageCheck =
-      !isTestMatch &&
-      ((Number(teamABack) || 0) >= 50 || (Number(teamBBack) || 0) >= 50 ||
-        (teamABack == null && (Number(teamALay) || 0) <= 1.05 && (Number(teamALay) || 0) > 0) ||
-        (teamBBack == null && (Number(teamBLay) || 0) <= 1.05 && (Number(teamBLay) || 0) > 0));
-    if (needsWinningStageCheck) {
+    //   Underdog  (losing side):  BACK = 100+ (100/990 or 1000/empty)
+    //   Bookmaker:                SUSPENDED
+    let winningStageForced = false;
+    if (!isTestMatch) {
       let winProbA = null;
       let winProbB = null;
+      let scoreWinningStage = { active: false, favSide: null, impossible: false, reason: null };
       try {
         if (!dbMatch) dbMatch = await this._getCachedDbMatch(matchId);
         const scoreProviderManager = require('./scoreProviderManager');
@@ -1884,44 +1884,60 @@ class OddsApiLiveService {
           const probRes = computeLimitedOversWinProb(mergedSc, dbMatch || {}, metadata || {});
           winProbA = probRes?.probA ?? null;
           winProbB = probRes?.probB ?? null;
+          scoreWinningStage = detectWinningStageFromScore(mergedSc, {
+            isTestMatch,
+            probA: winProbA,
+            probB: winProbB,
+          });
         }
       } catch (_) {}
-      const shaped = normalizeWinningStageBook({
-        teamABack,
-        teamALay,
-        teamBBack,
-        teamBLay,
-        depthBackA,
-        depthLayA,
-        depthBackB,
-        depthLayB,
-        teamALadderBack,
-        teamALadderLay,
-        teamBLadderBack,
-        teamBLadderLay,
-        isTestMatch,
-        drawBack,
-        drawLay,
-        probA: winProbA,
-        probB: winProbB,
-        prevBook: prevCachedOdds || null,
-      });
-      if (shaped.shaped) {
-        teamABack = shaped.teamABack;
-        teamALay = shaped.teamALay;
-        teamBBack = shaped.teamBBack;
-        teamBLay = shaped.teamBLay;
-        depthBackA = shaped.depthBackA;
-        depthLayA = shaped.depthLayA;
-        depthBackB = shaped.depthBackB;
-        depthLayB = shaped.depthLayB;
-        teamALadderBack = shaped.teamALadderBack;
-        teamALadderLay = shaped.teamALadderLay;
-        teamBLadderBack = shaped.teamBLadderBack;
-        teamBLadderLay = shaped.teamBLadderLay;
-        console.log(
-          `[WinningStage] ${matchId} shaped (${shaped.shapeReason}): A(${teamABack ?? '-'}/${teamALay ?? '-'}) B(${teamBBack ?? '-'}/${teamBLay ?? '-'}) [probA=${winProbA?.toFixed?.(3) ?? 'n/a'} probB=${winProbB?.toFixed?.(3) ?? 'n/a'}]`
-        );
+
+      const oddsNeedCheck =
+        scoreWinningStage.active ||
+        (Number(teamABack) || 0) >= 50 || (Number(teamBBack) || 0) >= 50 ||
+        (teamABack == null && (Number(teamALay) || 0) <= 1.05 && (Number(teamALay) || 0) > 0) ||
+        (teamBBack == null && (Number(teamBLay) || 0) <= 1.05 && (Number(teamBLay) || 0) > 0);
+
+      if (oddsNeedCheck) {
+        const shaped = normalizeWinningStageBook({
+          teamABack,
+          teamALay,
+          teamBBack,
+          teamBLay,
+          depthBackA,
+          depthLayA,
+          depthBackB,
+          depthLayB,
+          teamALadderBack,
+          teamALadderLay,
+          teamBLadderBack,
+          teamBLadderLay,
+          isTestMatch,
+          drawBack,
+          drawLay,
+          probA: winProbA,
+          probB: winProbB,
+          prevBook: prevCachedOdds || null,
+          scoreWinningStage,
+        });
+        if (shaped.shaped) {
+          winningStageForced = true;
+          teamABack = shaped.teamABack;
+          teamALay = shaped.teamALay;
+          teamBBack = shaped.teamBBack;
+          teamBLay = shaped.teamBLay;
+          depthBackA = shaped.depthBackA;
+          depthLayA = shaped.depthLayA;
+          depthBackB = shaped.depthBackB;
+          depthLayB = shaped.depthLayB;
+          teamALadderBack = shaped.teamALadderBack;
+          teamALadderLay = shaped.teamALadderLay;
+          teamBLadderBack = shaped.teamBLadderBack;
+          teamBLadderLay = shaped.teamBLadderLay;
+          console.log(
+            `[WinningStage] ${matchId} shaped (${shaped.shapeReason}): A(${teamABack ?? '-'}/${teamALay ?? '-'}) B(${teamBBack ?? '-'}/${teamBLay ?? '-'}) [probA=${winProbA?.toFixed?.(3) ?? 'n/a'} probB=${winProbB?.toFixed?.(3) ?? 'n/a'}]`
+          );
+        }
       }
     }
 
@@ -2256,7 +2272,7 @@ class OddsApiLiveService {
         {
           isLive: isLiveNow,
           isBallChaloo: isBallChaloo,
-          isImmediate: Boolean(isBallChaloo || marketUpdatePayload.marketStatus === "SUSPENDED"),
+          isImmediate: Boolean(isBallChaloo || winningStageForced || marketUpdatePayload.marketStatus === "SUSPENDED"),
         }
       );
 
@@ -2358,6 +2374,133 @@ class OddsApiLiveService {
       teamB: dbTeamBName,
       marketStatus: validatedMarketStatus,
     });
+  }
+
+  /**
+   * Immediately enforce BPExch winning-stage odds lock when a Roanuz score delivery
+   * pushes the match into the winning stage (e.g. 19.5 dot ball -> 4 off 1 ball),
+   * eliminating the 1–2s stale OddsPapi window where users could bet on 1.16/6.4.
+   */
+  enforceWinningStageOnScore(matchId, score, io = null) {
+    if (!matchId || !score) return null;
+    const isTestFmt = String(score.format || '').toUpperCase() === 'TEST';
+    if (isTestFmt) return null;
+
+    const stage = detectWinningStageFromScore(score, { isTestMatch: false });
+    if (!stage.active || !stage.favSide) return null;
+
+    const sid = String(matchId);
+    const altId = sid.startsWith('id') ? sid.replace(/^id/, '') : ('id' + sid);
+    const prev = this.oddsCache.get(sid) || this.oddsCache.get(altId) || {};
+    const shaped = normalizeWinningStageBook({
+      teamABack: prev.teamABack ?? null,
+      teamALay: prev.teamALay ?? null,
+      teamBBack: prev.teamBBack ?? null,
+      teamBLay: prev.teamBLay ?? null,
+      depthBackA: prev.depthBackA || '',
+      depthLayA: prev.depthLayA || '',
+      depthBackB: prev.depthBackB || '',
+      depthLayB: prev.depthLayB || '',
+      teamALadderBack: prev.matchOddsDepth?.teamABack || [],
+      teamALadderLay: prev.matchOddsDepth?.teamALay || [],
+      teamBLadderBack: prev.matchOddsDepth?.teamBBack || [],
+      teamBLadderLay: prev.matchOddsDepth?.teamBLay || [],
+      isTestMatch: false,
+      prevBook: prev,
+      scoreWinningStage: stage,
+    });
+    if (!shaped.shaped) return null;
+
+    const now = new Date();
+    const matchOddsDepth = {
+      teamABack: shaped.teamALadderBack,
+      teamALay: shaped.teamALadderLay,
+      teamBBack: shaped.teamBLadderBack,
+      teamBLay: shaped.teamBLadderLay,
+      drawBack: [],
+      drawLay: [],
+    };
+    const nextCached = {
+      ...prev,
+      teamABack: shaped.teamABack,
+      teamALay: shaped.teamALay,
+      teamBBack: shaped.teamBBack,
+      teamBLay: shaped.teamBLay,
+      depthBackA: shaped.depthBackA,
+      depthLayA: shaped.depthLayA,
+      depthBackB: shaped.depthBackB,
+      depthLayB: shaped.depthLayB,
+      matchOddsDepth,
+      marketStatus: 'OPEN',
+      bookmakerBackA: null,
+      bookmakerLayA: null,
+      bookmakerBackB: null,
+      bookmakerLayB: null,
+      bookmakerMarketStatus: 'SUSPENDED',
+      updatedAt: now,
+    };
+    this.oddsCache.set(sid, nextCached);
+    this.oddsCache.set(altId, nextCached);
+
+    const payload = {
+      matchId: sid,
+      matchIdNum: Number(sid),
+      updatedAt: now,
+      marketStatus: 'OPEN',
+      runners: [
+        {
+          name: prev.teamA || score.teamA || 'Team A',
+          back: shaped.teamABack,
+          lay: shaped.teamALay,
+          depthBack: shaped.depthBackA,
+          depthLay: shaped.depthLayA,
+          backOdds: shaped.teamALadderBack,
+          layOdds: shaped.teamALadderLay,
+        },
+        {
+          name: prev.teamB || score.teamB || 'Team B',
+          back: shaped.teamBBack,
+          lay: shaped.teamBLay,
+          depthBack: shaped.depthBackB,
+          depthLay: shaped.depthLayB,
+          backOdds: shaped.teamBLadderBack,
+          layOdds: shaped.teamBLadderLay,
+        },
+      ],
+      matchOddsDepth,
+      bookmakerMarketStatus: 'SUSPENDED',
+      ballChaloo: Boolean(prev.ballChaloo),
+      bookmakerRunners: [
+        { name: prev.teamA || score.teamA || 'Team A', back: null, lay: null, depthBack: '', depthLay: '' },
+        { name: prev.teamB || score.teamB || 'Team B', back: null, lay: null, depthBack: '', depthLay: '' },
+      ],
+      winningStageLocked: true,
+      winningStageReason: stage.reason,
+    };
+
+    const targetIo = io || this.io;
+    if (targetIo) {
+      oddsSyncEngine.schedule(
+        sid,
+        payload,
+        (stamped) => {
+          targetIo.emit('market_odds_update', stamped);
+          targetIo.emit('market_odds_update', { ...stamped, matchId: altId });
+        },
+        { isLive: true, isImmediate: true }
+      );
+    }
+
+    this.writeQueue.set(sid, {
+      ...nextCached,
+      teamA: prev.teamA,
+      teamB: prev.teamB,
+      matchId: sid,
+    });
+    console.log(
+      `[WinningStage] ⚡ Score-triggered 0ms lock for ${sid} (${stage.reason}): A(${shaped.teamABack ?? '-'}/${shaped.teamALay ?? '-'}) B(${shaped.teamBBack ?? '-'}/${shaped.teamBLay ?? '-'}) BM=SUSPENDED`
+    );
+    return payload;
   }
 
   async handleDeleted(msg) {

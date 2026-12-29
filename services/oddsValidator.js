@@ -223,14 +223,87 @@ function deriveBookmaker(fav, dog, cfg = {}) {
   };
 }
 
+function parseRunsWkts(str, fallbackWkts = 0) {
+  const parts = String(str || '0/0').split('&').pop().trim().split('/');
+  const runs = parseInt(parts[0], 10) || 0;
+  const wkts = parts[1] !== undefined ? (parseInt(parts[1], 10) || 0) : (Number(fallbackWkts) || 0);
+  return { runs, wkts, hasPlay: runs > 0 || wkts > 0 };
+}
+
+/**
+ * Universal score-driven winning-stage detector (T10, T20, ODI).
+ *
+ * Returns `{ active, favSide: 'A'|'B'|null, impossible: boolean, reason: string|null }`.
+ * Keeps competitive matches untouched (e.g. 4 off 2 balls stays normal live odds)
+ * and locks true winning-stage end-games immediately:
+ *   - Last-ball boundary required (remBalls === 1 && remRuns >= 4, e.g. 19.5: 4 off 1)
+ *   - Steep final-over climb (remBalls <= 6 && remRuns > remBalls * 4)
+ *   - Last-wicket steep chase (wickets >= 9 && remBalls <= 18 && remRuns > remBalls * 2.5)
+ *   - Mathematically decided / impossible (remRuns <= 0, wkts >= 10, remBalls <= 0, remRuns > remBalls * 6)
+ *   - Overwhelming live win probability (prob >= 0.96)
+ */
+function detectWinningStageFromScore(score = {}, opts = {}) {
+  const none = { active: false, favSide: null, impossible: false, reason: null };
+  if (!score || opts.isTestMatch) return none;
+  if (score.isInningsBreak) return none;
+
+  const target = Number(score.target || 0);
+  if (!(target > 0)) return none;
+
+  const a = parseRunsWkts(score.teamA_runs, score.teamA_wickets);
+  const b = parseRunsWkts(score.teamB_runs, score.teamB_wickets);
+  if (!(a.hasPlay && b.hasPlay)) return none; // never trigger during 1st innings or innings break
+
+  const battingTeam = score.battingTeam === 'teamA' ? 'A' : (score.battingTeam === 'teamB' ? 'B' : (b.runs > 0 && a.runs > 0 ? 'B' : null));
+  if (!battingTeam) return none;
+  const bowlingTeam = battingTeam === 'A' ? 'B' : 'A';
+  const chasing = battingTeam === 'A' ? a : b;
+  const chasingWkts = Math.max(chasing.wkts, Number(score.wickets) || 0);
+  const remRuns = Number.isFinite(Number(score.remRuns)) ? Number(score.remRuns) : Math.max(0, target - chasing.runs);
+  const remBalls = Number.isFinite(Number(score.remBalls)) ? Number(score.remBalls) : null;
+
+  if (chasing.runs >= target || remRuns <= 0) {
+    return { active: true, favSide: battingTeam, impossible: true, reason: 'target_reached' };
+  }
+  if (chasingWkts >= 10 || (remBalls !== null && remBalls <= 0)) {
+    return { active: true, favSide: bowlingTeam, impossible: true, reason: 'chase_exhausted' };
+  }
+  if (remBalls !== null && remBalls > 0 && remRuns > remBalls * 6) {
+    return { active: true, favSide: bowlingTeam, impossible: true, reason: `impossible_chase_${remRuns}_off_${remBalls}` };
+  }
+  // Exact 19.5 screenshot rule: needing >= 4 runs off the very last legal ball -> bowling side winning-stage fav
+  if (remBalls === 1 && remRuns >= 4) {
+    return { active: true, favSide: bowlingTeam, impossible: false, reason: `last_ball_boundary_${remRuns}_off_1` };
+  }
+  // Final-over steep chase: > 4 RPB required (e.g. 9+ off 2, 13+ off 3, 17+ off 4, 21+ off 5, 25+ off 6)
+  if (remBalls !== null && remBalls > 0 && remBalls <= 6 && remRuns > remBalls * 4) {
+    return { active: true, favSide: bowlingTeam, impossible: false, reason: `final_over_steep_${remRuns}_off_${remBalls}` };
+  }
+  // Last-wicket pair facing steep chase (e.g. 9 wkts down needing 16+ off 6, 31+ off 12, 46+ off 18)
+  if (chasingWkts >= 9 && remBalls !== null && remBalls > 0 && remBalls <= 18 && remRuns > remBalls * 2.5) {
+    return { active: true, favSide: bowlingTeam, impossible: false, reason: `last_wkt_steep_${remRuns}_off_${remBalls}` };
+  }
+  // Overwhelming live win probability (matches <= 1.04 odds)
+  const pA = Number(opts.probA);
+  const pB = Number(opts.probB);
+  if (Number.isFinite(pA) && Number.isFinite(pB)) {
+    if (pA >= 0.96) return { active: true, favSide: 'A', impossible: pA >= 0.999, reason: `win_prob_${pA.toFixed(3)}` };
+    if (pB >= 0.96) return { active: true, favSide: 'B', impossible: pB >= 0.999, reason: `win_prob_${pB.toFixed(3)}` };
+  }
+
+  return none;
+}
+
 /**
  * Canonical BPExch Winning-Stage Book Shaper (Universal for T10, T20, ODI, and 2-way Test endgame).
  *
- * On Betfair / BPExch, when one team is overwhelmingly winning (e.g. 36 needed off 6 with 9 wkts down):
+ * On Betfair / BPExch, when one team is overwhelmingly winning (e.g. 4 needed off 1 ball, or 36 off 6):
  *   - Favourite (winning side): BACK = EMPTY (null), LAY = 1.01 (real size if available, never fabricated)
- *   - Underdog  (losing side):  BACK = 1000,         LAY = EMPTY (null)
+ *   - Underdog  (losing side):  BACK = 100+ (real >=100 if present, else 1000 if impossible / 100 if still possible),
+ *                               LAY  = real >=100 if present, else EMPTY if impossible / 990 if still possible
  *
- * Protects against OddsPapi dust/inverted quotes such as:
+ * Protects against:
+ *   - Stale mid-transition odds after a decisive ball (e.g. 1.16/1.18 & 6.4/7.4 at 19.5: 4 off 1)
  *   - BOTH runners showing BACK = 1000 / LAY = null (impossible 0.2% implied prob sum)
  *   - Favourite showing BACK = 1000 / LAY = null while live score strongly favours it
  *   - One runner at LAY = 1.01 while the other side is missing/inverted
@@ -255,6 +328,7 @@ function normalizeWinningStageBook(params = {}) {
     probA = null,
     probB = null,
     prevBook = null,
+    scoreWinningStage = null,
   } = params;
 
   const cleanResult = (shaped = false, shapeReason = null) => ({
@@ -297,6 +371,10 @@ function normalizeWinningStageBook(params = {}) {
 
   // Helper to resolve which runner is the true favourite (A or B)
   const resolveFavSide = () => {
+    // 0. Explicit score-driven winning-stage verdict (e.g. 19.5: 4 off 1 ball -> bowling side fav)
+    if (scoreWinningStage?.active && (scoreWinningStage.favSide === 'A' || scoreWinningStage.favSide === 'B')) {
+      return scoreWinningStage.favSide;
+    }
     // 1. Authoritative live score win probability (handles any inverted/dust quote cleanly)
     const pA = Number(probA);
     const pB = Number(probB);
@@ -323,7 +401,8 @@ function normalizeWinningStageBook(params = {}) {
     return null;
   };
 
-  // Detect broken / impossible / dust-inverted winning-stage books
+  // Detect broken / impossible / dust-inverted OR score-confirmed winning-stage books
+  const scoreConfirmed = Boolean(scoreWinningStage?.active && scoreWinningStage.favSide);
   const bothExtremeBack = aB !== null && bB !== null && aB >= 50 - EPS && bB >= 50 - EPS;
   const impossibleProbSum = aB !== null && bB !== null && (1 / aB + 1 / bB) < 0.25;
   const oneSideLowLay = (aIsCleanFav && !bIsCleanDog) || (bIsCleanFav && !aIsCleanDog);
@@ -339,13 +418,14 @@ function normalizeWinningStageBook(params = {}) {
     return false;
   })();
 
-  if (!bothExtremeBack && !impossibleProbSum && !oneSideLowLay && !oneSideHighBackNoLay && !favInvertedByScore) {
+  if (!scoreConfirmed && !bothExtremeBack && !impossibleProbSum && !oneSideLowLay && !oneSideHighBackNoLay && !favInvertedByScore) {
     return cleanResult(false);
   }
 
   const favSide = resolveFavSide();
   if (!favSide) return cleanResult(false);
 
+  const isImpossible = Boolean(scoreWinningStage?.impossible);
   const applyCanonical = (favIsA, reason) => {
     const rawFavLay = favIsA ? aL : bL;
     const rawFavLayVol = favIsA ? depthLayA : depthLayB;
@@ -353,20 +433,43 @@ function normalizeWinningStageBook(params = {}) {
     const rawDogBack = favIsA ? bB : aB;
     const rawDogBackVol = favIsA ? depthBackB : depthBackA;
     const rawDogBackLadder = favIsA ? teamBLadderBack : teamALadderBack;
+    const rawDogLay = favIsA ? bL : aL;
+    const rawDogLayVol = favIsA ? depthLayB : depthLayA;
+    const rawDogLayLadder = favIsA ? teamBLadderLay : teamALadderLay;
 
-    const favLayPx = rawFavLay !== null && rawFavLay >= 1.01 && rawFavLay <= 1.05 ? rawFavLay : 1.01;
-    const favLayVol = rawFavLay !== null && rawFavLay <= 1.05 ? (rawFavLayVol || '') : '';
+    // Universal BPExch winning-stage favourite lay = 1.01 (keep real volume only when source is already 1.01)
+    const favAlready101 = rawFavLay !== null && Math.abs(rawFavLay - 1.01) < EPS;
+    const favLayPx = scoreConfirmed ? 1.01 : (rawFavLay !== null && rawFavLay >= 1.01 && rawFavLay <= 1.05 ? rawFavLay : 1.01);
+    const favLayVol = favAlready101 ? (rawFavLayVol || '') : '';
     const favLayLadder =
-      rawFavLay !== null && rawFavLay <= 1.05 && Array.isArray(rawFavLayLadder) && rawFavLayLadder.length > 0
+      favAlready101 && Array.isArray(rawFavLayLadder) && rawFavLayLadder.length > 0
         ? rawFavLayLadder.slice(0, 3)
         : [{ price: favLayPx, volume: favLayVol }];
 
-    const dogBackPx = rawDogBack !== null && rawDogBack >= 100 && rawDogBack <= 1000 ? rawDogBack : 1000;
+    // Underdog back: keep real >=100 price & size; otherwise 1000 (impossible) or 100 (still technically live, e.g. 4 off 1)
+    const defaultDogBack = isImpossible || !scoreConfirmed ? 1000 : 100;
+    const dogBackPx = rawDogBack !== null && rawDogBack >= 100 && rawDogBack <= 1000 ? rawDogBack : defaultDogBack;
     const dogBackVol = rawDogBack !== null && rawDogBack >= 100 ? (rawDogBackVol || '') : '';
     const dogBackLadder =
       rawDogBack !== null && rawDogBack >= 100 && Array.isArray(rawDogBackLadder) && rawDogBackLadder.length > 0
         ? rawDogBackLadder.slice(0, 3)
         : [{ price: dogBackPx, volume: dogBackVol }];
+
+    // Underdog lay: keep real >=100 price & size; for score-confirmed non-impossible end-game (e.g. 4 off 1 -> 100/990), set 990
+    let dogLayPx = null;
+    let dogLayVol = '';
+    let dogLayLadder = [];
+    if (rawDogLay !== null && rawDogLay >= 100 && rawDogLay <= 1000 && rawDogLay > dogBackPx) {
+      dogLayPx = rawDogLay;
+      dogLayVol = rawDogLayVol || '';
+      dogLayLadder = Array.isArray(rawDogLayLadder) && rawDogLayLadder.length > 0
+        ? rawDogLayLadder.slice(0, 3)
+        : [{ price: dogLayPx, volume: dogLayVol }];
+    } else if (scoreConfirmed && !isImpossible && dogBackPx < 990) {
+      dogLayPx = 990;
+      dogLayVol = '';
+      dogLayLadder = [{ price: 990, volume: '' }];
+    }
 
     if (favIsA) {
       teamABack = null;
@@ -377,11 +480,11 @@ function normalizeWinningStageBook(params = {}) {
       teamALadderLay = favLayLadder;
 
       teamBBack = dogBackPx;
-      teamBLay = null;
+      teamBLay = dogLayPx;
       depthBackB = dogBackVol;
-      depthLayB = '';
+      depthLayB = dogLayVol;
       teamBLadderBack = dogBackLadder;
-      teamBLadderLay = [];
+      teamBLadderLay = dogLayLadder;
     } else {
       teamBBack = null;
       teamBLay = favLayPx;
@@ -391,24 +494,26 @@ function normalizeWinningStageBook(params = {}) {
       teamBLadderLay = favLayLadder;
 
       teamABack = dogBackPx;
-      teamALay = null;
+      teamALay = dogLayPx;
       depthBackA = dogBackVol;
-      depthLayA = '';
+      depthLayA = dogLayVol;
       teamALadderBack = dogBackLadder;
-      teamALadderLay = [];
+      teamALadderLay = dogLayLadder;
     }
     return cleanResult(true, reason);
   };
 
-  const reason = bothExtremeBack
-    ? 'both_extreme_back'
-    : impossibleProbSum
-      ? 'impossible_prob_sum'
-      : favInvertedByScore
-        ? 'fav_inverted_by_score'
-        : oneSideLowLay
-          ? 'one_sided_low_lay'
-          : 'one_sided_high_back';
+  const reason = scoreConfirmed
+    ? `score_winning_stage:${scoreWinningStage.reason}`
+    : bothExtremeBack
+      ? 'both_extreme_back'
+      : impossibleProbSum
+        ? 'impossible_prob_sum'
+        : favInvertedByScore
+          ? 'fav_inverted_by_score'
+          : oneSideLowLay
+            ? 'one_sided_low_lay'
+            : 'one_sided_high_back';
 
   return applyCanonical(favSide === 'A', reason);
 }
@@ -419,6 +524,7 @@ module.exports = {
   isValidBetfairTick,
   validateRunnerBook,
   validateMatchOddsBook,
+  detectWinningStageFromScore,
   normalizeWinningStageBook,
   deriveBookmaker,
   getBookmakerConfig,
