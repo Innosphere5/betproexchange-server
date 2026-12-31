@@ -352,21 +352,56 @@ const { getEffectiveWalletBalance, isSuperAdminRole } = require('./utils/superAd
 app.use(compression());
 
 // Instant Roanuz v5 Webhook Push receiver (handles raw gzipped binary or plain JSON)
+// Verification probe handlers for Roanuz Console health checks
+app.get('/api/webhooks/roanuz', (req, res) => {
+  res.status(200).json({ ok: true, service: 'roanuz-webhook' });
+});
+app.head('/api/webhooks/roanuz', (req, res) => {
+  res.status(200).end();
+});
+
 app.post('/api/webhooks/roanuz', express.raw({ type: '*/*', limit: '2mb' }), (req, res) => {
+  const configuredSecret = String(process.env.ROANUZ_WEBHOOK_SECRET || '').trim();
+  if (configuredSecret) {
+    const crypto = require('crypto');
+    const provided = String(
+      req.headers['x-roanuz-secret'] ||
+      req.headers['x-webhook-secret'] ||
+      req.headers['rs-webhook-secret'] ||
+      req.query?.secret ||
+      ''
+    ).trim();
+    const a = Buffer.from(configuredSecret);
+    const b = Buffer.from(provided);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(401).json({ ok: false, error: 'Invalid webhook secret' });
+    }
+  }
+
+  // Acknowledge immediately (0ms) so Roanuz never times out or slows push delivery
   res.status(200).json({ ok: true });
-  setImmediate(() => {
+  setImmediate(async () => {
+    const { roanuzScoreService } = require('./services/roanuzScoreService');
+    roanuzScoreService.recordWebhookEvent({ received: true });
     try {
       const { decodeRoanuzPayload, unwrapRoanuzMatchData } = require('./services/roanuzWebsocketService');
-      const { roanuzScoreService } = require('./services/roanuzScoreService');
       const decoded = decodeRoanuzPayload(req.body);
       const matchData = unwrapRoanuzMatchData(decoded);
-      if (matchData && matchData.key) {
-        roanuzScoreService.processMatchSnapshot(matchData, null, 'webhook').catch((err) => {
-          console.warn('[RoanuzWebhook] Processing error:', err.message);
-        });
+      if (!matchData || !matchData.key) {
+        roanuzScoreService.recordWebhookEvent({ ignored: true });
+        return;
       }
+      roanuzScoreService.recordWebhookEvent({ matchKey: matchData.key });
+      // Guard against cold-start webhook arriving before MongoDB finishes connecting
+      if (mongoose.connection.readyState !== 1 && process.env.MONGO_URI) {
+        try {
+          await connectDB();
+        } catch (_) {}
+      }
+      await roanuzScoreService.processMatchSnapshot(matchData, null, 'webhook');
     } catch (err) {
-      console.warn('[RoanuzWebhook] Decode error:', err.message);
+      roanuzScoreService.recordWebhookEvent({ error: err.message });
+      console.warn('[RoanuzWebhook] Processing error:', err.message);
     }
   });
 });

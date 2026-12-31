@@ -154,13 +154,21 @@ async function computeGroupSettlementOutcome({ bets, winningTeam, match, isRefun
  * @param {object} io - Socket.io instance for notifications
  * @param {object} options - Optional context { marketRates, currentRate }
  */
+const inFlightMatchSettlements = new Set();
+
 const settleMatch = async (matchId, winningTeam, io, options = {}) => {
+    const altMatchId = String(matchId).startsWith('id') ? String(matchId).replace(/^id/, '') : ('id' + String(matchId));
+    const matchIdList = [matchId, altMatchId];
+    const lockKey = [String(matchId || '').trim().toLowerCase(), String(altMatchId || '').trim().toLowerCase()].sort()[0];
+    if (!lockKey) return;
+    if (inFlightMatchSettlements.has(lockKey)) {
+        console.log(`[SETTLEMENT] Skipping duplicate concurrent settlement for matchId: ${matchId}`);
+        return;
+    }
+    inFlightMatchSettlements.add(lockKey);
     try {
         console.log(`[SETTLEMENT] Beginning settlement for matchId: ${matchId}`);
         console.log(`[SETTLEMENT] Declared Result/Winner: ${winningTeam}`);
-
-        const altMatchId = String(matchId).startsWith('id') ? String(matchId).replace(/^id/, '') : ('id' + String(matchId));
-        const matchIdList = [matchId, altMatchId];
 
         // 1. Expire any remaining unmatched open bets -> goes to garbage and refund users
         try {
@@ -173,17 +181,35 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
         const match = await Match.findOne({ matchId: { $in: matchIdList } });
 
         // Find all active bets for this match (only match outcome markets: match_odds, bookmaker, tied_match)
-        const activeBets = await Bet.find({
+        const candidateBets = await Bet.find({
             matchId: { $in: matchIdList },
             status: { $in: ['pending', 'MATCHED', 'matched'] },
             marketType: { $in: ['match_odds', 'bookmaker', 'tied_match', null, undefined, ''] }
-        });
+        }).select('_id').lean();
 
-        if (activeBets.length === 0) {
+        if (candidateBets.length === 0) {
             console.log(`[SETTLEMENT] No pending bets found for matchId: ${matchId}`);
             return;
         }
 
+        // Atomically claim each bet into 'settling' so concurrent triggers (Roanuz / cron / manual)
+        // cannot double-credit wallets or double-distribute hierarchy shares.
+        const claimedBets = [];
+        for (const candidate of candidateBets) {
+            const claimed = await Bet.findOneAndUpdate(
+                { _id: candidate._id, status: { $in: ['pending', 'MATCHED', 'matched'] } },
+                { $set: { status: 'settling' } },
+                { returnDocument: 'after' }
+            );
+            if (claimed) claimedBets.push(claimed);
+        }
+
+        if (claimedBets.length === 0) {
+            console.log(`[SETTLEMENT] All pending bets for matchId ${matchId} were already claimed by another settlement worker.`);
+            return;
+        }
+
+        const activeBets = claimedBets;
         const normWinning = String(winningTeam || '').trim().toLowerCase();
         const isRefund = ['refund', 'void'].includes(normWinning) || (normWinning === 'tie' && !activeBets.some(b => b.marketType === 'tied_match'));
         const settledForArchive = [];
@@ -191,7 +217,6 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
         // Group active bets by userId + exposureGroup so zero-balance & hedged books settle accurately as a net position
         const groupedBets = new Map();
         for (const bet of activeBets) {
-            if (!['pending', 'MATCHED', 'matched'].includes(bet.status)) continue;
             const grp = bet.exposureGroup || getExposureGroup(bet.matchId, bet.marketType, bet.runner, match);
             const key = `${bet.userId}::${grp}`;
             if (!groupedBets.has(key)) groupedBets.set(key, []);
@@ -200,6 +225,8 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
 
         for (const [, userGroupBets] of groupedBets.entries()) {
             const firstBet = userGroupBets[0];
+            let walletCredited = false;
+            try {
             const settlement = await computeGroupSettlementOutcome({
                 bets: userGroupBets,
                 winningTeam,
@@ -217,6 +244,7 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
                     { $inc: { walletBalance: settlement.walletCredit } },
                     { returnDocument: 'after' }
                 );
+                walletCredited = true;
             } else {
                 updatedUser = await User.findOne({ username: firstBet.userId });
             }
@@ -277,6 +305,16 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
                     });
                 }
             }
+            } catch (groupErr) {
+                console.error(`[SETTLEMENT GROUP ERROR] User: ${firstBet.userId} | matchId: ${matchId}:`, groupErr);
+                if (!walletCredited) {
+                    const betIds = userGroupBets.map(b => b._id);
+                    await Bet.updateMany(
+                        { _id: { $in: betIds }, status: 'settling' },
+                        { $set: { status: 'MATCHED' } }
+                    ).catch(() => {});
+                }
+            }
         }
 
         console.log(`[SETTLEMENT] Finished resolving ${activeBets.length} bets (${groupedBets.size} net market group(s)) for matchId: ${matchId}`);
@@ -310,6 +348,8 @@ const settleMatch = async (matchId, winningTeam, io, options = {}) => {
         } catch (rErr) {}
     } catch (error) {
         console.error(`[SETTLEMENT ERROR] Failed to settle matchId ${matchId}:`, error);
+    } finally {
+        inFlightMatchSettlements.delete(lockKey);
     }
 };
 

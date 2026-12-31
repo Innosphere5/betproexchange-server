@@ -155,6 +155,12 @@ class RoanuzWebsocketService {
     this.client = deps.roanuzClient || roanuzClient;
 
     this.enabled = process.env.ROANUZ_WS_ENABLED !== 'false';
+    this.webhookEnabled = deps.webhookEnabled !== undefined
+      ? Boolean(deps.webhookEnabled)
+      : process.env.ROANUZ_WEBHOOK_SUBSCRIBE !== 'false';
+    this.updatesSubscribeEnabled = deps.updatesSubscribeEnabled !== undefined
+      ? Boolean(deps.updatesSubscribeEnabled)
+      : process.env.ROANUZ_UPDATES_SUBSCRIBE !== 'false';
     this.baseUrl = String(
       deps.baseUrl ||
       process.env.ROANUZ_WS_URL ||
@@ -179,9 +185,12 @@ class RoanuzWebsocketService {
     this.pingIntervalMs = 25000;
     this.pendingBinaryEvent = null;
 
-    this.subscribedMatches = new Set();     // desired live matchKeys
-    this.restSubscribedMatches = new Set(); // matchKeys registered via POST /subscribe/
-    this.joinedMatches = new Set();         // matchKeys confirmed by on_match_joined
+    this.subscribedMatches = new Set();           // desired live + pre-toss matchKeys
+    this.restSubscribedMatches = new Set();       // matchKeys registered via POST /subscribe/ (web_socket)
+    this.webhookSubscribedMatches = new Set();    // matchKeys registered via POST /subscribe/ (web_hook)
+    this.webhookUpdatesSubscribedMatches = new Set(); // matchKeys registered via POST /updates-subscribe/ (web_hook)
+    this.joinedMatches = new Set();               // matchKeys confirmed by on_match_joined
+    this.lastWebhookSubscribeError = null;
     this.lastUpdateByMatch = new Map();     // matchKey -> timestampMs
     this.lastUpdateAt = 0;
     this.lastError = null;
@@ -528,39 +537,98 @@ class RoanuzWebsocketService {
     }
   }
 
-  /**
-   * Synchronize the desired live match subscriptions with the WebSocket server.
-   */
-  syncSubscriptions(matchKeys = []) {
-    if (!this.enabled) return;
-    const nextSet = new Set(matchKeys.filter(Boolean).map((k) => String(k)));
+  async ensureWebhookSubscribe(matchKey) {
+    if (!this.webhookEnabled || !matchKey) return false;
+    const key = String(matchKey);
+    let ok = false;
 
-    // Remove finished matches from tracking
-    for (const prevKey of Array.from(this.subscribedMatches)) {
-      if (!nextSet.has(prevKey)) {
-        this.subscribedMatches.delete(prevKey);
-        this.joinedMatches.delete(prevKey);
-        this.restSubscribedMatches.delete(prevKey);
+    if (!this.webhookSubscribedMatches.has(key) && typeof this.client?.subscribeMatch === 'function') {
+      try {
+        await this.client.subscribeMatch(key, 'web_hook');
+        this.webhookSubscribedMatches.add(key);
+        this.lastWebhookSubscribeError = null;
+        console.log(`[RoanuzPush] 🔔 Subscribed webhook push for match: ${key}`);
+        ok = true;
+      } catch (err) {
+        this.lastWebhookSubscribeError = err.message;
+        console.warn(`[RoanuzPush] ⚠️ REST subscribe(${key}, web_hook) note: ${err.message}`);
+      }
+    } else if (this.webhookSubscribedMatches.has(key)) {
+      ok = true;
+    }
+
+    if (
+      this.updatesSubscribeEnabled &&
+      !this.webhookUpdatesSubscribedMatches.has(key) &&
+      typeof this.client?.subscribeMatchUpdates === 'function'
+    ) {
+      try {
+        await this.client.subscribeMatchUpdates(key, 'web_hook');
+        this.webhookUpdatesSubscribedMatches.add(key);
+      } catch (_) {
+        // Optional higher-tier endpoint; silently ignore if not enabled on plan
       }
     }
 
-    // Add newly live matches and join their WS rooms
+    return ok;
+  }
+
+  async unsubscribeFinishedMatch(matchKey) {
+    if (!matchKey) return false;
+    const key = String(matchKey);
+    const wasWebhookSub = this.webhookSubscribedMatches.has(key);
+    this.subscribedMatches.delete(key);
+    this.joinedMatches.delete(key);
+    this.restSubscribedMatches.delete(key);
+    this.webhookSubscribedMatches.delete(key);
+    this.webhookUpdatesSubscribedMatches.delete(key);
+
+    if (wasWebhookSub && typeof this.client?.unsubscribeMatch === 'function') {
+      try {
+        await this.client.unsubscribeMatch(key, 'web_hook');
+        console.log(`[RoanuzPush] 🔕 Unsubscribed completed match webhook: ${key}`);
+        return true;
+      } catch (err) {
+        console.warn(`[RoanuzPush] ⚠️ Unsubscribe(${key}, web_hook) note: ${err.message}`);
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Synchronize the desired live + pre-toss match subscriptions with BOTH:
+   *  - Roanuz Webhook Push (`POST /match/{key}/subscribe/` with `method: 'web_hook'`) — primary lowest-latency
+   *  - Roanuz WebSocket Push (`connect_to_match`) — instant backup stream
+   */
+  syncSubscriptions(matchKeys = []) {
+    if (!this.enabled && !this.webhookEnabled) return;
+    const nextSet = new Set(matchKeys.filter(Boolean).map((k) => String(k)));
+
+    // Remove finished matches from tracking & cleanly unsubscribe webhooks
+    for (const prevKey of Array.from(this.subscribedMatches)) {
+      if (!nextSet.has(prevKey)) {
+        this.unsubscribeFinishedMatch(prevKey).catch(() => {});
+      }
+    }
+
+    // Add newly live / pre-toss matches: trigger webhook push independently of WS state
     let added = false;
     for (const key of nextSet) {
+      if (this.webhookEnabled && !this.webhookSubscribedMatches.has(key)) {
+        this.ensureWebhookSubscribe(key).catch(() => {});
+      }
       if (!this.subscribedMatches.has(key)) {
         this.subscribedMatches.add(key);
         added = true;
-        if (this.connected && this.namespaceConnected) {
+        if (this.enabled && this.connected && this.namespaceConnected) {
           this._joinMatchRoom(key).catch(() => {});
         }
-      } else if (this.connected && this.namespaceConnected && !this.joinedMatches.has(key)) {
+      } else if (this.enabled && this.connected && this.namespaceConnected && !this.joinedMatches.has(key)) {
         this._joinMatchRoom(key).catch(() => {});
       }
     }
 
-    if (nextSet.size > 0 && !this.connected && !this.connecting) {
-      this.start();
-    } else if (added && !this.connected && !this.connecting) {
+    if (this.enabled && (nextSet.size > 0 || added) && !this.connected && !this.connecting) {
       this.start();
     }
   }
@@ -583,6 +651,10 @@ class RoanuzWebsocketService {
       eioVersion: this.activeEioVersion,
       subscribedCount: this.subscribedMatches.size,
       joinedCount: this.joinedMatches.size,
+      webhookSubscribeEnabled: this.webhookEnabled,
+      webhookSubscribedCount: this.webhookSubscribedMatches.size,
+      webhookSubscribedMatches: Array.from(this.webhookSubscribedMatches),
+      lastWebhookSubscribeError: this.lastWebhookSubscribeError,
       subscribedMatches: Array.from(this.subscribedMatches),
       joinedMatches: Array.from(this.joinedMatches),
       updateCount: this.updateCount,

@@ -16,9 +16,10 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
   let allUsersInDb = Array.isArray(preloaded?.allUsersInDb) ? preloaded.allUsersInDb : null;
   let uniqueUsersInDb = Array.isArray(preloaded?.uniqueUsersInDb) ? preloaded.uniqueUsersInDb : null;
 
+  const VIRTUAL_ACCOUNTS = new Set(['cash', 'BOOK', 'PLATFORM', 'PLATFORM FEE']);
   if (!allUsersInDb) {
     const uniqueBettorNames = [...new Set(txs.map(tx => tx.bettor).filter(Boolean))];
-    const uniqueUsernamesFromTxs = [...new Set(txs.map(tx => tx.downline || tx.bettor).filter(Boolean))];
+    const uniqueUsernamesFromTxs = [...new Set(txs.map(tx => tx.downline || tx.bettor).filter(n => n && !VIRTUAL_ACCOUNTS.has(n)))];
     const allUsernamesToLoad = [...new Set([...uniqueBettorNames, ...uniqueUsernamesFromTxs, currentUser.username])];
 
     uniqueUsersInDb = await User.find({ username: { $in: allUsernamesToLoad } }).select(USER_PROJECTION).lean();
@@ -35,7 +36,7 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
     const loadedNames = new Set(allUsersInDb.map((u) => u?.username).filter(Boolean));
     loadedNames.add(currentUser.username);
     const missingNames = [...new Set(
-      txs.map(tx => tx.downline || tx.bettor).filter(n => n && !loadedNames.has(n))
+      txs.map(tx => tx.downline || tx.bettor).filter(n => n && !VIRTUAL_ACCOUNTS.has(n) && !loadedNames.has(n))
     )];
     uniqueUsersInDb = missingNames.length > 0
       ? await User.find({ username: { $in: missingNames } }).select(USER_PROJECTION).lean()
@@ -115,7 +116,7 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
   const bookShare = Math.max(0, 100 - saShareTotal);
 
   const masterShare = currentUser.share || 0;
-  const superAdminEffectiveShare = Math.max(0, saShareTotal - parentShare - masterShare);
+  const superAdminEffectiveShare = Math.max(0, saShareTotal - Math.max(parentShare, grandParentShare, masterShare));
 
   let masterInfo = {
     masterName: currentUser.username,
@@ -139,9 +140,10 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
 
   const bettorSummary = {};
   const settlementSummary = {};
+  const actualPlatformFeeByBettor = {};
 
   function getRollupAccountForViewer(targetUsername, currentUser, userMap) {
-    if (!targetUsername || targetUsername === 'cash' || targetUsername === 'BOOK') {
+    if (!targetUsername || targetUsername === 'cash' || targetUsername === 'BOOK' || targetUsername === 'PLATFORM FEE') {
       return targetUsername;
     }
     const u = userMap[targetUsername];
@@ -188,7 +190,7 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
 
   txs.forEach(tx => {
     if (!isDailyReport) {
-      const cashSettlementTypes = ['CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'LOAD_BALANCE', 'WITHDRAW'];
+      const cashSettlementTypes = ['CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'LOAD_BALANCE', 'WITHDRAW', 'SETTLEMENT'];
       if (cashSettlementTypes.includes(tx.type)) {
         if (tx.userId === currentUser.username) {
           let rawSourceName = tx.downline;
@@ -200,7 +202,9 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
           const sourceName = getRollupAccountForViewer(rawSourceName, currentUser, userMap);
           if (sourceName === currentUser.username) return;
 
-          const txAmount = tx.amount;
+          // S-button SETTLEMENT uses opposite sign to CASH_DEPOSIT/CASH_WITHDRAWAL:
+          // settling a positive (GREEN) balance creates a +tx.amount record that must reduce GREEN toward 0.
+          const txAmount = tx.type === 'SETTLEMENT' ? -(tx.amount || 0) : (tx.amount || 0);
           if (!settlementSummary[sourceName]) {
             settlementSummary[sourceName] = { green: 0, red: 0 };
           }
@@ -221,6 +225,11 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
     }
 
     const bettorName = tx.bettor;
+    if (tx.type === 'PLATFORM_COMMISSION' && bettorName) {
+      actualPlatformFeeByBettor[bettorName] = (actualPlatformFeeByBettor[bettorName] || 0) + (Number(tx.amount) || 0);
+      return;
+    }
+
     const bettorUser = userMap[bettorName];
     if (!bettorUser) return;
 
@@ -243,7 +252,8 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
     }
     if (!bettorSummary[bettorName]) {
       bettorSummary[bettorName] = { 
-        total: 0, 
+        total: 0,
+        perTxPlatformFee: 0,
         breakdown: { 
           cricket: { wins: 0, losses: 0, net: 0 }, 
           casino: { wins: 0, losses: 0, net: 0 },
@@ -252,6 +262,10 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
       };
     }
     bettorSummary[bettorName].total += bettorNetForTx;
+    // Match hierarchyService.js: 1.5% platform fee is charged per losing bettor transaction (house profit)
+    if (bettorNetForTx < 0) {
+      bettorSummary[bettorName].perTxPlatformFee += Math.round(Math.abs(bettorNetForTx) * PLATFORM_FEE_RATE * 100) / 100;
+    }
     
     const category = tx.category === 'casino' ? 'casino' : 'cricket';
     bettorSummary[bettorName].breakdown[category].net += bettorNetForTx;
@@ -298,14 +312,15 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
   }
 
   for (const [bName, bData] of Object.entries(bettorSummary)) {
-    const bNet = bData.total;
+    const bNet = Math.round(bData.total * 100) / 100;
     const bBreakdown = bData.breakdown;
-    if (bNet === 0) continue;
+    const hasActualFeeTx = Object.prototype.hasOwnProperty.call(actualPlatformFeeByBettor, bName);
+    const bettorPlatformFee = Math.round((hasActualFeeTx ? actualPlatformFeeByBettor[bName] : (bData.perTxPlatformFee || 0)) * 100) / 100;
+    if (bNet === 0 && bettorPlatformFee === 0) continue;
 
-    // 1.5% Platform fee accumulated only on profit (when bettor loses, house makes profit)
-    if (bNet < 0) {
-      const houseProfit = Math.abs(bNet);
-      totalPlatformFee += Math.round(houseProfit * PLATFORM_FEE_RATE * 100) / 100;
+    // 1.5% Platform fee summed per losing bettor transaction (never cancelled by unrelated winning bets)
+    if (bettorPlatformFee > 0) {
+      totalPlatformFee = Math.round((totalPlatformFee + bettorPlatformFee) * 100) / 100;
     }
     
     const bUser = userMap[bName];
@@ -360,76 +375,96 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
       bookNetShare = 0;
     }
 
-    const mPortion    = Math.abs(bNet) * (mNetShare / 100);
-    const smPortion   = Math.abs(bNet) * (smNetShare / 100);
-    const aPortion    = Math.abs(bNet) * (aNetShare / 100);
-    const saPortion   = Math.abs(bNet) * (saNetShare / 100);
-    const bookPortion = Math.abs(bNet) * (bookNetShare / 100);
+    // Exact hierarchy pool after deducting the 1.5% platform fee on house profits:
+    // houseNet = -bNet. houseDist = houseNet - bettorPlatformFee.
+    // Positive houseDist => house earned profit (parents on GREEN). Negative => house lost (parents on RED).
+    const houseNet = -bNet;
+    const houseDist = Math.round((houseNet - bettorPlatformFee) * 100) / 100;
+    const distAbs = Math.abs(houseDist);
+
+    const round2 = (v) => Math.round((v + Number.EPSILON) * 100) / 100;
+    const mPortion    = round2(distAbs * (mNetShare / 100));
+    const smPortion   = round2(distAbs * (smNetShare / 100));
+    const aPortion    = round2(distAbs * (aNetShare / 100));
+    let saPortion     = round2(distAbs * (saNetShare / 100));
+    let bookPortion   = round2(distAbs * (bookNetShare / 100));
+
+    // Absorb any 1-paisa rounding residue on the top-most active house bucket so double-entry totals
+    // always satisfy totalGreen === totalRed to the exact paisa.
+    const portionSum = round2(mPortion + smPortion + aPortion + saPortion + bookPortion);
+    const residue = round2(distAbs - portionSum);
+    if (residue !== 0) {
+      if (bookNetShare > 0) bookPortion = round2(bookPortion + residue);
+      else saPortion = round2(saPortion + residue);
+    }
 
     const bettorSide = bNet > 0 ? 'green' : 'red';
-    const otherSide = bNet > 0 ? 'red' : 'green';
+    const distSide = houseDist >= 0 ? 'green' : 'red';
     const amountAbs = Math.abs(bNet);
 
     if (currentUser.role === 'master') {
-      const parentPortion = Math.abs(bNet) - mPortion;
-      addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
-      if (mPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, mPortion, 'master');
-      if (parentPortion > 0) addEntry(otherSide, parentName, parentName, parentPortion, parentRole);
+      const parentPortion = round2(distAbs - mPortion);
+      if (amountAbs > 0) addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
+      if (mPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, mPortion, 'master');
+      if (parentPortion > 0) addEntry(distSide, parentName, parentName, parentPortion, parentRole);
+      if (bettorPlatformFee > 0) addEntry('green', 'PLATFORM FEE', 'PLATFORM FEE', bettorPlatformFee, 'platform_fee');
       
-      netAmount += bNet > 0 ? -mPortion : mPortion;
+      netAmount += houseDist >= 0 ? mPortion : -mPortion;
       
     } else if (currentUser.role === 'supermaster') {
       const upstreamPortion = aPortion + saPortion + bookPortion;
       if (!isDailyReport) {
         if (mUser && mUser.username !== currentUser.username) {
-          const masterObligation = smPortion + upstreamPortion;
-          addEntry(bettorSide, mUser.username, mUser.username, masterObligation, 'master');
-          if (smPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, smPortion, 'supermaster');
-          if (upstreamPortion > 0) addEntry(otherSide, parentName, parentName, upstreamPortion, parentRole);
+          const masterNet = Math.round((bNet + (houseDist >= 0 ? mPortion : -mPortion)) * 100) / 100;
+          if (masterNet !== 0) addEntry(masterNet > 0 ? 'green' : 'red', mUser.username, mUser.username, Math.abs(masterNet), 'master');
+          if (smPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, smPortion, 'supermaster');
+          if (upstreamPortion > 0) addEntry(distSide, parentName, parentName, upstreamPortion, parentRole);
         } else {
-          addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
-          if (smPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, smPortion, 'supermaster');
-          if (upstreamPortion > 0) addEntry(otherSide, parentName, parentName, upstreamPortion, parentRole);
+          if (amountAbs > 0) addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
+          if (smPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, smPortion, 'supermaster');
+          if (upstreamPortion > 0) addEntry(distSide, parentName, parentName, upstreamPortion, parentRole);
         }
       } else {
-        addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
+        if (amountAbs > 0) addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
         const masterName = mUser ? mUser.username : 'Unknown Master';
-        if (mPortion > 0) addEntry(otherSide, masterName, masterName, mPortion, 'master');
-        if (smPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, smPortion, 'supermaster');
-        if (upstreamPortion > 0) addEntry(otherSide, parentName, parentName, upstreamPortion, parentRole);
+        if (mPortion > 0) addEntry(distSide, masterName, masterName, mPortion, 'master');
+        if (smPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, smPortion, 'supermaster');
+        if (upstreamPortion > 0) addEntry(distSide, parentName, parentName, upstreamPortion, parentRole);
       }
+      if (bettorPlatformFee > 0) addEntry('green', 'PLATFORM FEE', 'PLATFORM FEE', bettorPlatformFee, 'platform_fee');
 
-      netAmount += bNet > 0 ? -smPortion : smPortion;
+      netAmount += houseDist >= 0 ? smPortion : -smPortion;
 
     } else if (currentUser.role === 'admin') {
       const adminParentPortion = saPortion + bookPortion;
       if (!isDailyReport) {
         if (smUser && smUser.username !== currentUser.username) {
-          const downlineObligation = aPortion + adminParentPortion;
-          addEntry(bettorSide, smUser.username, smUser.username, downlineObligation, 'supermaster');
-          if (aPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, aPortion, 'admin');
-          if (adminParentPortion > 0) addEntry(otherSide, parentName, parentName, adminParentPortion, 'superadmin');
+          const smDownlineNet = Math.round((bNet + (houseDist >= 0 ? (mPortion + smPortion) : -(mPortion + smPortion))) * 100) / 100;
+          if (smDownlineNet !== 0) addEntry(smDownlineNet > 0 ? 'green' : 'red', smUser.username, smUser.username, Math.abs(smDownlineNet), 'supermaster');
+          if (aPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, aPortion, 'admin');
+          if (adminParentPortion > 0) addEntry(distSide, parentName, parentName, adminParentPortion, 'superadmin');
         } else if (mUser && mUser.username !== currentUser.username) {
-          const masterObligation = aPortion + adminParentPortion;
-          addEntry(bettorSide, mUser.username, mUser.username, masterObligation, 'master');
-          if (aPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, aPortion, 'admin');
-          if (adminParentPortion > 0) addEntry(otherSide, parentName, parentName, adminParentPortion, 'superadmin');
+          const masterNet = Math.round((bNet + (houseDist >= 0 ? mPortion : -mPortion)) * 100) / 100;
+          if (masterNet !== 0) addEntry(masterNet > 0 ? 'green' : 'red', mUser.username, mUser.username, Math.abs(masterNet), 'master');
+          if (aPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, aPortion, 'admin');
+          if (adminParentPortion > 0) addEntry(distSide, parentName, parentName, adminParentPortion, 'superadmin');
         } else {
-          addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
-          if (aPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, aPortion, 'admin');
-          if (adminParentPortion > 0) addEntry(otherSide, parentName, parentName, adminParentPortion, 'superadmin');
+          if (amountAbs > 0) addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
+          if (aPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, aPortion, 'admin');
+          if (adminParentPortion > 0) addEntry(distSide, parentName, parentName, adminParentPortion, 'superadmin');
         }
       } else {
-        addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
+        if (amountAbs > 0) addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
         const masterName = mUser ? mUser.username : 'Unknown Master';
         const superMasterName = smUser ? smUser.username : null;
-        if (mPortion > 0) addEntry(otherSide, masterName, masterName, mPortion, 'master');
-        if (smPortion > 0 && superMasterName) addEntry(otherSide, superMasterName, superMasterName, smPortion, 'supermaster');
-        if (aPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, aPortion, 'admin');
-        if (adminParentPortion > 0) addEntry(otherSide, parentName, parentName, adminParentPortion, 'superadmin');
+        if (mPortion > 0) addEntry(distSide, masterName, masterName, mPortion, 'master');
+        if (smPortion > 0 && superMasterName) addEntry(distSide, superMasterName, superMasterName, smPortion, 'supermaster');
+        if (aPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, aPortion, 'admin');
+        if (adminParentPortion > 0) addEntry(distSide, parentName, parentName, adminParentPortion, 'superadmin');
       }
+      if (bettorPlatformFee > 0) addEntry('green', 'PLATFORM FEE', 'PLATFORM FEE', bettorPlatformFee, 'platform_fee');
       
-      netAmount += bNet > 0 ? -aPortion : aPortion;
+      netAmount += houseDist >= 0 ? aPortion : -aPortion;
       
     } else if (currentUser.role === 'superadmin') {
       const masterName = mUser ? mUser.username : 'Unknown Master';
@@ -438,34 +473,35 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
 
       if (!isDailyReport) {
         if (aUser && aUser.username !== currentUser.username) {
-          const upstreamObligation = saPortion + bookPortion;
-          addEntry(bettorSide, aUser.username, aUser.username, upstreamObligation, 'admin');
-          if (saPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
-          if (bookPortion > 0) addEntry(otherSide, 'BOOK', 'BOOK', bookPortion, 'book');
+          const adminDownlineNet = Math.round((bNet + (houseDist >= 0 ? (mPortion + smPortion + aPortion) : -(mPortion + smPortion + aPortion))) * 100) / 100;
+          if (adminDownlineNet !== 0) addEntry(adminDownlineNet > 0 ? 'green' : 'red', aUser.username, aUser.username, Math.abs(adminDownlineNet), 'admin');
+          if (saPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
+          if (bookPortion > 0) addEntry(distSide, 'BOOK', 'BOOK', bookPortion, 'book');
         } else if (smUser && smUser.username !== currentUser.username) {
-          const upstreamObligation = saPortion + bookPortion;
-          addEntry(bettorSide, smUser.username, smUser.username, upstreamObligation, 'supermaster');
-          if (saPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
-          if (bookPortion > 0) addEntry(otherSide, 'BOOK', 'BOOK', bookPortion, 'book');
+          const smDownlineNet = Math.round((bNet + (houseDist >= 0 ? (mPortion + smPortion) : -(mPortion + smPortion))) * 100) / 100;
+          if (smDownlineNet !== 0) addEntry(smDownlineNet > 0 ? 'green' : 'red', smUser.username, smUser.username, Math.abs(smDownlineNet), 'supermaster');
+          if (saPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
+          if (bookPortion > 0) addEntry(distSide, 'BOOK', 'BOOK', bookPortion, 'book');
         } else if (mUser && mUser.username !== currentUser.username) {
-          const upstreamObligation = saPortion + bookPortion;
-          addEntry(bettorSide, mUser.username, mUser.username, upstreamObligation, 'master');
-          if (saPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
-          if (bookPortion > 0) addEntry(otherSide, 'BOOK', 'BOOK', bookPortion, 'book');
+          const masterNet = Math.round((bNet + (houseDist >= 0 ? mPortion : -mPortion)) * 100) / 100;
+          if (masterNet !== 0) addEntry(masterNet > 0 ? 'green' : 'red', mUser.username, mUser.username, Math.abs(masterNet), 'master');
+          if (saPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
+          if (bookPortion > 0) addEntry(distSide, 'BOOK', 'BOOK', bookPortion, 'book');
         } else {
-          addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
-          if (saPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
-          if (bookPortion > 0) addEntry(otherSide, 'BOOK', 'BOOK', bookPortion, 'book');
+          if (amountAbs > 0) addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
+          if (saPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
+          if (bookPortion > 0) addEntry(distSide, 'BOOK', 'BOOK', bookPortion, 'book');
         }
       } else {
-        addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
-        if (mPortion > 0) addEntry(otherSide, masterName, masterName, mPortion, 'master');
-        if (smPortion > 0 && superMasterName) addEntry(otherSide, superMasterName, superMasterName, smPortion, 'supermaster');
-        if (aPortion > 0) addEntry(otherSide, adminName, adminName, aPortion, 'admin');
-        if (saPortion > 0) addEntry(otherSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
+        if (amountAbs > 0) addEntry(bettorSide, bName, bName, amountAbs, 'user', { breakdown: bBreakdown });
+        if (mPortion > 0) addEntry(distSide, masterName, masterName, mPortion, 'master');
+        if (smPortion > 0 && superMasterName) addEntry(distSide, superMasterName, superMasterName, smPortion, 'supermaster');
+        if (aPortion > 0) addEntry(distSide, adminName, adminName, aPortion, 'admin');
+        if (saPortion > 0) addEntry(distSide, currentUser.username, currentUser.username, saPortion, 'superadmin');
       }
+      if (bettorPlatformFee > 0) addEntry('green', 'PLATFORM FEE', 'PLATFORM FEE', bettorPlatformFee, 'platform_fee');
       
-      netAmount += bNet > 0 ? -saPortion : saPortion;
+      netAmount += houseDist >= 0 ? saPortion : -saPortion;
     }
   }
 
@@ -529,7 +565,7 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
   if (!isDailyReport) {
     allUsersInDb.forEach(u => {
       const isDirectChild = u && u.parentId && u.parentId.toString() === currentUser._id.toString();
-      if (isDirectChild && u.username && u.username !== currentUser.username && u.username !== 'cash' && u.username !== 'BOOK') {
+      if (isDirectChild && u.username && u.username !== currentUser.username && u.username !== 'cash' && u.username !== 'BOOK' && u.username !== 'PLATFORM FEE') {
         allAccountIds.add(u.username);
       }
     });
@@ -588,9 +624,9 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
     } else {
       if (!isDailyReport) {
         const baseEntry = greenEntry || redEntry;
-        if (baseEntry && baseEntry.accountId !== 'BOOK') {
+        if (baseEntry && baseEntry.accountId !== 'BOOK' && baseEntry.accountId !== 'PLATFORM FEE') {
           finalGreen.push({ ...baseEntry, amount: 0 });
-        } else if (id !== 'BOOK' && id !== currentUser.username) {
+        } else if (id !== 'BOOK' && id !== 'PLATFORM FEE' && id !== currentUser.username) {
           const uDoc = userMap[id];
           const uRole = uDoc ? uDoc.role : 'user';
           let parentName = null;

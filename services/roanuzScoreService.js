@@ -49,9 +49,10 @@ function isParsedScoreOlder(incoming, current) {
   return false;
 }
 
-// Track last emitted ballKey & score signature per match so unchanged polls never spam WebSockets
+// Track last emitted ballKey, score signature & toss signature per match so unchanged polls never spam WebSockets
 const lastEmittedBallKeys = new Map();
 const lastEmittedScoreSigs = new Map();
+const lastEmittedTossSigs = new Map();
 
 function buildScoreSignature(parsed) {
   if (!parsed) return '';
@@ -75,6 +76,8 @@ function buildScoreSignature(parsed) {
     parsed.statusText || '',
     parsed.isInningsBreak ? '1' : '0',
     parsed.playStatus || '',
+    parsed.tossWinner || '',
+    parsed.tossDecision || '',
     overSig,
     batSig,
     bowlSig,
@@ -848,6 +851,12 @@ class RoanuzScoreService {
     this.webhookSourceCount = 0;
     this.pollSourceCount = 0;
     this.lastPushSource = null;
+    this.webhookReceivedCount = 0;
+    this.webhookIgnoredCount = 0;
+    this.webhookErrorCount = 0;
+    this.lastWebhookAt = 0;
+    this.lastWebhookKey = null;
+    this.lastWebhookError = null;
     this.wsService.setMatchUpdateHandler((matchData, source) => {
       return this.processMatchSnapshot(matchData, null, source || 'websocket');
     });
@@ -863,6 +872,23 @@ class RoanuzScoreService {
     }
   }
 
+  recordWebhookEvent({ received = false, ignored = false, error = null, matchKey = null } = {}) {
+    if (received) {
+      this.webhookReceivedCount += 1;
+      this.lastWebhookAt = Date.now();
+    }
+    if (ignored) {
+      this.webhookIgnoredCount += 1;
+    }
+    if (error) {
+      this.webhookErrorCount += 1;
+      this.lastWebhookError = String(error);
+    }
+    if (matchKey) {
+      this.lastWebhookKey = String(matchKey);
+    }
+  }
+
   getWebSocketStatus() {
     const ws = this.wsService?.getStatus?.() || null;
     return ws ? {
@@ -872,6 +898,15 @@ class RoanuzScoreService {
         websocket: this.wsSourceCount,
         webhook: this.webhookSourceCount,
         poll: this.pollSourceCount,
+      },
+      webhook: {
+        received: this.webhookReceivedCount,
+        processed: this.webhookSourceCount,
+        ignored: this.webhookIgnoredCount,
+        errors: this.webhookErrorCount,
+        lastWebhookAt: this.lastWebhookAt ? new Date(this.lastWebhookAt).toISOString() : null,
+        lastWebhookKey: this.lastWebhookKey,
+        lastWebhookError: this.lastWebhookError,
       },
     } : null;
   }
@@ -995,8 +1030,18 @@ class RoanuzScoreService {
       const altDbId = String(matchDbId).startsWith('id') ? String(matchDbId).replace(/^id/, '') : ('id' + String(matchDbId));
       const scoreSig = buildScoreSignature(parsed);
       const scoreChanged = lastEmittedScoreSigs.get(String(matchDbId)) !== scoreSig;
+      const tossSig = `${parsed.tossWinner || ''}|${parsed.tossDecision || ''}`;
+      const tossChanged = Boolean(parsed.tossWinner && lastEmittedTossSigs.get(String(matchDbId)) !== tossSig);
       const nowMs = Date.now();
       const isNewDelivery = Boolean(parsed.lastBallKey && lastEmittedBallKeys.get(String(matchDbId)) !== parsed.lastBallKey);
+      const hasTossResult = Boolean(parsed.tossWinner);
+      const needsTossCloseInDb = hasTossResult && (
+        matchInDb?.tossWinner !== parsed.tossWinner ||
+        (parsed.tossDecision && matchInDb?.tossDecision !== parsed.tossDecision) ||
+        matchInDb?.tossMarketStatus !== 'CLOSED' ||
+        matchInDb?.tossBackA !== null ||
+        matchInDb?.tossLayA !== null
+      );
 
       // Update in-memory cache immediately
       this.memoryCache.set(matchDbId, parsed);
@@ -1008,8 +1053,8 @@ class RoanuzScoreService {
         this._triggerBallByBallRefresh(key);
       }
 
-      // ⚡ ZERO-DELAY HOT PATH: Emit Socket.IO score & delivery events BEFORE Redis/DB/Fancy work
-      if (this.io && (scoreChanged || isNewDelivery)) {
+      // ⚡ ZERO-DELAY HOT PATH: Emit Socket.IO score, toss & delivery events BEFORE Redis/DB/Fancy work
+      if (this.io && (scoreChanged || isNewDelivery || tossChanged)) {
         const socketPayload = {
           matchId: matchDbId,
           status: parsed.status,
@@ -1044,12 +1089,13 @@ class RoanuzScoreService {
           lastBallAudioClip: getAudioClipForLabel(parsed.lastBallEvent),
           tossWinner: parsed.tossWinner,
           tossDecision: parsed.tossDecision,
+          ...(hasTossResult ? { tossMarketStatus: 'CLOSED', tossSettled: true } : {}),
           periods: parsed.periods,
           source,
           emittedAt: nowMs
         };
 
-        if (scoreChanged) {
+        if (scoreChanged || tossChanged) {
           lastEmittedScoreSigs.set(String(matchDbId), scoreSig);
           if (lastEmittedScoreSigs.size > 500) {
             const oldest = lastEmittedScoreSigs.keys().next().value;
@@ -1059,6 +1105,33 @@ class RoanuzScoreService {
           this.io.emit('live_score_update', { ...socketPayload, matchId: altDbId });
           if (key !== matchDbId && key !== altDbId) {
             this.io.emit('live_score_update', { ...socketPayload, matchId: key });
+          }
+        }
+
+        // Immediately close Toss Market on UI the instant Roanuz reports toss winner/decision
+        if (tossChanged || needsTossCloseInDb) {
+          lastEmittedTossSigs.set(String(matchDbId), tossSig);
+          if (lastEmittedTossSigs.size > 500) {
+            const oldest = lastEmittedTossSigs.keys().next().value;
+            lastEmittedTossSigs.delete(oldest);
+          }
+          const tossClosedPayload = {
+            tossMarketStatus: 'CLOSED',
+            tossSettled: true,
+            tossWinner: parsed.tossWinner,
+            tossDecision: parsed.tossDecision || null,
+            tossSettledAt: new Date(nowMs).toISOString(),
+            tossBackA: null,
+            tossLayA: null,
+            tossBackB: null,
+            tossLayB: null,
+            tossDepthBackA: '0',
+            tossDepthLayA: '0',
+            tossDepthBackB: '0',
+            tossDepthLayB: '0'
+          };
+          for (const tid of new Set([String(matchDbId), String(altDbId), String(key)])) {
+            this.io.emit('toss_odds_update', { ...tossClosedPayload, matchId: tid });
           }
         }
 
@@ -1177,7 +1250,31 @@ class RoanuzScoreService {
           dbPayload.bookmakerMarketStatus = 'OPEN';
         }
       }
-      if (parsed.tossWinner) dbPayload.tossWinner = parsed.tossWinner;
+      if (parsed.tossWinner) {
+        dbPayload.tossWinner = parsed.tossWinner;
+        dbPayload.tossMarketStatus = 'CLOSED';
+        dbPayload.tossSettled = true;
+        dbPayload.tossBackA = null;
+        dbPayload.tossLayA = null;
+        dbPayload.tossBackB = null;
+        dbPayload.tossLayB = null;
+        dbPayload.tossDepthBackA = '0';
+        dbPayload.tossDepthLayA = '0';
+        dbPayload.tossDepthBackB = '0';
+        dbPayload.tossDepthLayB = '0';
+        if (!matchInDb?.tossSettledAt) {
+          dbPayload.tossSettledAt = new Date();
+        }
+        // Trigger toss bet settlement once when tossWinner transitions from unset to set
+        if (!matchInDb?.tossWinner && !matchInDb?.tossSettled) {
+          try {
+            const { settleToss } = require('./tossOddsEngine');
+            settleToss(matchDbId, parsed.tossWinner, this.io, parsed.tossDecision || null).catch(err => {
+              console.error('[Roanuz] Toss settlement trigger error:', err.message);
+            });
+          } catch (_) {}
+        }
+      }
       if (parsed.tossDecision) dbPayload.tossDecision = parsed.tossDecision;
 
       const parsedRunsA = parseInt(String(parsed.teamA_runs || '0').split('/')[0], 10) || 0;
@@ -1205,6 +1302,9 @@ class RoanuzScoreService {
         settleMatch(matchDbId, parsed.winner || 'VOID', this.io).catch(err => {
           console.error('[Roanuz] Settlement trigger error:', err.message);
         });
+        if (this.wsService && typeof this.wsService.unsubscribeFinishedMatch === 'function') {
+          this.wsService.unsubscribeFinishedMatch(key).catch(() => {});
+        }
       } else if (wasFalselyCompleted) {
         dbPayload.status = 'live';
         dbPayload.winner = null;
@@ -1432,9 +1532,10 @@ class RoanuzScoreService {
         }
         this.cachedActiveMatches = activeMatches;
         this.lastFixturesRefreshAt = Date.now();
-        // Keep Roanuz WebSocket subscribed to every live match automatically
+        // Keep Roanuz Webhook + WebSocket subscribed to every live AND pre-toss match automatically
         if (this.wsService && typeof this.wsService.syncSubscriptions === 'function') {
-          this.wsService.syncSubscriptions(activeMatches.map((m) => m.key));
+          const allPushKeys = [...activeMatches, ...preTossCandidates].map((m) => m.key).filter(Boolean);
+          this.wsService.syncSubscriptions(allPushKeys);
         }
         return { activeMatches, preTossCandidates };
       } finally {
@@ -1494,6 +1595,7 @@ class RoanuzScoreService {
             matchInDb.tossMarketStatus !== 'CLOSED';
 
           if (needsDbUpdate) {
+            const wasUnsettled = !matchInDb.tossWinner && !matchInDb.tossSettled;
             await Match.updateOne(
               { matchId: matchInDb.matchId },
               {
@@ -1501,14 +1603,22 @@ class RoanuzScoreService {
                   tossWinner: parsedPre.tossWinner,
                   tossDecision: parsedPre.tossDecision || null,
                   tossMarketStatus: 'CLOSED',
+                  tossSettled: true,
+                  ...(!matchInDb.tossSettledAt ? { tossSettledAt: new Date() } : {}),
                   tossBackA: null,
                   tossLayA: null,
                   tossBackB: null,
                   tossLayB: null,
+                  tossDepthBackA: '0',
+                  tossDepthLayA: '0',
+                  tossDepthBackB: '0',
+                  tossDepthLayB: '0',
                   lastUpdated: new Date()
                 }
               }
             ).catch(() => { });
+
+            lastEmittedTossSigs.set(String(matchInDb.matchId), `${parsedPre.tossWinner || ''}|${parsedPre.tossDecision || ''}`);
 
             if (this.io) {
               const altId = String(matchInDb.matchId).startsWith('id')
@@ -1518,20 +1628,35 @@ class RoanuzScoreService {
                 this.io.emit('toss_odds_update', {
                   matchId: tid,
                   tossMarketStatus: 'CLOSED',
+                  tossSettled: true,
                   tossWinner: parsedPre.tossWinner,
                   tossDecision: parsedPre.tossDecision || null,
+                  tossSettledAt: new Date().toISOString(),
                   tossBackA: null,
                   tossLayA: null,
                   tossBackB: null,
-                  tossLayB: null
+                  tossLayB: null,
+                  tossDepthBackA: '0',
+                  tossDepthLayA: '0',
+                  tossDepthBackB: '0',
+                  tossDepthLayB: '0'
                 });
                 this.io.emit('live_score_update', {
                   matchId: tid,
                   status: matchInDb.status,
+                  tossMarketStatus: 'CLOSED',
+                  tossSettled: true,
                   tossWinner: parsedPre.tossWinner,
                   tossDecision: parsedPre.tossDecision || null
                 });
               }
+            }
+
+            if (wasUnsettled) {
+              try {
+                const { settleToss } = require('./tossOddsEngine');
+                settleToss(matchInDb.matchId, parsedPre.tossWinner, this.io, parsedPre.tossDecision || null).catch(() => {});
+              } catch (_) {}
             }
           }
         } catch (_) { }

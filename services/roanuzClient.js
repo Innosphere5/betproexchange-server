@@ -295,6 +295,20 @@ class RoanuzClient {
       timeout: 5000,
     });
   }
+
+  /**
+   * Unsubscribe a completed match from Roanuz v5 Push notifications.
+   * @param {string} matchKey
+   * @param {'web_socket'|'web_hook'|'google:firebase'} method
+   */
+  async unsubscribeMatch(matchKey, method = 'web_hook') {
+    if (!matchKey) throw new Error('matchKey is required');
+    return this.request(`match/${matchKey}/unsubscribe/`, {
+      method: 'POST',
+      data: { method },
+      timeout: 5000,
+    });
+  }
 }
 
 module.exports = new RoanuzClient();

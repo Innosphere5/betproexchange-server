@@ -183,3 +183,90 @@ test('Date-filtered Final Sheet skips live Client (P/L) zero override', async ()
   assert.equal(redEntry?.amount, 10000, 'Date-filtered sheet should preserve transaction-scoped balance');
   assert.equal(sheet.totalGreen, sheet.totalRed);
 });
+
+test('Final Sheet reconciles 1.5% platform fee across 4-tier hierarchy with zero wallet drift', async () => {
+  const saId = oid();
+  const aId = oid();
+  const smId = oid();
+  const mId = oid();
+  const bId = oid();
+
+  const superadmin = { _id: saId, username: 'sa', role: 'superadmin', share: 85, parentId: null, status: 'active' };
+  const admin = { _id: aId, username: 'adm', role: 'admin', share: 70, parentId: saId, status: 'active' };
+  const supermaster = { _id: smId, username: 'sm', role: 'supermaster', share: 50, parentId: aId, status: 'active' };
+  const master = { _id: mId, username: 'mst', role: 'master', share: 20, parentId: smId, status: 'active' };
+  const bettor = { _id: bId, username: 'bet1', role: 'user', share: 0, parentId: mId, status: 'active', walletBalance: 9000, credit: 10000 };
+
+  // Bettor lost 1,000 -> 1.5% fee = 15, distributable = 985:
+  // mst 20% = 197, sm 30% = 295.50, adm 20% = 197, sa 15% = 147.75, BOOK 15% = 147.75
+  const txs = [
+    { userId: 'sa', downline: 'PLATFORM', bettor: 'bet1', type: 'PLATFORM_COMMISSION', amount: 15, bettorNet: -1000, category: 'cricket' },
+    { userId: 'sa', downline: 'BOOK', bettor: 'bet1', type: 'BOOK_SHARE', amount: 147.75, bettorNet: -1000, category: 'cricket' },
+    { userId: 'mst', downline: 'bet1', bettor: 'bet1', type: 'COMMISSION_SHARE', amount: 197, bettorNet: -1000, category: 'cricket' },
+    { userId: 'sm', downline: 'mst', bettor: 'bet1', type: 'COMMISSION_SHARE', amount: 295.5, bettorNet: -1000, category: 'cricket' },
+    { userId: 'adm', downline: 'sm', bettor: 'bet1', type: 'COMMISSION_SHARE', amount: 197, bettorNet: -1000, category: 'cricket' },
+    { userId: 'sa', downline: 'adm', bettor: 'bet1', type: 'COMMISSION_SHARE', amount: 147.75, bettorNet: -1000, category: 'cricket' },
+  ];
+
+  const allUsers = [admin, supermaster, master, bettor];
+  const saSheet = await generateFinalSheet(superadmin, txs, false, { allUsersInDb: allUsers });
+  assert.equal(saSheet.platformFee, 15);
+  assert.equal(saSheet.greenEntries.find((e) => e.accountName === 'sa')?.amount, 147.75);
+  assert.equal(saSheet.greenEntries.find((e) => e.accountName === 'BOOK')?.amount, 147.75);
+  assert.equal(saSheet.greenEntries.find((e) => e.accountName === 'PLATFORM FEE')?.amount, 15);
+  // adm owes bettor loss (1000) minus mst+sm+adm shares (197+295.5+197 = 689.5) = 310.50
+  assert.equal(saSheet.redEntries.find((e) => e.accountName === 'adm')?.amount, 310.5);
+  assert.equal(saSheet.totalGreen, saSheet.totalRed);
+
+  const dailySheet = await generateFinalSheet(superadmin, txs, true, { allUsersInDb: allUsers });
+  assert.equal(dailySheet.greenEntries.find((e) => e.accountName === 'mst')?.amount, 197);
+  assert.equal(dailySheet.greenEntries.find((e) => e.accountName === 'sm')?.amount, 295.5);
+  assert.equal(dailySheet.greenEntries.find((e) => e.accountName === 'adm')?.amount, 197);
+  // Daily report collapses BOOK into SA: 147.75 + 147.75 = 295.50
+  assert.equal(dailySheet.greenEntries.find((e) => e.accountName === 'sa')?.amount, 295.5);
+  assert.equal(dailySheet.totalGreen, dailySheet.totalRed);
+});
+
+test('Final Sheet computes platformFee per losing bet even when aggregate bettor net is zero', async () => {
+  const saId = oid();
+  const bId = oid();
+  const superadmin = { _id: saId, username: 'sa', role: 'superadmin', share: 85, parentId: null, status: 'active' };
+  const bettor = { _id: bId, username: 'bzero', role: 'user', share: 0, parentId: saId, status: 'active', walletBalance: 10000, credit: 10000 };
+
+  // Match A: bettor wins 950 net (no fee). Match B: bettor loses 950 (1.5% fee = 14.25).
+  const txs = [
+    { userId: 'sa', downline: 'bzero', bettor: 'bzero', type: 'COMMISSION_SHARE', amount: -807.5, bettorNet: 950, category: 'cricket' },
+    { userId: 'sa', downline: 'bzero', bettor: 'bzero', type: 'COMMISSION_SHARE', amount: 795.39, bettorNet: -950, category: 'cricket' },
+    { userId: 'sa', downline: 'PLATFORM', bettor: 'bzero', type: 'PLATFORM_COMMISSION', amount: 14.25, bettorNet: -950, category: 'cricket' },
+  ];
+
+  const sheet = await generateFinalSheet(superadmin, txs, false, { allUsersInDb: [bettor], isDateFiltered: true });
+  assert.equal(sheet.platformFee, 14.25, 'Platform fee must reflect Match B even though aggregate net is 0');
+  assert.equal(sheet.totalGreen, sheet.totalRed);
+});
+
+test('Final Sheet includes S-button SETTLEMENT transactions and nets balance to zero', async () => {
+  const saId = oid();
+  const admId = oid();
+  const bId = oid();
+  const superadmin = { _id: saId, username: 'sa', role: 'superadmin', share: 85, parentId: null, status: 'active' };
+  const admin = { _id: admId, username: 'adm', role: 'admin', share: 70, parentId: saId, status: 'active', walletBalance: 5000, credit: 0 };
+  const bettor = { _id: bId, username: 'b1', role: 'user', share: 0, parentId: admId, status: 'active', walletBalance: 10950, credit: 10000 };
+
+  // Bettor wins 1000 -> house loses 1000 -> adm downline GREEN = 300 (sa 150 + BOOK 150)
+  // S-button settles +300 for adm -> must clear adm to 0 and move 300 to cash
+  const txs = [
+    { userId: 'adm', downline: 'b1', bettor: 'b1', type: 'COMMISSION_SHARE', amount: -700, bettorNet: 1000, category: 'cricket' },
+    { userId: 'sa', downline: 'adm', bettor: 'b1', type: 'COMMISSION_SHARE', amount: -150, bettorNet: 1000, category: 'cricket' },
+    { userId: 'sa', downline: 'BOOK', bettor: 'b1', type: 'BOOK_SHARE', amount: -150, bettorNet: 1000, category: 'cricket' },
+    { userId: 'sa', downline: 'adm', type: 'SETTLEMENT', amount: 300, category: 'share_settlement', performedBy: 'sa' },
+  ];
+
+  const sheet = await generateFinalSheet(superadmin, txs, false, { allUsersInDb: [admin, bettor] });
+  const admGreen = sheet.greenEntries.find((e) => e.accountName === 'adm');
+  const admRed = sheet.redEntries.find((e) => e.accountName === 'adm');
+  assert.equal(admGreen?.amount, 0, 'S-button settlement must clear adm balance to 0');
+  assert.equal(admRed, undefined, 'adm must not remain on RED side after full settlement');
+  assert.equal(sheet.greenEntries.find((e) => e.accountName === 'cash')?.amount, 300);
+  assert.equal(sheet.totalGreen, sheet.totalRed);
+});

@@ -74,16 +74,17 @@ async function getFinalSheetForUser(viewerUser, isDailyReport = false) {
 
 function extractPlMapFromFinalSheet(finalSheetData) {
   const plMap = {};
+  const excludedAccounts = new Set(['cash', 'BOOK', 'PLATFORM FEE']);
   if (finalSheetData && finalSheetData.greenEntries) {
     finalSheetData.greenEntries.forEach(e => {
-      if (e.accountName && e.accountName !== 'cash' && e.accountName !== 'BOOK') {
+      if (e.accountName && !excludedAccounts.has(e.accountName)) {
         plMap[e.accountName] = (plMap[e.accountName] || 0) + e.amount;
       }
     });
   }
   if (finalSheetData && finalSheetData.redEntries) {
     finalSheetData.redEntries.forEach(e => {
-      if (e.accountName && e.accountName !== 'cash' && e.accountName !== 'BOOK') {
+      if (e.accountName && !excludedAccounts.has(e.accountName)) {
         plMap[e.accountName] = (plMap[e.accountName] || 0) - e.amount;
       }
     });
@@ -812,14 +813,22 @@ router.post('/withdraw-balance', auth, isAuthorized, async (req, res) => {
       }
 
       const updatedTarget = await User.findOneAndUpdate(
-        { _id: target._id },
+        {
+          _id: target._id,
+          $expr: {
+            $gte: [
+              { $add: [{ $ifNull: ['$walletBalance', 0] }, { $max: [0, { $ifNull: ['$credit', 0] }] }] },
+              withdrawAmount
+            ]
+          }
+        },
         { $inc: { walletBalance: -withdrawAmount } },
-        { new: true }
+        { returnDocument: 'after' }
       );
 
       if (!updatedTarget) {
         return res.status(400).json({ 
-          error: `Failed to process cash withdrawal for ${target.username}` 
+          error: `User has insufficient balance or credit to withdraw cash. Available balance: ₹${(target.walletBalance || 0).toLocaleString('en-IN')}, available credit: ₹${availableCredit.toLocaleString('en-IN')}, requested: ₹${withdrawAmount.toLocaleString('en-IN')}` 
         });
       }
 
@@ -830,7 +839,7 @@ router.post('/withdraw-balance', auth, isAuthorized, async (req, res) => {
         const updatedParent = await User.findByIdAndUpdate(
           parent._id,
           { $inc: { walletBalance: withdrawAmount } },
-          { new: true }
+          { returnDocument: 'after' }
         );
         parent.walletBalance = updatedParent.walletBalance;
       }
@@ -838,8 +847,6 @@ router.post('/withdraw-balance', auth, isAuthorized, async (req, res) => {
       target.credit = updatedTarget.credit;
       target.walletBalance = updatedTarget.walletBalance;
     }
-
-    await target.save();
 
     // Create Transaction Record for target
     const newTransaction = new Transaction({
@@ -969,47 +976,66 @@ router.post('/settle-account', auth, isAuthorized, async (req, res) => {
     const desc = description && description.trim() !== '' ? description.trim() : 'P/L to Cash transfer';
     const isAgent = (target.role !== 'user');
 
-    // Double entry transactions:
-    // Target user transaction
-    const targetTx = new Transaction({
-      userId: target.username,
-      amount: isTargetCredit ? settleAmount : -settleAmount,
-      type: 'SETTLEMENT',
-      category: isAgent ? 'share_settlement' : 'wallet',
-      description: desc,
-      downline: directParent.username,
-      performedBy: parent.username
-    });
-    await targetTx.save();
-
-    // Direct Parent user transaction for ledger and final sheet
-    const parentTx = new Transaction({
-      userId: directParent.username,
-      amount: isTargetCredit ? settleAmount : -settleAmount,
-      type: 'SETTLEMENT',
-      category: isAgent ? 'share_settlement' : 'wallet',
-      description: desc,
-      downline: target.username,
-      performedBy: parent.username
-    });
-    await parentTx.save();
-
-    // Update wallet balances atomically in MongoDB (transfer settled P/L amount between target and parent)
+    // Double entry transactions + atomic wallet transfers (use MongoDB session when supported)
     const targetWalletInc = isTargetCredit ? settleAmount : -settleAmount;
     const parentWalletInc = isTargetCredit ? -settleAmount : settleAmount;
 
-    const updatedTarget = await User.findByIdAndUpdate(
-      target._id,
-      { $inc: { walletBalance: targetWalletInc } },
-      { new: true }
-    );
-    const updatedParent = isSuperAdminRole(directParent)
-      ? null
-      : await User.findByIdAndUpdate(
-          directParent._id,
-          { $inc: { walletBalance: parentWalletInc } },
-          { new: true }
-        );
+    let updatedTarget = null;
+    let updatedParent = null;
+
+    const applySettlementWrites = async (session = null) => {
+      const opts = session ? { session } : {};
+      const targetTx = new Transaction({
+        userId: target.username,
+        amount: targetWalletInc,
+        type: 'SETTLEMENT',
+        category: isAgent ? 'share_settlement' : 'wallet',
+        description: desc,
+        downline: directParent.username,
+        performedBy: parent.username
+      });
+      await targetTx.save(opts);
+
+      const parentTx = new Transaction({
+        userId: directParent.username,
+        amount: targetWalletInc,
+        type: 'SETTLEMENT',
+        category: isAgent ? 'share_settlement' : 'wallet',
+        description: desc,
+        downline: target.username,
+        performedBy: parent.username
+      });
+      await parentTx.save(opts);
+
+      updatedTarget = await User.findByIdAndUpdate(
+        target._id,
+        { $inc: { walletBalance: targetWalletInc } },
+        { returnDocument: 'after', ...opts }
+      );
+      updatedParent = isSuperAdminRole(directParent)
+        ? null
+        : await User.findByIdAndUpdate(
+            directParent._id,
+            { $inc: { walletBalance: parentWalletInc } },
+            { returnDocument: 'after', ...opts }
+          );
+    };
+
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        await applySettlementWrites(session);
+      });
+    } catch (txErr) {
+      const msg = String(txErr?.message || '');
+      if (msg.includes('Transaction numbers are only allowed on a replica set') || msg.includes('standalone')) {
+        await applySettlementWrites(null);
+      } else {
+        throw txErr;
+      }
+    } finally {
+      await session.endSession().catch(() => {});
+    }
 
     await Promise.all([
       redisCache.invalidateDownlineCache(directParent._id),
@@ -2055,12 +2081,15 @@ router.get('/commission-report', auth, isAuthorized, async (req, res) => {
       type: 'COMMISSION_SHARE' 
     }).sort({ createdAt: -1 }).lean();
 
-    // Group by source (optional, but useful for the UI)
+    // Group by source bettor (prefer stored tx.bettor; fallback to legacy description parsing)
     const groupedCommissions = {};
     commissions.forEach(c => {
-      // Extract bettor name from description "Commission from username (X% share)"
-      const match = c.description.match(/from (.*?) \(/);
-      const bettorName = match ? match[1] : 'Unknown';
+      let bettorName = (c.bettor && String(c.bettor).trim()) ? String(c.bettor).trim() : null;
+      if (!bettorName && c.description) {
+        const match = c.description.match(/from (.*?) \(/);
+        bettorName = match ? match[1] : null;
+      }
+      if (!bettorName) bettorName = 'Unknown';
       
       if (!groupedCommissions[bettorName]) {
         groupedCommissions[bettorName] = 0;
@@ -2125,7 +2154,7 @@ router.get('/daily-report-details', auth, isAuthorized, async (req, res) => {
     const { start, end } = parseReportDates(req);
 
     const query = {
-      userId: req.user.userId,
+      userId: currentUser.username,
       type: { $in: ['COMMISSION_SHARE', 'PLATFORM_COMMISSION', 'BOOK_SHARE'] },
       createdAt: { $gte: start, $lte: end }
     };
@@ -2142,39 +2171,21 @@ router.get('/daily-report-details', auth, isAuthorized, async (req, res) => {
 
     const txs = await Transaction.find(query).sort({ createdAt: -1 }).lean();
 
-    // Build userMap so we can compute each bettor's actual net P/L
-    const userMap = await buildUserMap(txs, req.user.userId);
-    const viewerRole = req.user.role;
+    // Build userMap so we can compute each bettor's actual net P/L across full hierarchy depth (including supermaster)
+    const userMap = await buildUserMap(txs, currentUser.username);
+    const viewerRole = currentUser.role;
 
-    // Attach bettorNet to each transaction:
-    //   bettorNet = -(tx.amount / (sharePercent / 100))
-    //   Negative bettorNet → bettor lost money
-    //   Positive bettorNet → bettor won money
     const enriched = [];
     for (const tx of txs) {
       if (viewerRole === 'superadmin' && tx.type === 'BOOK_SHARE') {
         const bettorUser = userMap[tx.bettor];
         if (bettorUser) {
-          let mUser = null, aUser = null;
-          let temp = bettorUser;
-          while (temp && temp.parentId) {
-            let p = userMap[temp.parentId.toString()];
-            if (!p) break;
-            if (p.role === 'master') mUser = p;
-            else if (p.role === 'admin') aUser = p;
-            temp = p;
-          }
-          const mShare = mUser ? (mUser.share || 0) : 0;
-          const aShare = aUser ? (aUser.share || 0) : 0;
-          // Find the superadmin in the hierarchy for dynamic share
-          let saUser = temp; while (saUser && saUser.role !== 'superadmin' && saUser.parentId) { saUser = userMap[saUser.parentId.toString()] || null; }
-          const saTotal = (saUser && saUser.role === 'superadmin') ? (saUser.share ?? 85) : 85;
-          const saShare = Math.max(0, saTotal - aShare - mShare);
+          const saShare = getViewerNetShare(currentUser, bettorUser, userMap);
           if (saShare > 0) continue;
         }
       }
 
-      const bettorNet = computeBettorNet(tx, userMap, viewerRole);
+      const bettorNet = computeBettorNet(tx, userMap, viewerRole, currentUser);
       enriched.push({
         ...tx,
         bettorNet: Math.round(bettorNet * 100) / 100
@@ -2226,51 +2237,62 @@ function parseReportDates(req) {
 
 async function buildUserMap(txs, currentUserId) {
   const uniqueBettorNames = [...new Set(txs.map(tx => tx.bettor).filter(Boolean))];
-  const uniqueUsers = await User.find({ username: { $in: [...uniqueBettorNames, currentUserId] } }).lean();
-  const parentIds = uniqueUsers.map(u => u.parentId).filter(Boolean);
-  const parents = await User.find({ _id: { $in: parentIds } }).lean();
-  const grandParentIds = parents.map(p => p.parentId).filter(Boolean);
-  const grandParents = await User.find({ _id: { $in: grandParentIds } }).lean();
-
+  const seedUsers = await User.find({ username: { $in: [...uniqueBettorNames, currentUserId] } }).lean();
   const userMap = {};
-  [...uniqueUsers, ...parents, ...grandParents].forEach(u => {
+  seedUsers.forEach(u => {
     if (u) {
       userMap[u.username] = u;
       userMap[u._id.toString()] = u;
     }
   });
+
+  // Walk up all ancestor levels (supports master -> supermaster -> admin -> superadmin and deeper)
+  let missingParentIds = [...new Set(
+    seedUsers.map(u => u?.parentId?.toString()).filter(pid => pid && !userMap[pid])
+  )];
+  let depth = 0;
+  while (missingParentIds.length > 0 && depth < 10) {
+    depth++;
+    const ancestors = await User.find({ _id: { $in: missingParentIds } }).lean();
+    missingParentIds = [];
+    ancestors.forEach(a => {
+      if (a) {
+        userMap[a.username] = a;
+        userMap[a._id.toString()] = a;
+        const pid = a.parentId?.toString();
+        if (pid && !userMap[pid]) missingParentIds.push(pid);
+      }
+    });
+  }
   return userMap;
 }
 
-function computeBettorNet(tx, userMap, viewerRole) {
+function computeBettorNet(tx, userMap, viewerRole, viewerUser = null) {
   if (tx.type === 'SETTLEMENT') return 0;
+  if (tx.bettorNet !== undefined && tx.bettorNet !== null && !isNaN(tx.bettorNet)) {
+    return Number(tx.bettorNet);
+  }
   
   const bettorUser = userMap[tx.bettor];
   if (!bettorUser) return 0;
 
-  let mUser = null, aUser = null, saUserTop = null;
-  let temp = bettorUser;
-  while (temp && temp.parentId) {
-    let p = userMap[temp.parentId.toString()];
-    if (!p) break;
-    if (p.role === 'master') mUser = p;
-    else if (p.role === 'admin') aUser = p;
-    else if (p.role === 'superadmin') saUserTop = p;
-    temp = p;
-  }
-
-  const mShare = mUser ? (mUser.share || 0) : 0;
-  const aShare = aUser ? (aUser.share || 0) : 0;
-  const saTotal = (saUserTop && saUserTop.role === 'superadmin') ? (saUserTop.share ?? 85) : 85;
-  const saShare = Math.max(0, saTotal - aShare - mShare);
-  const bookSharePct = Math.max(0, 100 - saTotal);
-
   let sharePercent = 0;
-  if (viewerRole === 'master') sharePercent = mShare;
-  else if (viewerRole === 'admin') sharePercent = aShare;
-  else if (viewerRole === 'superadmin') {
-    if (tx.type === 'BOOK_SHARE') sharePercent = bookSharePct;
-    else sharePercent = saShare;
+  const resolvedViewer = viewerUser || userMap[tx.userId];
+  if (tx.type === 'BOOK_SHARE') {
+    let topSa = resolvedViewer && resolvedViewer.role === 'superadmin' ? resolvedViewer : null;
+    let walker = bettorUser;
+    let guard = 0;
+    while (!topSa && walker && walker.parentId && guard < 15) {
+      guard++;
+      const p = userMap[walker.parentId.toString()];
+      if (!p) break;
+      if (p.role === 'superadmin') topSa = p;
+      walker = p;
+    }
+    const saTotal = (topSa && topSa.share !== undefined && topSa.share !== null) ? topSa.share : 85;
+    sharePercent = Math.max(0, 100 - saTotal);
+  } else if (resolvedViewer) {
+    sharePercent = getViewerNetShare(resolvedViewer, bettorUser, userMap);
   }
 
   if (sharePercent <= 0) return 0;

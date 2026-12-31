@@ -17,7 +17,7 @@ const betSchema = new mongoose.Schema({
   status: { 
     type: String, 
     enum: [
-      'pending', 'won', 'lost', 'cancelled', 'MATCHED', 'matched',
+      'pending', 'won', 'lost', 'cancelled', 'settling', 'MATCHED', 'matched',
       'OPEN', 'open', 'unmatched', 'WIN', 'LOSE', 'CANCELLED', 'VOID', 'void'
     ], 
     default: 'MATCHED' 

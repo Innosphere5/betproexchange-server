@@ -163,7 +163,10 @@ test('RoanuzWebsocketService negotiates EIO=4, joins room, decodes binary gzip u
   ws.emit('message', '40/cricket,{"sid":"ns1"}', false);
   await new Promise((r) => setTimeout(r, 20));
 
-  assert.deepEqual(restSubscribed, [{ key: 'a-rz--cricket--ws_test_1', method: 'web_socket' }]);
+  assert.deepEqual(restSubscribed, [
+    { key: 'a-rz--cricket--ws_test_1', method: 'web_hook' },
+    { key: 'a-rz--cricket--ws_test_1', method: 'web_socket' },
+  ]);
   assert.ok(ws.sent.some((f) => f.includes('connect_to_match') && f.includes('tok_live_123')));
 
   // Server confirms room joined

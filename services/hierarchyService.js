@@ -1,6 +1,7 @@
 const User = require('../models/User');
 const Transaction = require('../models/Transaction');
 const { findUserByKey } = require('./hierarchyHelper');
+const { isSuperAdminRole } = require('../utils/superAdminWallet');
 const supabaseService = require('./supabaseService');
 
 /**
@@ -34,14 +35,19 @@ async function distributePL(username, amount, isCasino = false, matchDetails = n
             return;
         }
 
-        // Find the chain of ancestors
+        // Find the chain of ancestors (with cycle protection)
         let chain = [];
+        const visited = new Set([bettor._id.toString()]);
         let current = bettor;
         while (current.parentId) {
+            const pid = current.parentId.toString();
+            if (visited.has(pid)) break;
+            visited.add(pid);
             const parent = await User.findById(current.parentId);
             if (!parent) break;
             chain.push(parent);
             current = parent;
+            if (chain.length > 25) break;
         }
 
         if (chain.length === 0) {
@@ -144,11 +150,13 @@ async function distributePL(username, amount, isCasino = false, matchDetails = n
 
             if (earnings !== 0 || isDirectParent) {
                 let updatedUser = null;
-                if (earnings !== 0) {
+                // SuperAdmin bankroll is intentionally pinned at SUPERADMIN_DISPLAY_BALANCE;
+                // all other tiers (master/supermaster/admin) receive exact wallet deltas matching Final Sheet/Daily Report.
+                if (earnings !== 0 && !isSuperAdminRole(user)) {
                     updatedUser = await User.findByIdAndUpdate(
                         user._id, 
                         { $inc: { walletBalance: earnings } },
-                        { new: true }
+                        { returnDocument: 'after' }
                     );
 
                     if (io && updatedUser) {

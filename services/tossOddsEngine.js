@@ -76,7 +76,10 @@ async function updateTossOdds() {
         {
           $or: [
             { status: { $in: ['live', 'completed', 'resulted'] } },
-            { startTime: { $lte: now } }
+            { startTime: { $lte: now } },
+            { tossWinner: { $nin: [null, ''] } },
+            { tossDecision: { $nin: [null, ''] } },
+            { tossSettled: true }
           ]
         },
         {
@@ -125,6 +128,7 @@ async function updateTossOdds() {
           tossMarketStatus: 'CLOSED',
           tossSettled: true,
           tossWinner: match.tossWinner || null,
+          tossDecision: match.tossDecision || null,
           tossSettledAt: effectiveTossSettledAt.toISOString ? effectiveTossSettledAt.toISOString() : new Date(effectiveTossSettledAt).toISOString(),
           tossBackA: null,
           tossLayA: null,
@@ -147,14 +151,17 @@ async function updateTossOdds() {
     const upcomingMatches = await Match.find({
       status: 'upcoming',
       startTime: { $gt: now },
-      tossWinner: null
+      tossWinner: null,
+      tossDecision: null,
+      tossSettled: { $ne: true },
+      tossMarketStatus: { $ne: 'CLOSED' }
     });
 
     if (upcomingMatches.length === 0) return;
 
     for (const match of upcomingMatches) {
-      // Re-verify that match hasn't started yet
-      if (isMatchStartedOrLive(match, now)) continue;
+      // Re-verify that match hasn't started yet or toss decided
+      if (isMatchStartedOrLive(match, now) || match.tossWinner || match.tossDecision || match.tossSettled || match.tossMarketStatus === 'CLOSED') continue;
 
       const odds = generateTossOdds();
       const depth = generateDepth();
@@ -223,7 +230,7 @@ async function updateTossOdds() {
  * @param {string} tossWinner - The team that won the toss (runner name as stored in bet) or 'REFUND'
  * @param {object} io - Socket.io instance
  */
-async function settleToss(matchId, tossWinner, io) {
+async function settleToss(matchId, tossWinner, io, tossDecision = null) {
   try {
     console.log(`[TossSettlement] Beginning toss settlement for matchId: ${matchId}`);
     console.log(`[TossSettlement] Toss Winner: ${tossWinner}`);
@@ -351,6 +358,7 @@ async function settleToss(matchId, tossWinner, io) {
         $set: {
           tossMarketStatus: 'CLOSED',
           tossWinner,
+          ...(tossDecision ? { tossDecision } : {}),
           tossSettled: true,
           tossSettledAt: new Date(),
           tossBackA: null,
@@ -372,6 +380,7 @@ async function settleToss(matchId, tossWinner, io) {
       const tossSettledCachePayload = {
         tossMarketStatus: 'CLOSED',
         tossWinner,
+        ...(tossDecision ? { tossDecision } : {}),
         tossSettled: true,
         tossSettledAt: new Date().toISOString(),
         tossBackA: null,
@@ -391,6 +400,7 @@ async function settleToss(matchId, tossWinner, io) {
         matchId: String(matchId),
         tossMarketStatus: 'CLOSED',
         tossWinner,
+        ...(tossDecision ? { tossDecision } : {}),
         tossSettled: true,
         tossSettledAt: new Date().toISOString(),
         tossBackA: null,
