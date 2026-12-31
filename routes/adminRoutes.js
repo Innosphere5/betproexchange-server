@@ -3315,6 +3315,37 @@ router.post('/declare-toss-winner', auth, isAuthorized, async (req, res) => {
   }
 });
 
+// ─── Link & Pin a Roanuz Match Key (for specific-match trials or manual linking) ───
+router.post('/roanuz/match-key', auth, isAuthorized, async (req, res) => {
+  try {
+    const matchId = String(req.body?.matchId || '').trim();
+    const roanuzMatchKey = String(req.body?.roanuzMatchKey || '').trim();
+    if (!matchId || !roanuzMatchKey) {
+      return res.status(400).json({ error: 'matchId and roanuzMatchKey are required' });
+    }
+    const altMatchId = matchId.startsWith('id') ? matchId.replace(/^id/, '') : ('id' + matchId);
+    const updated = await Match.findOneAndUpdate(
+      { $or: [{ matchId }, { matchId: altMatchId }] },
+      { $set: { roanuzMatchKey, lastUpdated: new Date() } },
+      { returnDocument: 'after' }
+    );
+    if (!updated) return res.status(404).json({ error: 'Match not found' });
+
+    const { roanuzScoreService } = require('../services/roanuzScoreService');
+    roanuzScoreService.pinMatchKey(roanuzMatchKey, updated.matchId);
+    res.json({
+      success: true,
+      matchId: updated.matchId,
+      teamA: updated.teamA,
+      teamB: updated.teamB,
+      roanuzMatchKey: updated.roanuzMatchKey,
+    });
+  } catch (err) {
+    console.error('[Admin] Roanuz match-key link error:', err);
+    res.status(500).json({ error: 'Failed to link Roanuz match key' });
+  }
+});
+
 // ─── Match Winner Declaration & Full Hierarchy Settlement ───────────────────────────
 router.post('/declare-match-winner', auth, isAuthorized, async (req, res) => {
   try {

@@ -49,6 +49,34 @@ function isParsedScoreOlder(incoming, current) {
   return false;
 }
 
+// Parse ROANUZ_MATCH_KEYS / ROANUZ_ALLOWED_MATCH_KEYS env var:
+// Supports plain keys ("a-rz--cricket--xxx") or mapped pairs ("id2700247874770686:a-rz--cricket--xxx")
+function parsePinnedMatchKeys(raw) {
+  const keys = [];
+  const seen = new Set();
+  const keyToMatchId = new Map();
+  const parts = String(raw || '')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    let matchId = null;
+    let roanuzKey = part;
+    const colonIdx = part.indexOf(':');
+    if (colonIdx > 0) {
+      matchId = part.slice(0, colonIdx).trim() || null;
+      roanuzKey = part.slice(colonIdx + 1).trim();
+    }
+    if (!roanuzKey || roanuzKey.length < 6) continue;
+    if (matchId) keyToMatchId.set(roanuzKey, matchId);
+    if (!seen.has(roanuzKey)) {
+      seen.add(roanuzKey);
+      keys.push(roanuzKey);
+    }
+  }
+  return { keys, keyToMatchId };
+}
+
 // Track last emitted ballKey, score signature & toss signature per match so unchanged polls never spam WebSockets
 const lastEmittedBallKeys = new Map();
 const lastEmittedScoreSigs = new Map();
@@ -857,6 +885,9 @@ class RoanuzScoreService {
     this.lastWebhookAt = 0;
     this.lastWebhookKey = null;
     this.lastWebhookError = null;
+    this.runtimePinnedKeys = new Map(); // roanuzKey -> optional db matchId
+    this.lastDbPinnedKeysAt = 0;
+    this.cachedDbPinnedKeys = [];
     this.wsService.setMatchUpdateHandler((matchData, source) => {
       return this.processMatchSnapshot(matchData, null, source || 'websocket');
     });
@@ -889,10 +920,66 @@ class RoanuzScoreService {
     }
   }
 
+  getPinnedMatchKeys() {
+    const raw = process.env.ROANUZ_MATCH_KEYS || process.env.ROANUZ_ALLOWED_MATCH_KEYS || '';
+    const parsed = parsePinnedMatchKeys(raw);
+    const seen = new Set(parsed.keys);
+    const keys = [...parsed.keys];
+    const keyToMatchId = new Map(parsed.keyToMatchId);
+    for (const [rKey, mId] of this.runtimePinnedKeys.entries()) {
+      if (mId) keyToMatchId.set(rKey, mId);
+      if (!seen.has(rKey)) {
+        seen.add(rKey);
+        keys.push(rKey);
+      }
+    }
+    return { keys, keyToMatchId };
+  }
+
+  pinMatchKey(roanuzKey, matchId = null) {
+    const cleanKey = String(roanuzKey || '').trim();
+    if (!cleanKey) return false;
+    this.runtimePinnedKeys.set(cleanKey, matchId ? String(matchId).trim() : null);
+    this.lastFixturesRefreshAt = 0;
+    if (this.wsService && typeof this.wsService.syncSubscriptions === 'function') {
+      const allKeys = Array.from(new Set([
+        ...this.cachedActiveMatches.map((m) => m.key),
+        ...this.getPinnedMatchKeys().keys,
+        cleanKey,
+      ].filter(Boolean)));
+      this.wsService.syncSubscriptions(allKeys);
+    }
+    return true;
+  }
+
+  async _collectLinkedDbMatchKeys() {
+    const now = Date.now();
+    if (now - this.lastDbPinnedKeysAt < 15000) return this.cachedDbPinnedKeys;
+    this.lastDbPinnedKeysAt = now;
+    try {
+      if (Match.db?.readyState !== 1) return this.cachedDbPinnedKeys;
+      const docs = await Match.find({
+        roanuzMatchKey: { $nin: [null, ''] },
+        status: { $in: ['upcoming', 'live'] },
+      }).select('matchId roanuzMatchKey status startTime').lean();
+      this.cachedDbPinnedKeys = docs
+        .filter((d) => d && d.roanuzMatchKey)
+        .map((d) => ({
+          key: String(d.roanuzMatchKey).trim(),
+          matchId: String(d.matchId || '').trim(),
+          status: d.status,
+        }));
+    } catch (_) {}
+    return this.cachedDbPinnedKeys;
+  }
+
   getWebSocketStatus() {
     const ws = this.wsService?.getStatus?.() || null;
+    const pinned = this.getPinnedMatchKeys();
     return ws ? {
       ...ws,
+      pinnedKeyCount: pinned.keys.length,
+      pinnedMatchKeys: pinned.keys,
       lastPushSource: this.lastPushSource,
       counts: {
         websocket: this.wsSourceCount,
@@ -1406,13 +1493,21 @@ class RoanuzScoreService {
     const seenIds = new Set();
     const matched = [];
 
-    const directMatches = await Match.find({
-      $or: [
-        { roanuzMatchKey: key },
-        { matchId: key }
-      ]
-    });
+    const pinnedId = this.getPinnedMatchKeys().keyToMatchId.get(String(key));
+    const orClauses = [
+      { roanuzMatchKey: key },
+      { matchId: key }
+    ];
+    if (pinnedId) {
+      const altPinned = String(pinnedId).startsWith('id') ? String(pinnedId).replace(/^id/, '') : ('id' + String(pinnedId));
+      orClauses.push({ matchId: pinnedId }, { matchId: altPinned });
+    }
+    const directMatches = await Match.find({ $or: orClauses });
     for (const m of directMatches) {
+      if (m.roanuzMatchKey !== key) {
+        Match.updateOne({ matchId: m.matchId }, { $set: { roanuzMatchKey: key } }).catch(() => {});
+        m.roanuzMatchKey = key;
+      }
       if (!seenIds.has(m.matchId)) {
         seenIds.add(m.matchId);
         matched.push(m);
@@ -1489,12 +1584,15 @@ class RoanuzScoreService {
   async _refreshFixturesSnapshot() {
     if (this.fixturesRefreshPromise) return this.fixturesRefreshPromise;
     this.fixturesRefreshPromise = (async () => {
+      const activeMatches = [];
+      const preTossCandidates = [];
+      const seenActiveKeys = new Set();
+      let fixturesErr = null;
+
       try {
         const fixturesData = await roanuzClient.getFixtures();
         const days = fixturesData?.data?.month?.days || [];
         const nowSec = Math.floor(Date.now() / 1000);
-        const activeMatches = [];
-        const preTossCandidates = [];
         for (const d of days) {
           for (const m of (d.matches || [])) {
             const mStatus = String(m.status || '').toLowerCase();
@@ -1516,6 +1614,7 @@ class RoanuzScoreService {
               ].includes(mPlayStatus);
             if (isActiveOrBreak && mStatus !== 'completed') {
               activeMatches.push(m);
+              if (m.key) seenActiveKeys.add(String(m.key));
             } else if (
               m.status !== 'completed' &&
               m.start_at &&
@@ -1530,17 +1629,43 @@ class RoanuzScoreService {
             }
           }
         }
-        this.cachedActiveMatches = activeMatches;
-        this.lastFixturesRefreshAt = Date.now();
-        // Keep Roanuz Webhook + WebSocket subscribed to every live AND pre-toss match automatically
-        if (this.wsService && typeof this.wsService.syncSubscriptions === 'function') {
-          const allPushKeys = [...activeMatches, ...preTossCandidates].map((m) => m.key).filter(Boolean);
+      } catch (err) {
+        fixturesErr = err;
+      }
+
+      // Always include pinned match keys (ROANUZ_MATCH_KEYS) AND active DB-linked roanuzMatchKey docs
+      // so match-specific Roanuz access works even when /fixtures/ is restricted (e.g. HTTP 403).
+      const pinned = this.getPinnedMatchKeys();
+      const dbLinked = await this._collectLinkedDbMatchKeys();
+      for (const pk of pinned.keys) {
+        if (!seenActiveKeys.has(pk)) {
+          seenActiveKeys.add(pk);
+          activeMatches.push({ key: pk, pinned: true, status: 'live' });
+        }
+      }
+      for (const d of dbLinked) {
+        if (d.key && !seenActiveKeys.has(d.key)) {
+          seenActiveKeys.add(d.key);
+          activeMatches.push({ key: d.key, matchId: d.matchId, dbLinked: true, status: d.status });
+        }
+      }
+
+      this.cachedActiveMatches = activeMatches;
+      this.lastFixturesRefreshAt = Date.now();
+      // Keep Roanuz Webhook + WebSocket subscribed to every live, pre-toss, pinned & DB-linked match
+      if (this.wsService && typeof this.wsService.syncSubscriptions === 'function') {
+        const allPushKeys = [...activeMatches, ...preTossCandidates].map((m) => m.key).filter(Boolean);
+        if (allPushKeys.length > 0) {
           this.wsService.syncSubscriptions(allPushKeys);
         }
-        return { activeMatches, preTossCandidates };
-      } finally {
-        this.fixturesRefreshPromise = null;
       }
+
+      if (fixturesErr && activeMatches.length === 0 && preTossCandidates.length === 0) {
+        this.fixturesRefreshPromise = null;
+        throw fixturesErr;
+      }
+      this.fixturesRefreshPromise = null;
+      return { activeMatches, preTossCandidates };
     })();
     return this.fixturesRefreshPromise;
   }
@@ -1882,6 +2007,7 @@ const serviceInstance = new RoanuzScoreService();
 module.exports = {
   roanuzScoreService: serviceInstance,
   parseRoanuzMatch,
+  parsePinnedMatchKeys,
   formatRoanuzBallBadge,
   formatReprBadge,
   normalizeThisOverDisplay,
