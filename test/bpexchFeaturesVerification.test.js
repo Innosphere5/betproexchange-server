@@ -63,25 +63,27 @@ test('Feature 2: 30-minute absolute JWT expiration rejects expired tokens via au
   assert.equal(body.error, 'Token is not valid');
 });
 
-test('Feature 3a: Odds rate logic queues BOTH increased and decreased Back & Lay in OPEN bets, and matches only at existing price', () => {
-  // Back: live = 1.1, user increases to 1.3 -> OPEN
-  const backOpen = evaluateOddsExecution({
+test('Feature 3a: Exact or incremented Back & Lay match immediately into Matched Bets; decremented rates go to OPEN bets', () => {
+  // Back: live = 1.1, user increases to 1.3 -> MATCH immediately on placement
+  const backIncreased = evaluateOddsExecution({
     betType: 'back',
     marketType: 'match_odds',
     requestedOdds: 1.3,
     validOdds: [1.1],
-    orderMode: 'OPEN',
+    orderMode: 'MARKET',
+    allowAboveRateMatch: true,
   });
-  assert.equal(backOpen.action, 'OPEN');
-  assert.equal(backOpen.executionOdds, 1.3);
+  assert.equal(backIncreased.action, 'MATCH');
+  assert.equal(backIncreased.executionOdds, 1.3);
 
-  // Back: live reaches exact 1.3 -> MATCH
+  // Back: live = 1.3, user places exact 1.3 -> MATCH
   const backMatch = evaluateOddsExecution({
     betType: 'back',
     marketType: 'match_odds',
     requestedOdds: 1.3,
     validOdds: [1.3],
-    orderMode: 'OPEN',
+    orderMode: 'MARKET',
+    allowAboveRateMatch: true,
   });
   assert.equal(backMatch.action, 'MATCH');
   assert.equal(backMatch.executionOdds, 1.3);
@@ -93,41 +95,54 @@ test('Feature 3a: Odds rate logic queues BOTH increased and decreased Back & Lay
     requestedOdds: 1.1,
     validOdds: [1.3],
     orderMode: 'OPEN',
+    allowAboveRateMatch: true,
   });
   assert.equal(backDecreased.action, 'OPEN');
   assert.equal(backDecreased.executionOdds, 1.1);
 
-  // Lay: live = 1.1, user increases odds to 1.3 -> OPEN until live hits 1.3
-  const layExceededOpen = evaluateOddsExecution({
+  // Lay: live = 1.1, user increases odds to 1.3 -> MATCH immediately on placement
+  const layIncreased = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
     requestedOdds: 1.3,
     validOdds: [1.1],
-    orderMode: 'OPEN',
+    orderMode: 'MARKET',
+    allowAboveRateMatch: true,
   });
-  assert.equal(layExceededOpen.action, 'OPEN');
-  assert.equal(layExceededOpen.executionOdds, 1.3);
+  assert.equal(layIncreased.action, 'MATCH');
+  assert.equal(layIncreased.executionOdds, 1.3);
 
-  const layExceededMatch = evaluateOddsExecution({
-    betType: 'lay',
-    marketType: 'match_odds',
-    requestedOdds: 1.3,
-    validOdds: [1.3],
-    orderMode: 'OPEN',
-  });
-  assert.equal(layExceededMatch.action, 'MATCH');
-  assert.equal(layExceededMatch.executionOdds, 1.3);
-
-  // Lay: live = 1.3, user decreases odds to 1.1 -> MUST go to OPEN (NOT match at 1.3)
+  // Lay: live = 1.3, user decreases odds to 1.1 -> MUST go to OPEN
   const layDecreasedOpen = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
     requestedOdds: 1.1,
     validOdds: [1.3],
     orderMode: 'OPEN',
+    allowAboveRateMatch: true,
   });
   assert.equal(layDecreasedOpen.action, 'OPEN');
   assert.equal(layDecreasedOpen.executionOdds, 1.1);
+
+  // Already-queued OPEN bet evaluated by openBetMatcher waits for exact live rate
+  const openMatcherWait = evaluateOddsExecution({
+    betType: 'back',
+    marketType: 'match_odds',
+    requestedOdds: 1.1,
+    validOdds: [1.3],
+    orderMode: 'OPEN',
+  });
+  assert.equal(openMatcherWait.action, 'OPEN');
+
+  const openMatcherHit = evaluateOddsExecution({
+    betType: 'back',
+    marketType: 'match_odds',
+    requestedOdds: 1.1,
+    validOdds: [1.1],
+    orderMode: 'OPEN',
+  });
+  assert.equal(openMatcherHit.action, 'MATCH');
+  assert.equal(openMatcherHit.executionOdds, 1.1);
 });
 
 test('Feature 3b: Open bets do NOT show Profit/Loss until matched; matched bets DO show Profit/Loss', () => {

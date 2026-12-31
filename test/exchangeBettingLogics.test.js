@@ -143,72 +143,89 @@ test('Req 1b: Same-direction bet with 0 wallet still requires balance while part
   assert.equal(promoted.walletCredit, 2000);
 });
 
-test('Req 2: Market is 2.18, user submits Back @ 2.20 -> MARKET bet cancelled; OPEN queues until >= 2.20', () => {
-  // User clicks Submit expecting 2.20 in that moment while market shifted to 2.18 -> CANCELLED
-  const marketOrder = evaluateOddsExecution({
-    betType: 'back',
-    marketType: 'match_odds',
-    requestedOdds: 2.20,
-    validOdds: [2.18],
-    orderMode: 'MARKET',
-  });
-  assert.equal(marketOrder.action, 'CANCEL');
-  assert.match(marketOrder.reason, /2\.18.*2\.20|cancelled/i);
-
-  // Explicit Open Bet at 2.20 while market is 2.18 -> stays OPEN, does NOT match at 2.18
-  const openOrderWait = evaluateOddsExecution({
-    betType: 'back',
-    marketType: 'match_odds',
-    requestedOdds: 2.20,
-    validOdds: [2.18],
-    orderMode: 'OPEN',
-  });
-  assert.equal(openOrderWait.action, 'OPEN');
-
-  // Once market hits 2.20 -> matches immediately!
-  const openOrderHit = evaluateOddsExecution({
+test('Req 2: Market is 2.20 -> exact 2.20 and incremented 2.30 MATCH immediately; decremented 2.10 queues OPEN', () => {
+  // Exact live rate -> MATCH
+  const exactOrder = evaluateOddsExecution({
     betType: 'back',
     marketType: 'match_odds',
     requestedOdds: 2.20,
     validOdds: [2.20],
     orderMode: 'MARKET',
+    allowAboveRateMatch: true,
   });
-  assert.equal(openOrderHit.action, 'MATCH');
-  assert.equal(openOrderHit.executionOdds, 2.20);
+  assert.equal(exactOrder.action, 'MATCH');
+  assert.equal(exactOrder.executionOdds, 2.20);
+
+  // Incremented above live running rate (2.30 > 2.20) -> MATCH immediately
+  const incrementedOrder = evaluateOddsExecution({
+    betType: 'back',
+    marketType: 'match_odds',
+    requestedOdds: 2.30,
+    validOdds: [2.20],
+    orderMode: 'MARKET',
+    allowAboveRateMatch: true,
+  });
+  assert.equal(incrementedOrder.action, 'MATCH');
+  assert.equal(incrementedOrder.executionOdds, 2.30);
+
+  // Decremented below live running rate (2.10 < 2.20) -> OPEN bets
+  const decrementedOrder = evaluateOddsExecution({
+    betType: 'back',
+    marketType: 'match_odds',
+    requestedOdds: 2.10,
+    validOdds: [2.20],
+    orderMode: 'OPEN',
+    allowAboveRateMatch: true,
+  });
+  assert.equal(decrementedOrder.action, 'OPEN');
+  assert.equal(decrementedOrder.executionOdds, 2.10);
+
+  // Queued OPEN bet @ 2.10 evaluated by openBetMatcher waits while live is 2.15, matches at exact 2.10
+  const matcherWait = evaluateOddsExecution({
+    betType: 'back',
+    marketType: 'match_odds',
+    requestedOdds: 2.10,
+    validOdds: [2.15],
+    orderMode: 'OPEN',
+  });
+  assert.equal(matcherWait.action, 'OPEN');
+
+  const matcherHit = evaluateOddsExecution({
+    betType: 'back',
+    marketType: 'match_odds',
+    requestedOdds: 2.10,
+    validOdds: [2.10],
+    orderMode: 'OPEN',
+  });
+  assert.equal(matcherHit.action, 'MATCH');
+  assert.equal(matcherHit.executionOdds, 2.10);
 });
 
-test('Req 3: Market is 1.61, user exceeds Lay @ 1.70 (or 1.62 with ladder [1.61, 1.62, 1.63]) -> MARKET cancelled; OPEN queues until >= requested', () => {
-  // Market is below requested Lay rate -> NOT placed in MARKET mode, queued OPEN in OPEN mode
+test('Req 3: Lay incremented above live matches immediately; Lay decremented below live queues OPEN', () => {
   for (const lowRate of [1.50, 1.61, 1.69]) {
-    const res = evaluateOddsExecution({
+    const inc = evaluateOddsExecution({
       betType: 'lay',
       marketType: 'match_odds',
       requestedOdds: 1.70,
       validOdds: [lowRate],
       orderMode: 'MARKET',
+      allowAboveRateMatch: true,
     });
-    assert.equal(res.action, 'CANCEL', `MARKET Lay @ 1.70 MUST NOT match below target at ${lowRate}`);
-
-    const openWait = evaluateOddsExecution({
-      betType: 'lay',
-      marketType: 'match_odds',
-      requestedOdds: 1.70,
-      validOdds: [lowRate],
-      orderMode: 'OPEN',
-    });
-    assert.equal(openWait.action, 'OPEN', `Open Lay @ 1.70 stays OPEN at ${lowRate}`);
+    assert.equal(inc.action, 'MATCH', `Incremented Lay @ 1.70 matches immediately when live is ${lowRate}`);
+    assert.equal(inc.executionOdds, 1.70);
   }
 
-  // User clicks primary Lay 1.61 and presses '+' once to 1.62 while depth ladder is [1.61, 1.62, 1.63] -> MUST queue OPEN, not match depth[1]
-  const ladderOpen = evaluateOddsExecution({
+  // Decremented Lay @ 1.50 when live is 1.61 -> OPEN bets
+  const dec = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
-    requestedOdds: 1.62,
-    validOdds: [1.61, 1.62, 1.63],
+    requestedOdds: 1.50,
+    validOdds: [1.61],
     orderMode: 'OPEN',
+    allowAboveRateMatch: true,
   });
-  assert.equal(ladderOpen.action, 'OPEN');
-  assert.equal(ladderOpen.executionOdds, 1.62);
+  assert.equal(dec.action, 'OPEN');
+  assert.equal(dec.executionOdds, 1.50);
 
   // Direct click on depth[1] 1.62 in MARKET mode still matches cleanly
   const ladderDirectClick = evaluateOddsExecution({
@@ -217,38 +234,19 @@ test('Req 3: Market is 1.61, user exceeds Lay @ 1.70 (or 1.62 with ladder [1.61,
     requestedOdds: 1.62,
     validOdds: [1.61, 1.62, 1.63],
     orderMode: 'MARKET',
+    allowAboveRateMatch: true,
   });
   assert.equal(ladderDirectClick.action, 'MATCH');
   assert.equal(ladderDirectClick.executionOdds, 1.62);
 
-  // Market rises to 1.70 or higher (1.75) -> DOES place/match!
-  const atExact = evaluateOddsExecution({
-    betType: 'lay',
-    marketType: 'match_odds',
-    requestedOdds: 1.70,
-    validOdds: [1.70],
-    orderMode: 'MARKET',
-  });
-  assert.equal(atExact.action, 'MATCH');
-  assert.equal(atExact.executionOdds, 1.70);
-
-  // Market rises above requested 1.70 (1.75) -> exact-price rule keeps OPEN until live hits 1.70; MARKET cancels mismatch
-  const aboveRateOpen = evaluateOddsExecution({
+  // openBetMatcher keeps queued OPEN bet waiting until exact live rate matches
+  const aboveRateMatcher = evaluateOddsExecution({
     betType: 'lay',
     marketType: 'match_odds',
     requestedOdds: 1.70,
     validOdds: [1.75],
     orderMode: 'OPEN',
   });
-  assert.equal(aboveRateOpen.action, 'OPEN');
-  assert.equal(aboveRateOpen.executionOdds, 1.70);
-
-  const aboveRateMarket = evaluateOddsExecution({
-    betType: 'lay',
-    marketType: 'match_odds',
-    requestedOdds: 1.70,
-    validOdds: [1.75],
-    orderMode: 'MARKET',
-  });
-  assert.equal(aboveRateMarket.action, 'CANCEL');
+  assert.equal(aboveRateMatcher.action, 'OPEN');
+  assert.equal(aboveRateMatcher.executionOdds, 1.70);
 });

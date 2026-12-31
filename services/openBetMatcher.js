@@ -232,7 +232,7 @@ async function checkAndMatchOpenBets(matchId, io, liveMatchDoc = null, options =
       marketType: bet.marketType || 'match_odds',
       requestedOdds: Number(bet.odds),
       validOdds: [currentMarketOdds],
-      orderMode: 'OPEN',
+      orderMode: 'OPEN_MATCHER',
     });
 
     if (decision.action === 'MATCH') {

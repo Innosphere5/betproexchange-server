@@ -948,6 +948,7 @@ app.post('/api/user/bet', auth, async (req, res) => {
       requestedOdds: numOdds,
       validOdds,
       orderMode: resolvedOrderMode,
+      allowAboveRateMatch: true,
     });
 
     if (execDecision.action === 'CANCEL') {

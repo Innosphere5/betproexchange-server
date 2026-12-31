@@ -255,7 +255,14 @@ function calculateOpenToMatchedAdjustment({ existingGroupBets = [], openBet, mat
  *     * If mode is MARKET and live Lay rate < requestedOdds: CANCEL immediately.
  *     * If live Lay rate >= requestedOdds (exact match or favorable higher market rate): MATCH cleanly.
  */
-function evaluateOddsExecution({ betType, marketType, requestedOdds, validOdds = [], orderMode = 'MARKET' }) {
+function evaluateOddsExecution({
+  betType,
+  marketType,
+  requestedOdds,
+  validOdds = [],
+  orderMode = 'MARKET',
+  allowAboveRateMatch = false,
+}) {
   const side = String(betType || 'back').toLowerCase();
   const mType = String(marketType || 'match_odds').toLowerCase();
   const mode = String(orderMode || 'MARKET').toUpperCase();
@@ -314,16 +321,29 @@ function evaluateOddsExecution({ betType, marketType, requestedOdds, validOdds =
   }
 
   // Orderbook / Exchange decimal markets (match_odds, bookmaker, tied_match):
-  // - If user modified the odds (increased OR decreased away from the existing live price -> mode === 'OPEN'),
-  //   keep the bet in Open Bets until the best live price matches the exact requested odds.
-  // - If user placed on the existing price (mode === 'MARKET'), match only on exact match with the live book.
+  // - On new bet placement (`allowAboveRateMatch === true`):
+  //     * requestedOdds === live OR requestedOdds > live (incremented) -> MATCH immediately (Matched Bets + live P/L).
+  //     * requestedOdds < live (decremented below running rate) -> queue in OPEN bets.
+  // - On background open-bet matching (`orderMode === 'OPEN'`, `allowAboveRateMatch === false`):
+  //     * Match strictly when live best price hits the exact requested odds.
   const currentMarketRate = cleanValid[0];
+  const sideLabel = side === 'lay' ? 'Lay' : 'Back';
+
+  if (allowAboveRateMatch) {
+    if (exactMatch || reqOdds >= currentMarketRate - EPS) {
+      return { action: 'MATCH', executionOdds: reqOdds };
+    }
+    return {
+      action: 'OPEN',
+      reason: `Live ${sideLabel} rate is ${currentMarketRate}. Queued in Open Bets until ${sideLabel} rate reaches ${reqOdds}`,
+      executionOdds: reqOdds,
+    };
+  }
 
   if (mode === 'OPEN') {
     if (Math.abs(currentMarketRate - reqOdds) <= EPS) {
       return { action: 'MATCH', executionOdds: reqOdds };
     }
-    const sideLabel = side === 'lay' ? 'Lay' : 'Back';
     return {
       action: 'OPEN',
       reason: `Live ${sideLabel} rate is ${currentMarketRate}. Queued in Open Bets until ${sideLabel} rate reaches ${reqOdds}`,
