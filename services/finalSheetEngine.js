@@ -577,6 +577,20 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
   let calculatedTotalRed = 0;
   let cashReconcileDelta = 0;
 
+  const shouldZeroHouseAccounts = Boolean(
+    !isDailyReport &&
+    !isDateFiltered &&
+    currentUser.role === 'superadmin' &&
+    (
+      preloaded?.zeroHouseAccounts === true ||
+      (
+        String(currentUser.username || '').toLowerCase() === 'adnan' &&
+        preloaded?.zeroHouseAccounts !== false &&
+        process.env.FINAL_SHEET_ZERO_ADNAN_BOOK !== 'false'
+      )
+    )
+  );
+
   for (const id of allAccountIds) {
     if (id === 'cash') continue;
 
@@ -588,11 +602,22 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
 
     const diff = greenAmt - redAmt;
     let roundedDiff = Math.round(diff * 100) / 100;
+    let forceZeroHouseRow = false;
+
+    // Offset SuperAdmin (adnan) and BOOK balances to 0 against cash on full Final Sheet
+    // so all other accounts stay intact and double-entry totals (totalGreen === totalRed) balance exactly.
+    if (shouldZeroHouseAccounts && (id === currentUser.username || id === 'BOOK')) {
+      if (roundedDiff !== 0) {
+        cashReconcileDelta += roundedDiff;
+        roundedDiff = 0;
+      }
+      forceZeroHouseRow = true;
+    }
 
     // Pipeline invariant: in the full Final Sheet, if a direct child bettor's Client (P/L) is 0,
     // their Final Sheet balance must also be 0. Offset any historical ledger mismatch against cash
     // so double-entry totals (totalGreen === totalRed) remain balanced.
-    if (!isDailyReport && !isDateFiltered && roundedDiff !== 0) {
+    if (!forceZeroHouseRow && !isDailyReport && !isDateFiltered && roundedDiff !== 0) {
       const uDoc = userMap[id];
       const isDirectChildBettor = uDoc &&
         uDoc.role === 'user' &&
@@ -624,7 +649,9 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
     } else {
       if (!isDailyReport) {
         const baseEntry = greenEntry || redEntry;
-        if (baseEntry && baseEntry.accountId !== 'BOOK' && baseEntry.accountId !== 'PLATFORM FEE') {
+        if (forceZeroHouseRow && baseEntry) {
+          finalGreen.push({ ...baseEntry, amount: 0 });
+        } else if (baseEntry && baseEntry.accountId !== 'BOOK' && baseEntry.accountId !== 'PLATFORM FEE') {
           finalGreen.push({ ...baseEntry, amount: 0 });
         } else if (id !== 'BOOK' && id !== 'PLATFORM FEE' && id !== currentUser.username) {
           const uDoc = userMap[id];
@@ -666,7 +693,7 @@ async function generateFinalSheet(currentUser, txs, isDailyReport = false, prelo
 
   totalGreen = Math.round(calculatedTotalGreen * 100) / 100;
   totalRed = Math.round(calculatedTotalRed * 100) / 100;
-  netAmount = Math.round(netAmount * 100) / 100;
+  netAmount = shouldZeroHouseAccounts ? 0 : Math.round(netAmount * 100) / 100;
 
   return {
     viewer: currentUser.role.toUpperCase(),

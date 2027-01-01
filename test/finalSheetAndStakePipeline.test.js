@@ -108,6 +108,7 @@ test('Final Sheet zeroes out direct bettor with Client (P/L) === 0 (account 100 
   const sheet = await generateFinalSheet(superadmin, txs, false, {
     allUsersInDb: descendants,
     bettorExposureMap: { '100': 0 },
+    zeroHouseAccounts: false,
   });
 
   const entry100Green = sheet.greenEntries.find((e) => e.accountName === '100');
@@ -269,4 +270,28 @@ test('Final Sheet includes S-button SETTLEMENT transactions and nets balance to 
   assert.equal(admRed, undefined, 'adm must not remain on RED side after full settlement');
   assert.equal(sheet.greenEntries.find((e) => e.accountName === 'cash')?.amount, 300);
   assert.equal(sheet.totalGreen, sheet.totalRed);
+});
+
+test('adnan full Final Sheet zeroes adnan and BOOK against cash while preserving all other accounts and balance', async () => {
+  const saId = oid();
+  const u12Id = oid();
+  const uAkjId = oid();
+  const adnan = { _id: saId, username: 'adnan', role: 'superadmin', share: 85, parentId: null, status: 'active' };
+  const u12 = { _id: u12Id, username: '12', role: 'user', share: 0, parentId: saId, status: 'active', walletBalance: 2407885.64, credit: 0 };
+  const akj = { _id: uAkjId, username: 'akj235', role: 'user', share: 0, parentId: saId, status: 'active', walletBalance: 10087394, credit: 10000000 };
+
+  const txs = [
+    { userId: 'adnan', downline: '12', bettor: '12', type: 'COMMISSION_SHARE', amount: -8500, bettorNet: 10000, category: 'cricket' },
+    { userId: 'adnan', downline: 'akj235', bettor: 'akj235', type: 'COMMISSION_SHARE', amount: 8372.5, bettorNet: -10000, category: 'cricket' },
+  ];
+
+  const sheet = await generateFinalSheet(adnan, txs, false, { allUsersInDb: [u12, akj] });
+  const adnanRow = sheet.greenEntries.find((e) => e.accountName === 'adnan');
+  const bookRow = sheet.greenEntries.find((e) => e.accountName === 'BOOK');
+  assert.equal(adnanRow?.amount, 0, 'adnan balance must be 0 on full Final Sheet');
+  assert.equal(bookRow?.amount, 0, 'BOOK balance must be 0 on full Final Sheet');
+  assert.equal(sheet.greenEntries.find((e) => e.accountName === '12')?.amount, 10000, 'Other accounts stay intact');
+  assert.equal(sheet.redEntries.find((e) => e.accountName === 'akj235')?.amount, 10000, 'Other accounts stay intact');
+  assert.equal(sheet.totalGreen, sheet.totalRed, 'Double-entry totals must stay balanced');
+  assert.equal(sheet.netAmount, 0);
 });
